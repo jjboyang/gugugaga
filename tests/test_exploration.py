@@ -36,6 +36,7 @@ from pet.exploration_agents import (
     parse_website_reaction, parse_website_search, website_links,
 )
 from pet.exploration_controller import DAILY_INVITATION_LIMIT, ExplorationController, IDLE_BEFORE_EXPLORING
+from pet.exploration_growth import SHARE_HOLD_SECONDS
 from pet.exploration_panel import AgentConnectionDialog, AgentSettingsPanel, WebsiteSettingsPanel
 from pet.exploration_pictures import PictureCandidate, collect_pictures
 from pet.exploration_video import AudioSample, TimedText, VideoMaterial, _audio, _frames, _parse_captions, playback_url, video_page
@@ -397,6 +398,128 @@ class ExplorationIntegrationTests(unittest.TestCase):
         self.assertIn("我接着去找了", self.window._speech_popup.reply.text)
         self.assertIn(share["goal_answer"], self.window._speech_popup.reply.text)
 
+    def test_personal_project_grows_from_independent_sources_and_follows_up_after_restart(self):
+        controller = self.controller
+        diary = controller.diary
+        agent = self.connection("web", "web")
+        today = datetime.now()
+        yesterday = today - timedelta(days=1)
+
+        def note(date, discovery, activity=None):
+            activity = activity or Activity("海鸟", "web", "海鸟")
+            outing_id = diary.reserve(agent, activity, date.timestamp(), date.date().isoformat(), 10)
+            diary.finish(outing_id, discovery, goal_id=activity.goal_id)
+            return outing_id
+
+        origin = Discovery(**WEB_RESULT, subject="海鸟", liked_detail="海风里会站稳")
+        note(yesterday, origin)
+        note(today, replace(origin, url=origin.url + "?utm_source=another", next_topic=""))
+        note(today, replace(origin, url="https://example.com/preview", evidence_kind="metadata", next_topic=""))
+        evidence = diary.db.execute("SELECT COUNT(*), COUNT(DISTINCT source) FROM exploration_project_evidence")
+        self.assertEqual(tuple(evidence.fetchone()), (2, 1))
+        note(today, replace(origin, url="https://example.net/nests", next_topic=""))
+        self.assertIsNone(diary.db.execute("SELECT title FROM exploration_projects").fetchone())
+
+        answer = replace(origin, url="https://example.org/field-note", subject="风中的鸟",
+                         next_topic="海鸟怎么借海风？", followup_answer="它们会迎着风稳住身体。")
+        answer_id = note(today, answer, diary.goal_activity(["web"]))
+        self.assertEqual(diary.latest_unshared()["project_title"], "我的海鸟观察册")
+        self.assertIsNone(diary.goal_activity(["web"]))
+        self.close_pet(controller, self.window)
+        self.make_pet()
+        diary = self.controller.diary
+        self.assertIsNone(diary.goal_activity(["web"]))
+        note(today, replace(origin, url="https://example.com/other", next_topic="", subject="", liked_detail=""))
+        activity = diary.goal_activity(["web"])
+        self.assertEqual(activity.question, answer.next_topic)
+        self.assertEqual(activity.previous_url, answer.url)
+
+        self.window.show()
+        entry = diary.latest_unshared()
+        self.assertEqual(entry["id"], answer_id)
+        self.controller._accept_invitation(entry)
+        self.assertIn("「我的海鸟观察册」又多了一页。", self.window._speech_popup.reply.text)
+
+    def test_reopening_an_old_source_does_not_count_as_a_new_project_day(self):
+        diary = self.controller.diary
+        agent = self.connection("web", "web")
+        today = datetime.now()
+        yesterday = today - timedelta(days=1)
+        origin = Discovery(**WEB_RESULT, subject="海鸟", liked_detail="海风里会站稳")
+
+        def note(date, discovery, activity=None):
+            activity = activity or Activity("海鸟", "web", "海鸟")
+            outing_id = diary.reserve(agent, activity, date.timestamp(), date.date().isoformat(), 10)
+            diary.finish(outing_id, discovery, goal_id=activity.goal_id)
+
+        note(yesterday, origin)
+        note(yesterday, replace(origin, url="https://example.org/dunes", next_topic=""))
+        note(yesterday, replace(origin, url="https://example.org/cliffs", next_topic="",
+                                followup_answer="它会迎着风站稳。"), diary.goal_activity(["web"]))
+        note(today, replace(origin, url="http://www.example.org/seabirds?utm_campaign=again", next_topic=""))
+        self.assertEqual(diary.db.execute("SELECT COUNT(*) FROM exploration_projects").fetchone()[0], 0)
+        note(today, replace(origin, url="https://example.org/marsh", next_topic=""))
+        self.assertEqual(diary.db.execute("SELECT COUNT(*) FROM exploration_projects").fetchone()[0], 1)
+
+    def test_explicit_share_feedback_keeps_the_note_and_changes_later_invitations(self):
+        controller = self.controller
+        diary = controller.diary
+        now = datetime.now()
+        day = now.date().isoformat()
+        agent = self.connection("web", "web")
+        activity = Activity("海鸟", "web", "海鸟")
+
+        def note(date):
+            outing_id = diary.reserve(agent, activity, date.timestamp(), date.date().isoformat(), 10)
+            diary.finish(outing_id, Discovery(**WEB_RESULT))
+            return outing_id
+
+        yesterday = now - timedelta(days=1)
+        original = note(yesterday)
+        self.assertTrue(diary.growth.hold_discovery(original, yesterday))
+        newest = note(now)
+        diary.mark_shared(original)
+        self.window.show()
+        controller.invitation_day = day
+        controller.next_invitation = 0
+        now_mono = time.monotonic()
+        controller.last_touch = now_mono - 60
+        controller._maybe_invite(now_mono, day)
+        prompt = controller.invitation
+        self.assertEqual(prompt.defer_button.text(), "忙时先留着")
+        with patch("pet.exploration_controller.datetime", wraps=datetime) as clock:
+            clock.now.return_value = now
+            QTest.mouseClick(prompt.defer_button, Qt.LeftButton)
+        self.assertEqual(diary.growth.sharing_feedback_days(), 2)
+        self.assertIsNone(diary.latest_unshared(now=now.timestamp()))
+        later = (now + timedelta(seconds=SHARE_HOLD_SECONDS + 1)).timestamp()
+        self.assertEqual(diary.latest_unshared(now=later)["id"], newest)
+        other = note(now)
+        self.assertTrue(diary.mark_shared(other))
+        self.assertEqual(diary.latest_unshared(now=later)["id"], newest)
+
+        self.close_pet(controller, self.window)
+        self.make_pet()
+        controller = self.controller
+        diary = controller.diary
+        self.assertEqual(diary.growth.sharing_feedback_days(), 2)
+        note(now)
+        self.window.show()
+        controller.invitation_day = day
+        controller.next_invitation = 0
+        controller.last_touch = now_mono - 60
+        controller._maybe_invite(now_mono, day)
+        self.assertIsNone(controller.invitation)
+        self.assertNotEqual(controller.next_invitation, 0)
+        controller.reset_sharing_behavior()
+        self.assertEqual(diary.growth.sharing_feedback_days(), 0)
+        self.assertEqual(diary.latest_unshared(now=later)["id"], newest)
+        controller._maybe_invite(controller.next_invitation, day)
+        self.assertIsNotNone(controller.invitation)
+        controller._cancel_invitation()
+        controller._accept_invitation(diary.latest_unshared(now=later))
+        self.assertIn("你说先留着，我就收好啦。", self.window._speech_popup.reply.text)
+
     def test_alternatives_precede_install_request_and_only_confirmation_starts_package_manager(self):
         controller = self.controller
         agent = deepseek_connection()
@@ -744,6 +867,7 @@ class ExplorationIntegrationTests(unittest.TestCase):
             self.assertFalse(prompt.accept_answer())
             QTest.qWait(250)
             self.assertIsNone(controller.invitation)
+            self.assertEqual(diary.growth.sharing_feedback_days(), 0)
             self.assertEqual(diary.latest_unshared()["id"], outing_id)
             QTest.mouseClick(self.window, Qt.LeftButton, pos=self.window.rect().center())
             self.assertIsNone(self.window._speech_popup)

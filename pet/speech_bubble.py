@@ -37,10 +37,11 @@ def choose_reply(character, previous_text=None):
 class SpeechBubble(QWidget):
     dismissed = Signal()
     answered = Signal()
+    deferred = Signal()
     HOLD_MS = 2400
 
     def __init__(self, reply, character="dafeiyu", pet_size=140, parent=None, *, answer="", hold_ms=None,
-                 answer_accessible_name="", answer_on_pet_tap=False):
+                 answer_accessible_name="", answer_on_pet_tap=False, defer=""):
         flags = (Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
                  | Qt.WindowDoesNotAcceptFocus)
         if not answer:
@@ -69,21 +70,12 @@ class SpeechBubble(QWidget):
         self.setFixedSize(metrics.horizontalAdvance(reply.text) + 82,
                           max(44, metrics.height() + 20) + 24)
         self.answer_button = None
+        self.defer_button = None
         if answer:
-            button = QPushButton(answer, self)
-            button.setAccessibleName(answer_accessible_name or "接梗：" + answer)
-            button.setCursor(Qt.PointingHandCursor)
-            button.setFocusPolicy(Qt.NoFocus)
-            button.setFont(self._font)
-            button.setStyleSheet("""
-                QPushButton {color:#245783; background:#e4f1ff; border:1px solid #afcde6;
-                             border-radius:10px; padding:1px 8px;}
-                QPushButton:hover {background:#d1e8ff;}
-            """)
-            button.adjustSize()
-            button.clicked.connect(self.accept_answer)
-            self.setFixedWidth(self.width() + button.width() + 4)
-            self.answer_button = button
+            self.answer_button = self._action_button(answer, answer_accessible_name or "接梗：" + answer,
+                                                     self.accept_answer)
+        if defer:
+            self.defer_button = self._action_button(defer, defer, self.defer_answer)
         self.tail_x = self.width() / 2
 
         self._animation = QVariantAnimation(self)
@@ -92,6 +84,22 @@ class SpeechBubble(QWidget):
         self._hold_timer = QTimer(self)
         self._hold_timer.setSingleShot(True)
         self._hold_timer.timeout.connect(self.fade_out)
+
+    def _action_button(self, text, accessible_name, action):
+        button = QPushButton(text, self)
+        button.setAccessibleName(accessible_name)
+        button.setCursor(Qt.PointingHandCursor)
+        button.setFocusPolicy(Qt.NoFocus)
+        button.setFont(self._font)
+        button.setStyleSheet("""
+            QPushButton {color:#245783; background:#e4f1ff; border:1px solid #afcde6;
+                         border-radius:10px; padding:1px 8px;}
+            QPushButton:hover {background:#d1e8ff;}
+        """)
+        button.adjustSize()
+        button.clicked.connect(action)
+        self.setFixedWidth(self.width() + button.width() + 4)
+        return button
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -103,11 +111,17 @@ class SpeechBubble(QWidget):
         self._hold_timer.start(self.hold_ms)
 
     def accept_answer(self):
-        if self._closing or not self.isVisible() or not self.answer_button or not self.answer_button.isEnabled():
+        return self._finish_action(self.answer_button, self.answered)
+
+    def defer_answer(self):
+        return self._finish_action(self.defer_button, self.deferred)
+
+    def _finish_action(self, button, signal):
+        if self._closing or not self.isVisible() or not button or not button.isEnabled():
             return False
-        self.answer_button.setEnabled(False)
+        button.setEnabled(False)
         self.close()
-        self.answered.emit()
+        signal.emit()
         return True
 
     def _set_progress(self, value):
@@ -155,10 +169,12 @@ class SpeechBubble(QWidget):
                 self.tail_on_top = True
         self.tail_x = max(30.0, min(self.width() - 30.0, pet_geometry.center().x() - x))
         self.move(x, y)
-        if self.answer_button:
-            body_center = (16 if self.tail_on_top else 6) + (self.height() - 24) // 2
-            button = self.answer_button
-            button.move(self.width() - 17 - button.width(), body_center - button.height() // 2)
+        body_center = (16 if self.tail_on_top else 6) + (self.height() - 24) // 2
+        right = self.width() - 17
+        for button in (self.answer_button, self.defer_button):
+            if button:
+                button.move(right - button.width(), body_center - button.height() // 2)
+                right -= button.width() + 5
         self.update()
 
     def paintEvent(self, event):

@@ -27,7 +27,7 @@ from pet.exploration_agents import (
     build_request, build_website_reaction, parse_result, parse_website_reaction, parse_website_search,
     read_audio_transcript, read_website_page, website_links,
 )
-from pet.exploration_growth import FFMPEG_HELP, ffmpeg_install_command
+from pet.exploration_growth import FFMPEG_HELP, SHARE_LEARN_DAYS, ffmpeg_install_command
 from pet.exploration_panel import AgentSettingsPanel, ExplorationPanel, GrowthPanel, WebsiteSettingsPanel
 from pet.exploration_pictures import PICTURE_TIMEOUT, PictureCandidate, collect_pictures
 from pet.exploration_video import AudioSample, TimedText, VIDEO_TIMEOUT, VideoMaterial, collect_video, video_page
@@ -37,6 +37,7 @@ IDLE_BEFORE_EXPLORING = 10 * 60
 OUTING_INTERVAL = 15 * 60
 INVITATION_INTERVAL = (15 * 60, 45 * 60)
 INVITATION_QUIET_SECONDS = 30
+LEARNED_SHARE_QUIET_SECONDS = 3 * 60
 INVITATION_HOLD_MS = 8000
 DAILY_INVITATION_LIMIT = 3
 REQUEST_TIMEOUT_MS = 40_000
@@ -211,6 +212,7 @@ class ExplorationController(QObject):
                 installing=self.ffmpeg_install is not None or self.diary.growth.install_running(time.time()),
                 transcription=self.diary.growth.transcription_allowed(),
                 connected=bool(self._available_agents()),
+                feedback_days=self.diary.growth.sharing_feedback_days(),
             )
         except sqlite3.Error:
             self.growth_panel.status.setText(DIARY_ERROR)
@@ -764,6 +766,27 @@ class ExplorationController(QObject):
     def _touched(self):
         self.last_touch = time.monotonic()
 
+    def _defer_discovery(self, entry_id):
+        if self.closing or not self.is_active() or self.diary is None:
+            return
+        self._touched()
+        try:
+            if self.diary.growth.hold_discovery(entry_id, datetime.now()):
+                self.window.say("好，我先收着。", "whale")
+        except sqlite3.Error:
+            self.status = DIARY_ERROR
+        self._refresh()
+
+    def reset_sharing_behavior(self):
+        if self.closing or not self.is_active() or self.diary is None:
+            return
+        try:
+            self.diary.growth.reset_sharing(datetime.now())
+            self.growth_status = "恢复原来的分享节奏了，已经收好的发现还在。"
+        except sqlite3.Error:
+            self.growth_status = DIARY_ERROR
+        self._refresh_growth()
+
     def _accept_invitation(self, entry):
         if self.closing or not self.is_active() or self.diary is None:
             return
@@ -781,9 +804,14 @@ class ExplorationController(QObject):
             answer = f"上次你问「{entry['question']}」\n{entry['answer']}"
         elif entry["goal_answer"]:
             answer = f"我接着去找了「{entry['goal_question']}」\n{entry['goal_answer']}"
+        intro = []
+        if entry["held_for_later"]:
+            intro.append("你说先留着，我就收好啦。")
+        if entry["project_title"]:
+            intro.append(f"「{entry['project_title']}」又多了一页。")
         if not image.isNull():
             def reveal():
-                self._share_invited_note(entry["id"], answer or picture.reason, image)
+                self._share_invited_note(entry["id"], "\n".join([*intro, answer or picture.reason]), image)
 
             style = "eager" if answer or entry["familiar"] else (
                 "peek" if self.rng.random() < 0.30 else "normal")
@@ -792,7 +820,7 @@ class ExplorationController(QObject):
 
         reaction, observation = entry["reaction"], entry["observation"]
         text = reaction if reaction == observation else "\n".join(filter(None, (reaction, observation)))
-        self._share_invited_note(entry["id"], answer or text, QImage())
+        self._share_invited_note(entry["id"], "\n".join([*intro, answer or text]), QImage())
 
     def _share_invited_note(self, entry_id, text, image):
         if (self.closing or not self.is_active() or self.diary is None or not self.window.isVisible()
@@ -852,10 +880,16 @@ class ExplorationController(QObject):
                 return
         if entry is None:
             return
+        if (now - self.last_touch < LEARNED_SHARE_QUIET_SECONDS
+                and self.diary.growth.sharing_feedback_days() >= SHARE_LEARN_DAYS):
+            return
         if not self.diary.reserve_invitation(day, DAILY_INVITATION_LIMIT):
             self.next_invitation = float("inf")
             return
-        prompt = self.window.ask_to_share_exploration(lambda: self._accept_invitation(entry), INVITATION_HOLD_MS)
+        prompt = self.window.ask_to_share_exploration(
+            lambda: self._accept_invitation(entry), INVITATION_HOLD_MS,
+            on_defer=lambda: self._defer_discovery(entry["id"]),
+        )
         self._show_invitation(prompt)
 
     def _show_invitation(self, prompt):

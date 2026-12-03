@@ -8,9 +8,10 @@ from ipaddress import ip_address
 from pathlib import Path
 import re
 import sqlite3
-from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+import time
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
-from pet.exploration_growth import ExplorationGrowth, goal_key
+from pet.exploration_growth import ExplorationGrowth, curiosity_key, goal_key
 
 
 OPENAI_ENDPOINT = "https://api.openai.com/v1/responses"
@@ -106,6 +107,14 @@ def video_page(url):
 def exploration_source(url):
     video = video_page(url)
     return video[1] if video else url.partition("#")[0]
+
+
+def project_source(url):
+    parts = urlsplit(url)
+    query = sorted((key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
+                   if not key.lower().startswith("utm_") and key.lower() not in {"spm_id_from", "fbclid", "gclid"})
+    return parts._replace(scheme="", netloc=parts.netloc.lower().removeprefix("www."),
+                          query=urlencode(query), fragment="").geturl()
 
 
 def within_website(host, domain):
@@ -532,13 +541,20 @@ class ExplorationDiary:
                     if not answered:
                         # Still a diary entry, but there is no answer to bring back.
                         self.db.execute("UPDATE outings SET shared = 1 WHERE id = ?", (outing_id,))
+            project_subject = (discovery.subject or discovery.liked_detail) if evidence else ""
             if goal_id is not None:
                 answer = discovery.followup_answer if evidence and source != avoid_url else ""
                 answered = self.growth.finish(goal_id, outing_id, answer=answer, blocked_video=blocked_video,
                                               alternative_tried=alternative_tried)
-                if discovery and not answered:
+                if answered and self.growth.record_project_evidence(
+                    outing_id, project_subject, project_source(source), answered_goal=goal_id,
+                ):
+                    self.growth.remember(outing_id, discovery.next_topic)
+                elif discovery and not answered:
                     self.db.execute("UPDATE outings SET shared=1 WHERE id=?", (outing_id,))
             elif question_id is None and evidence:
+                if curiosity_key(discovery.next_topic) or curiosity_key(discovery.liked_detail):
+                    self.growth.record_project_evidence(outing_id, project_subject, project_source(source))
                 self.growth.remember(outing_id, discovery.next_topic)
             if discovery and website:
                 inserted = self.db.execute("""
@@ -601,9 +617,12 @@ class ExplorationDiary:
         ).fetchone()
         return ExplorationPicture(**dict(row)) if row is not None else None
 
-    def latest_unshared(self):
+    def latest_unshared(self, *, now=None):
         return self.db.execute("""
-            SELECT o.*, q.question, q.answer, g.question AS goal_question, g.answer AS goal_answer, EXISTS (
+            SELECT o.*, q.question, q.answer, g.question AS goal_question, g.answer AS goal_answer,
+                   (h.id IS NOT NULL) AS held_for_later,
+                   CASE WHEN g.id IS NOT NULL AND p.started_from <= o.id THEN p.title END AS project_title,
+                   EXISTS (
                 SELECT 1 FROM exploration_impressions past JOIN outings prev ON prev.id = past.outing_id
                 WHERE i.liked_detail != '' AND past.liked_detail = i.liked_detail AND past.source != i.source
                     AND prev.local_day < o.local_day
@@ -611,9 +630,12 @@ class ExplorationDiary:
             FROM outings o LEFT JOIN shared_questions q ON q.answer_id = o.id
             LEFT JOIN exploration_impressions i ON i.outing_id = o.id
             LEFT JOIN exploration_goals g ON g.answer_id = o.id
-            WHERE o.state = 'done' AND o.shared = 0
-            ORDER BY (q.id IS NOT NULL) DESC, (g.id IS NOT NULL) DESC, o.id DESC LIMIT 1
-        """).fetchone()
+            LEFT JOIN exploration_sharing_feedback h ON h.outing_id=o.id
+            LEFT JOIN exploration_project_evidence e ON e.outing_id=o.id
+            LEFT JOIN exploration_projects p ON p.subject_key=e.subject_key
+            WHERE o.state = 'done' AND o.shared = 0 AND (h.hold_until IS NULL OR h.hold_until <= ?)
+            ORDER BY (q.id IS NOT NULL) DESC, (g.id IS NOT NULL) DESC, (h.id IS NOT NULL) DESC, o.id DESC LIMIT 1
+        """, (time.time() if now is None else now,)).fetchone()
 
     def mark_shared(self, outing_id):
         with self.db:
@@ -623,7 +645,9 @@ class ExplorationDiary:
                 return False
             self.db.execute("""UPDATE outings SET shared = 1 WHERE id < ? AND state = 'done' AND shared = 0
                 AND id NOT IN (SELECT answer_id FROM shared_questions WHERE answer_id IS NOT NULL)
-                AND id NOT IN (SELECT answer_id FROM exploration_goals WHERE answer_id IS NOT NULL)""", (outing_id,))
+                AND id NOT IN (SELECT answer_id FROM exploration_goals WHERE answer_id IS NOT NULL)
+                AND id NOT IN (SELECT outing_id FROM exploration_sharing_feedback WHERE outing_id IS NOT NULL)
+            """, (outing_id,))
             return True
 
     def reserve_invitation(self, day, limit, *, goal_id=None):

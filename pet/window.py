@@ -463,10 +463,10 @@ class PetWindow(QWidget):
     def say(self, text, mood, *, hold_ms=None):
         return self._show_speech_bubble(Reply(text, mood), hold_ms=hold_ms)
 
-    def ask_to_share_exploration(self, on_reply, hold_ms):
+    def ask_to_share_exploration(self, on_reply, hold_ms, *, on_defer=None):
         return self._show_speech_bubble(
             Reply("在吗？", "whale"), answer="在呀", hold_ms=hold_ms,
-            on_answer=on_reply, answer_on_pet_tap=True,
+            on_answer=on_reply, answer_on_pet_tap=True, on_defer=on_defer,
         )
 
     def ask_about_exploration_capability(self, on_reply, hold_ms):
@@ -480,15 +480,20 @@ class PetWindow(QWidget):
         popup = DiscoveryBubble(text, image, self._pet_size, self, on_question=on_question, replacing=replacing)
         return self._present_speech_bubble(popup)
 
-    def _show_speech_bubble(self, reply, *, answer="", hold_ms=None, on_answer=None, answer_on_pet_tap=False):
+    def _show_speech_bubble(self, reply, *, answer="", hold_ms=None, on_answer=None,
+                            answer_on_pet_tap=False, on_defer=None):
         """Replace the previous reply without an old timer hiding the new one."""
         self._dismiss_speech_bubble()
         if isinstance(reply, str):
             reply = Reply(reply, "bubbles")
         popup = SpeechBubble(reply, self._character, self._pet_size, self, answer=answer, hold_ms=hold_ms,
-                             answer_accessible_name=answer if on_answer else "", answer_on_pet_tap=answer_on_pet_tap)
+                             answer_accessible_name=answer if on_answer else "", answer_on_pet_tap=answer_on_pet_tap,
+                             defer="忙时先留着" if on_defer else "")
         if answer:
             popup.answered.connect(on_answer if on_answer is not None else self.joke_answered)
+        if on_defer:
+            popup.defer_button.setToolTip("先收好这份发现，等我有空再来。")
+            popup.deferred.connect(on_defer)
         return self._present_speech_bubble(popup)
 
     def _present_speech_bubble(self, popup):

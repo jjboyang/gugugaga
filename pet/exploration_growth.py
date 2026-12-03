@@ -22,6 +22,8 @@ FFMPEG_HELP = "https://github.com/jjboyang/gugugaga#读取视频片段"
 MAX_ACTIVE_GOALS = 3
 MAX_ATTEMPTS = 3
 INSTALL_LEASE_SECONDS = 3600
+SHARE_HOLD_SECONDS = 30 * 60
+SHARE_LEARN_DAYS = 2
 
 
 def ffmpeg_install_command():
@@ -36,6 +38,11 @@ def ffmpeg_install_command():
 
 def goal_key(question):
     return re.sub(r"[\W_]+", "", question.casefold())
+
+
+def curiosity_key(text):
+    key = goal_key(text)
+    return key if key not in {"无", "暂无", "没有", "不想继续", "其他", "未知"} else ""
 
 
 class ExplorationGrowth:
@@ -58,7 +65,78 @@ class ExplorationGrowth:
                 prompted INTEGER NOT NULL DEFAULT 0,
                 install_started REAL
             );
+            CREATE TABLE IF NOT EXISTS exploration_sharing_feedback (
+                id INTEGER PRIMARY KEY,
+                outing_id INTEGER UNIQUE REFERENCES outings(id),
+                local_day TEXT NOT NULL,
+                recorded_at REAL NOT NULL,
+                hold_until REAL
+            );
+            CREATE TABLE IF NOT EXISTS exploration_project_evidence (
+                outing_id INTEGER PRIMARY KEY REFERENCES outings(id),
+                subject_key TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                source TEXT NOT NULL,
+                own_answer INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS project_evidence_by_subject ON exploration_project_evidence(subject_key);
+            CREATE TABLE IF NOT EXISTS exploration_projects (
+                subject_key TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                started_from INTEGER NOT NULL REFERENCES outings(id)
+            );
         """)
+
+    def hold_discovery(self, outing_id, now):
+        with self.db:
+            return bool(self.db.execute("""
+                INSERT INTO exploration_sharing_feedback(outing_id, local_day, recorded_at, hold_until)
+                SELECT id, ?, ?, ? FROM outings WHERE id=? AND state='done' AND shared=0
+                ON CONFLICT(outing_id) DO UPDATE SET hold_until=excluded.hold_until
+            """, (now.date().isoformat(), now.timestamp(), now.timestamp() + SHARE_HOLD_SECONDS, outing_id)).rowcount)
+
+    def sharing_feedback_days(self):
+        return self.db.execute("""
+            SELECT COUNT(DISTINCT local_day) FROM exploration_sharing_feedback
+            WHERE outing_id IS NOT NULL AND id > COALESCE(
+                (SELECT MAX(id) FROM exploration_sharing_feedback WHERE outing_id IS NULL), 0
+            )
+        """).fetchone()[0]
+
+    def reset_sharing(self, now):
+        with self.db:
+            self.db.execute("""
+                INSERT INTO exploration_sharing_feedback(local_day, recorded_at) VALUES (?, ?)
+            """, (now.date().isoformat(), now.timestamp()))
+
+    def record_project_evidence(self, outing_id, subject, source, *, answered_goal=None):
+        """An answer follows the subject that originally prompted her question."""
+        if answered_goal is not None:
+            origin = self.db.execute("""
+                SELECT e.subject FROM exploration_goals g
+                JOIN exploration_project_evidence e ON e.outing_id=g.origin_id WHERE g.id=?
+            """, (answered_goal,)).fetchone()
+            if origin:
+                subject = origin["subject"]
+        key = curiosity_key(subject)
+        if not key:
+            return False
+        self.db.execute("""
+            INSERT OR IGNORE INTO exploration_project_evidence VALUES (?, ?, ?, ?, ?)
+        """, (outing_id, key, subject, source, answered_goal is not None))
+        self.db.execute("""
+            WITH independent AS (
+                SELECT MIN(o.local_day) AS first_day, MAX(e.own_answer) AS own_answer
+                FROM exploration_project_evidence e JOIN outings o ON o.id=e.outing_id
+                WHERE e.subject_key=:key GROUP BY e.source
+            )
+            INSERT OR IGNORE INTO exploration_projects(subject_key, title, started_from)
+            SELECT :key, :title, :outing WHERE EXISTS (
+                SELECT COUNT(*) FROM independent
+                HAVING COUNT(*)>=3 AND COUNT(DISTINCT first_day)>=2 AND MAX(own_answer)=1
+            )
+        """, {"key": key, "title": f"我的{subject}观察册", "outing": outing_id})
+        return self.db.execute("SELECT 1 FROM exploration_projects WHERE subject_key=?", (key,)).fetchone() is not None
 
     def transcription_allowed(self):
         row = self.db.execute(
@@ -73,8 +151,8 @@ class ExplorationGrowth:
         """, (TRANSCRIPTION_KEY, allowed))
 
     def remember(self, outing_id, question):
-        key = goal_key(question)
-        if not key or key in {"无", "暂无", "没有", "不想继续"}:
+        key = curiosity_key(question)
+        if not key:
             return
         self.db.execute("""
             INSERT OR IGNORE INTO exploration_goals(origin_id, question, question_key)
@@ -92,6 +170,10 @@ class ExplorationGrowth:
             WHERE g.state IN ('open', 'alternative') AND (
                 g.last_attempt IS NULL OR EXISTS (SELECT 1 FROM outings WHERE id > g.last_attempt)
             )
+            AND (NOT EXISTS (
+                SELECT 1 FROM exploration_project_evidence e JOIN exploration_projects p USING(subject_key)
+                WHERE e.outing_id=g.origin_id AND e.own_answer=1
+            ) OR EXISTS (SELECT 1 FROM outings WHERE id > g.origin_id))
             ORDER BY (g.install_choice = 'approved') DESC, (g.state = 'alternative') DESC,
                      COALESCE(g.last_attempt, 0), g.id LIMIT 1
         """).fetchone()

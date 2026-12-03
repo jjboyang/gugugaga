@@ -9,7 +9,7 @@ from uuid import uuid4
 from PySide6.QtCore import QEvent, QRect, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QImage, QPainter
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
+    QAbstractSpinBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLayout,
     QLineEdit, QProgressBar, QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
@@ -17,7 +17,7 @@ from pet.exploration import (
     AgentConnection, DEEPSEEK_MODEL, DEEPSEEK_SEARCH_ENDPOINT, DIFY_ENDPOINT,
     ExplorationSettings, OPENAI_ENDPOINT, public_url, read_url, website_domain,
 )
-from pet.exploration_growth import INSTALL_FFMPEG, PUBLIC_SOURCES, PUBLIC_TRANSCRIPTION
+from pet.exploration_growth import INSTALL_FFMPEG, PUBLIC_SOURCES, PUBLIC_TRANSCRIPTION, SHARE_LEARN_DAYS
 from pet.exploration_ui import (
     ConnectorPicker, Toggle, add_card, button, card_list, character, header, label, surface, themed_layout,
 )
@@ -433,8 +433,8 @@ class GrowthPanel(QDialog):
         self.goal_id = None
         self.can_install = self.installing = False
         self.setWindowTitle("大肥鱼的好奇清单")
-        self.setMinimumHeight(460)
-        layout = themed_layout(self, 660, 550)
+        layout = themed_layout(self, 660, 560)
+        layout.setSizeConstraint(QLayout.SetMinimumSize)
         banner, _ = header("她的好奇清单", "thinking", art_size=58)
         layout.addWidget(banner)
         self.status = label(role="muted", wrap=True)
@@ -456,6 +456,8 @@ class GrowthPanel(QDialog):
         self.summary.setMinimumHeight(64)
         self.summary.viewport().setAutoFillBackground(False)
         summary_text = QWidget()
+        summary_text.setObjectName("goalSummary")
+        summary_text.setStyleSheet("QWidget#goalSummary { background: #fcfdff; }")
         self.summary.setWidget(summary_text)
         summary_layout = QVBoxLayout(summary_text)
         summary_layout.setContentsMargins(0, 0, 4, 0)
@@ -489,6 +491,16 @@ class GrowthPanel(QDialog):
         content.addWidget(detail, 2)
         layout.addLayout(content, 1)
 
+        self.sharing = surface()
+        sharing_layout = QHBoxLayout(self.sharing)
+        sharing_layout.setContentsMargins(13, 6, 13, 6)
+        self.sharing_status = label(role="muted", wrap=True)
+        sharing_layout.addWidget(self.sharing_status, 1)
+        reset = button("恢复原来的节奏")
+        reset.clicked.connect(controller.reset_sharing_behavior)
+        sharing_layout.addWidget(reset)
+        layout.addWidget(self.sharing)
+
         capabilities = surface()
         summary = QVBoxLayout(capabilities)
         summary.setContentsMargins(13, 10, 13, 10)
@@ -500,7 +512,7 @@ class GrowthPanel(QDialog):
             summary.addWidget(row)
         layout.addWidget(capabilities)
 
-    def refresh(self, rows, status, *, ffmpeg, can_install, installing, transcription, connected):
+    def refresh(self, rows, status, *, ffmpeg, can_install, installing, transcription, connected, feedback_days=0):
         self.can_install, self.installing = can_install, installing
         selected = self.goals.currentRow()
         selected_id = self.rows[selected]["id"] if 0 <= selected < len(self.rows) else None
@@ -516,6 +528,9 @@ class GrowthPanel(QDialog):
         self._show_goal(self.goals.currentRow())
         self.status.setText(status)
         self.status.setVisible(bool(status))
+        self.sharing_status.setText("她学会先把发现收好，等你空闲久一点再来问。"
+                                    if feedback_days >= SHARE_LEARN_DAYS else "她记下了你说的「忙时先留着」。")
+        self.sharing.setVisible(feedback_days > 0)
         labels = (
             (INSTALL_FFMPEG, "已就绪" if ffmpeg else "需要你确认安装"),
             (PUBLIC_TRANSCRIPTION, "已授权" if transcription else "可在设置里授权"),
@@ -560,7 +575,7 @@ class GrowthPanel(QDialog):
     def _fit_summary(self):
         width = max(1, self.summary.viewport().width() - 4)
         for field in (self.title, self.detail):
-            field.setMinimumHeight(field.heightForWidth(width))
+            field.setMinimumHeight(max(0, field.heightForWidth(width)))
 
     def eventFilter(self, watched, event):
         if watched is self.summary.viewport() and event.type() == QEvent.Resize:
