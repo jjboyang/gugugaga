@@ -1,9 +1,10 @@
 """Exercise explicit shares, timestamped media, and reuse in exploration."""
-from datetime import datetime
+from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import unittest
@@ -17,11 +18,13 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
 from pet.exploration import (
-    Activity, AgentConnection, DEEPSEEK_MODEL, DEEPSEEK_SEARCH_ENDPOINT, Discovery, OPENAI_ENDPOINT, choose_activity,
+    Activity, AgentConnection, DEEPSEEK_MODEL, DEEPSEEK_SEARCH_ENDPOINT, Discovery, ExplorationDiary,
+    OPENAI_ENDPOINT, choose_activity,
 )
 from pet.exploration_controller import ExplorationController
 from pet.exploration_video import TimedText, VideoMaterial, _windows
-from pet.family_share_memory import ShareReading
+from pet.family_recall import recall_query
+from pet.family_share_memory import ShareReading, SharedMessage
 from pet.family_shares import parse_shared_message, public_landing, read_shared_media, read_track
 from pet.window import PetWindow
 
@@ -71,6 +74,84 @@ class FamilyShareMediaTests(unittest.TestCase):
         self.assertEqual((result.title, result.artist), ("At the coast", "A singer"))
         with self.assertRaisesRegex(ValueError, "作品链接"):
             parse_shared_message("https://a.y.qq.com.attacker.test/share")
+
+
+class FamilyRecallTests(unittest.TestCase):
+    def test_recall_accepts_statements_short_words_dates_and_titles(self):
+        today = date(2026, 12, 3)
+        for message in ("记得海鸥吗", "之前说过我喜欢海鸥", "上回发过海鸥视频", "之前发给你的海鸥视频",
+                        "你记得吗，之前那个海鸥视频", "我跟你提过海鸥", "12月1号发的海鸥", "海鸥视频你还有印象么"):
+            with self.subTest(message=message):
+                self.assertIn("海鸥", recall_query(message, today=today).phrases)
+        query = recall_query("你帮我回忆一下，上周发的音乐", today=today)
+        self.assertEqual((query.kind, query.days), ("music", (date(2026, 11, 23), date(2026, 11, 30))))
+        self.assertEqual(recall_query("记得那首《有没有》吗").phrases, ("有没有",))
+        for message in ("记得明天提醒我开会", "记得明天开会", "我最近爱听《记得》", "我今天又去看海了"):
+            self.assertIsNone(recall_query(message), message)
+
+    def test_upgrade_indexes_legacy_shares_beyond_the_display_limit_and_resumes(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "diary.sqlite3"
+            diary = ExplorationDiary(path)
+            old = diary.family_shares.save(SharedMessage("带去散步的歌", kind="music", title="十年"), False, 1)
+            diary.family_shares.append_turn(old, "那天海鸥还在栏杆上站着")
+            for i in range(105):
+                diary.family_shares.save(SharedMessage(f"路上的见闻{i}"), False, i + 2)
+            diary.close()
+            with sqlite3.connect(path) as legacy:
+                legacy.executescript("""
+                    DROP TABLE family_recall_terms;
+                    DROP TABLE family_recall_progress;
+                    ALTER TABLE family_chat_turns DROP COLUMN created;
+                """)
+
+            diary = ExplorationDiary(path)
+            memory = diary.family_shares
+            self.assertNotIn(old, [row["id"] for row in memory.recent()])
+            self.assertFalse(memory.recall.backfill())
+            diary.close()
+
+            diary = ExplorationDiary(path)
+            try:
+                memory = diary.family_shares
+                current = memory.save(SharedMessage("之前说过海鸥"), False, 200)
+                self.assertTrue(memory.recall.backfill())
+                hits = memory.recall.search(recall_query("之前说过海鸥"), current)
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(hits[0]["title"], "十年")
+                self.assertIn("海鸥", hits[0]["user_message"])
+                self.assertIn("thread_date", hits[0])
+                self.assertFalse(memory.topics())
+            finally:
+                diary.close()
+
+    def test_short_keyword_is_filtered_by_local_date_and_media_type(self):
+        with TemporaryDirectory() as folder:
+            diary = ExplorationDiary(Path(folder) / "diary.sqlite3")
+            try:
+                memory = diary.family_shares
+                last_week = datetime(2026, 11, 27, 23, 30).timestamp()
+                this_week = datetime(2026, 12, 2, 11).timestamp()
+                video = memory.save(SharedMessage("很大的风", "video", note="很大的风", title="港口散步"), False, last_week)
+                memory.save(SharedMessage("海鸥", "video", title="晚点拍的海鸥"), False, this_week)
+                memory.save(SharedMessage("海鸥", "music", title="海鸥"), False, last_week)
+                revision = memory.begin_read(video)["revision"]
+                memory.finish_read(video, revision, ShareReading("海港见闻", evidence="海鸥迎着风。", jpeg=b"old frame"))
+                query = recall_query("上周发过的海鸥视频", today=date(2026, 12, 3))
+                hits = memory.recall.search(query, 0)
+                self.assertEqual(hits, [{"kind": "video", "date": "2026-11-27", "title": "港口散步",
+                                         "user_message": "很大的风", "subtitle": "海鸥迎着风。"}])
+                older_topic = memory.save(SharedMessage("周末看鸟"), False, datetime(2026, 10, 1).timestamp())
+                with patch("pet.family_share_memory.time", return_value=last_week):
+                    memory.append_turn(older_topic, "上周拍到了一只白鹭")
+                followup = memory.recall.search(recall_query("上周说过白鹭", today=date(2026, 12, 3)), 0)
+                self.assertEqual(followup[0]["date"], "2026-11-27")
+                for i in range(5):
+                    memory.save(SharedMessage(f"第{i}支海鸥短片", "video", title=f"海鸥短片{i}"), False, last_week)
+                self.assertEqual(len(memory.recall.search(query, 0)), 3)
+                self.assertFalse(memory.recall.search(recall_query("之前发过北极熊"), 0))
+            finally:
+                diary.close()
 
 
 class FamilyShareAppTests(unittest.TestCase):
@@ -276,6 +357,46 @@ class FamilyShareAppTests(unittest.TestCase):
         self.assertNotIn("frame_attached", text_input["current_work"])
         self.assertNotIn("tools", requests[1])
         self.assertEqual(panel.reply.text(), "原来你喜欢它安静的感觉。")
+
+    def test_a_past_statement_recalls_only_relevant_excerpt_and_keeps_normal_chat_scoped(self):
+        memory = self.exploration.diary.family_shares
+        share_id = memory.save(SharedMessage("港口散步", "video", "https://b23.tv/memory", "喜欢风大的时候", title="港口散步"),
+                               False, datetime(2026, 5, 7).timestamp())
+        memory.append_turn(share_id, "那天海鸥还在栏杆上站着")
+        memory.save(SharedMessage("还记得海鸥和那只北极熊吗"), False, 100)
+        memory.save(SharedMessage("另一个无关的私密话题"), False, 99)
+        requests = self.configure_model([
+            (200, {"reply": "港口散步那回，你说海鸥站在栏杆上。", "basis": "message"}),
+            (200, {"reply": "今天要不要先吃点什么？", "basis": "message"}),
+        ])
+        self.window.family_share_requested.emit()
+        panel = self.exploration.family_share.panel
+        panel._start_topic()
+        self.send("之前说过我喜欢海鸥")
+        self.wait_for_reply()
+        self.assertIn("港口散步", panel.reply.text())
+        panel._start_topic()
+        self.send("今天想吃白米饭")
+        self.wait_for_reply()
+        first, second = [json.loads(body["messages"][-1]["content"]) for body in requests]
+        self.assertEqual(len(first["past_memories"]), 1)
+        self.assertEqual(first["past_memories"][0]["user_message"], "那天海鸥还在栏杆上站着")
+        self.assertNotIn("b23.tv", json.dumps(first))
+        self.assertNotIn("past_memories", second)
+
+    def test_recall_can_answer_locally_and_asks_for_a_clue_on_a_miss(self):
+        memory = self.exploration.diary.family_shares
+        memory.save(SharedMessage("雨天去拍海鸥，看它飞到屋檐下。"), False, datetime(2026, 6, 4).timestamp())
+        self.window.family_share_requested.emit()
+        panel = self.exploration.family_share.panel
+        panel._start_topic()
+        with patch.object(memory.recall, "backfill", side_effect=(False, True)) as backfill:
+            self.send("还记得海鸥吗")
+            self.wait_for_reply()
+            self.assertEqual(backfill.call_count, 2)
+        self.assertIn("屋檐下", panel.reply.text())
+        self.send("之前说过章鱼")
+        self.assertIn("没对上", panel.displayed_turns[-1][1])
 
     def test_old_shares_can_be_continued_after_restart_or_replaced_by_a_new_topic(self):
         self.window.family_share_requested.emit()

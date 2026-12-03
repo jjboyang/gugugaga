@@ -13,7 +13,8 @@ from PySide6.QtWidgets import QDialog, QHBoxLayout, QPlainTextEdit, QScrollArea,
 
 from pet.exploration_ui import Toggle, add_card, button, card_list, header, label, surface, themed_layout
 from pet.exploration_video import VIDEO_TIMEOUT, playback_url, timestamp_text
-from pet.family_chat import FamilyChatClient, HISTORY_TURNS, build_prompt, local_reply
+from pet.family_chat import FamilyChatClient, HISTORY_TURNS, build_prompt, local_recall_reply, local_reply
+from pet.family_recall import recall_query
 from pet.family_share_memory import ShareReading
 from pet.family_shares import LINK, classify_link, parse_shared_message, read_shared_media
 
@@ -272,6 +273,8 @@ class FamilyShareController(QObject):
         self.job = None
         self.timer = QTimer(self, interval=100)
         self.timer.timeout.connect(self._check_read)
+        self.recall_timer = QTimer(self, interval=5, singleShot=True)
+        self.recall_timer.timeout.connect(self._resume_reply)
         window.family_share_requested.connect(self.open)
 
     def is_open(self):
@@ -396,7 +399,7 @@ class FamilyShareController(QObject):
             self.panel.show_error(SHARE_ERROR)
 
     def _start_reply(self):
-        while self.memory is not None and self.replying is None:
+        while self.memory is not None and self.replying is None and not self.recall_timer.isActive():
             ticket = next((ticket for ticket in self.reply_queue if not self._is_reading(ticket[0])), None)
             if ticket is None:
                 return
@@ -411,7 +414,14 @@ class FamilyShareController(QObject):
                     continue
                 latest = turns[-1]["text"] if position else (
                     row["text"] if row["kind"] == "text" else row["note"] or "（分享了这个作品）")
-                fallback = local_reply(row, latest, position)
+                memories = None
+                if query := recall_query(latest):
+                    if (query.phrases or query.days) and not self.memory.recall.backfill():
+                        self.reply_queue.appendleft(ticket)
+                        self.recall_timer.start()
+                        return
+                    memories = self.memory.recall.search(query, share_id)
+                fallback = local_reply(row, latest, position) if memories is None else local_recall_reply(memories)
                 agent = self.chat_agent()
                 secret = self.read_key(agent) if agent else None
                 if not secret:
@@ -420,18 +430,23 @@ class FamilyShareController(QObject):
                 opening = (self.memory.root_reply(share_id) or row["reply"]) if position else ""
                 history = turns[:-1]
                 self.replying = ticket
-                self._request_reply(ticket, row, latest, history, opening, agent, secret, fallback)
+                self._request_reply(ticket, row, latest, history, opening, agent, secret, fallback, memories)
             except sqlite3.Error:
                 self.panel.show_error(SHARE_ERROR)
 
-    def _request_reply(self, ticket, row, latest, history, opening, agent, secret, fallback, *, with_frame=True):
-        context, frame = build_prompt(row, latest, history, opening, with_frame=with_frame)
+    def _resume_reply(self):
+        self._start_reply()
+        if not self.recall_timer.isActive():
+            self._refresh()
+
+    def _request_reply(self, ticket, row, latest, history, opening, agent, secret, fallback, memories, *, with_frame=True):
+        context, frame = build_prompt(row, latest, history, opening, with_frame=with_frame, memories=memories)
 
         def finished(output, retry_without_frame):
             if self.memory is None or self.replying != ticket:
                 return
             if retry_without_frame and frame:
-                self._request_reply(ticket, row, latest, history, opening, agent, secret, fallback, with_frame=False)
+                self._request_reply(ticket, row, latest, history, opening, agent, secret, fallback, memories, with_frame=False)
                 return
             self.replying = None
             try:
@@ -493,6 +508,7 @@ class FamilyShareController(QObject):
         self.replying = None
         self.reply_queue.clear()
         self.timer.stop()
+        self.recall_timer.stop()
         if self.job:
             self.job[2].set()
             self.job = None

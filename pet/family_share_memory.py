@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from time import time
 
 from pet.exploration_growth import goal_key
+from pet.family_recall import FamilyRecall
 
 
 @dataclass(frozen=True)
@@ -50,18 +52,24 @@ class FamilyShares:
                 position INTEGER NOT NULL,
                 text TEXT NOT NULL,
                 reply TEXT NOT NULL DEFAULT '',
+                created REAL,
                 PRIMARY KEY (share_id, position)
             );
         """)
+        if not any(column["name"] == "created" for column in db.execute("PRAGMA table_info(family_chat_turns)")):
+            db.execute("ALTER TABLE family_chat_turns ADD COLUMN created REAL")
+        self.recall = FamilyRecall(db)
 
     def save(self, message, use_for_exploration, now):
         reply = "鲸鲸，记下来啦。" if message.kind == "text" else "链接收下啦。"
         with self.db:
-            return self.db.execute("""
+            share_id = self.db.execute("""
                 INSERT INTO family_shares(created,text,kind,url,note,topic,title,artist,start_ms,use_for_exploration,reply)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?)
             """, (now, message.text, message.kind, message.url, message.note, message.topic, message.title,
                   message.artist, message.start_ms, use_for_exploration, reply)).lastrowid
+            self.recall.index_share(share_id)
+            return share_id
 
     def recent(self):
         return self.db.execute("""
@@ -75,10 +83,11 @@ class FamilyShares:
     def append_turn(self, share_id, text):
         with self.db:
             position, = self.db.execute("""
-                INSERT INTO family_chat_turns(share_id,position,text)
-                SELECT ?, COALESCE(MAX(position),0)+1, ? FROM family_chat_turns WHERE share_id=?
+                INSERT INTO family_chat_turns(share_id,position,text,created)
+                SELECT ?, COALESCE(MAX(position),0)+1, ?, ? FROM family_chat_turns WHERE share_id=?
                 RETURNING position
-            """, (share_id, text, share_id)).fetchone()
+            """, (share_id, text, time(), share_id)).fetchone()
+            self.recall.index_turn(share_id, position, text)
             return position
 
     def turns(self, share_id, *, before=None, limit=50):
@@ -114,7 +123,7 @@ class FamilyShares:
 
     def finish_read(self, share_id, revision, reading):
         with self.db:
-            self.db.execute("""
+            updated = self.db.execute("""
                 UPDATE family_shares SET reply=?,
                     title=COALESCE(NULLIF(?,''), title), artist=COALESCE(NULLIF(?,''), artist),
                     url=COALESCE(NULLIF(?,''), url),
@@ -122,7 +131,9 @@ class FamilyShares:
                     jpeg=COALESCE(?,jpeg), frame_ms=COALESCE(?,frame_ms)
                 WHERE id=? AND revision=?
             """, (reading.reply, reading.title, reading.artist, reading.url, reading.evidence,
-                  reading.evidence_ms, reading.jpeg, reading.frame_ms, share_id, revision))
+                  reading.evidence_ms, reading.jpeg, reading.frame_ms, share_id, revision)).rowcount
+            if updated:
+                self.recall.index_share(share_id, replace=True)
 
     def set_use(self, share_id, enabled):
         with self.db:
