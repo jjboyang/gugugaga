@@ -35,6 +35,9 @@ class RigPose:
     mouth_surprised: float = 0.0
     sleep_blend: float = 0.0
     drag_blend: float = 0.0
+    cheer_lift: float = 0.0
+    cheer_stars: float = 0.0
+    hem_pull: float = 0.0
     suspension: float = 0.0
     # These describe the logical action, rather than a discontinuity in the
     # physical pose; zero-time transitions may update them without moving bones.
@@ -77,6 +80,23 @@ def _clamp(value, low, high):
 def _smoothstep(value):
     value = _clamp(value, 0.0, 1.0)
     return value * value * (3.0 - 2.0 * value)
+
+
+def seated_cheer(pose, progress, motion=1.0):
+    """Smile first, lift hands, then tap one toe twice with the seat planted."""
+    p = progress
+    lift = _smoothstep((p - 0.09) / 0.20) * (1 - _smoothstep((p - 0.72) / 0.22))
+    smile = _smoothstep(p / 0.14) * (1 - _smoothstep((p - 0.80) / 0.18))
+    toe_phase = _clamp((p - 0.32) / 0.41, 0, 1)
+    toe = math.sin(math.tau * toe_phase) ** 2 * motion
+    pose.eye_open = min(pose.eye_open, 1 - smile)
+    pose.cheer_lift = lift
+    pose.cheer_stars = _smoothstep((p - 0.28) / 0.08) * (1 - _smoothstep((p - 0.55) / 0.15))
+    pose.nodes["head"].angle += 2.5 * lift * motion
+    pose.nodes["arm_left"].dy -= 4 * lift * motion
+    pose.nodes["arm_right"].dy -= 5 * lift * motion
+    pose.nodes["leg_right"].dy -= 9 * toe
+    pose.nodes["leg_right"].angle += 12 * toe
 
 
 class _Spring:
@@ -150,13 +170,14 @@ class RigMotion:
         self._next_blink = self._random.uniform(2.2, 4.5)
         self._drag_event_driven = False
         self._last_drag_event = 0.0
-        self._drag_event_angle = 0.0
+        self._drag_event_angle = self._drag_vertical = 0.0
         self._springs = {}
         for bone in _BONES:
             default = NodePose(opacity=0.0 if bone == "book" else 1.0)
             for channel in _CHANNELS:
                 self._springs[(bone, channel)] = _Spring(getattr(default, channel))
         self._springs[("root", "angle")] = _Pendulum(0.0)
+        self._hem_spring = _Pendulum(0.0)
         self._face = {name: _Spring(value) for name, value in _FACE_DEFAULTS.items()}
         if self._phase == "sleep":
             self._face["eye_open"].value = 0.0
@@ -170,7 +191,7 @@ class RigMotion:
         self.cancel_idle_actions()
         self._drag_event_driven = True
         self._last_drag_event = self._time
-        self._drag_event_angle = 0.0
+        self._drag_event_angle = self._drag_vertical = 0.0
         for name, value in (("drag_blend", 1.0), ("sleep_blend", 0.0),
                             ("eye_open", 1.0), ("suspension", 1.0)):
             self._face[name].value = value
@@ -182,10 +203,11 @@ class RigMotion:
         self._face["drag_blend"].velocity = 0.0
         self._drag_event_driven = False
 
-    def note_drag_motion(self, angle):
+    def note_drag_motion(self, angle, vertical=0.0):
         """Record fresh input separately from timer samples of an old angle."""
         angle = float(angle)
         self._drag_event_angle = _clamp(angle, -26.0, 26.0) if math.isfinite(angle) else 0.0
+        self._drag_vertical = _clamp(vertical, -1, 1) if math.isfinite(vertical) else 0.0
         self._last_drag_event = self._time
         self._drag_event_driven = True
 
@@ -289,12 +311,7 @@ class RigMotion:
             face["gaze_y"] = 0.25
             face["mouth_open"] = 0.08
         elif phase == "done":
-            greeting = math.exp(-age * 0.75)
-            root.dy -= 3.0 * motion * greeting * max(0.0, math.sin(age * 6.0))
-            head.angle = -2.0 * greeting + 0.7 * wave(0.4)
-            left.angle = -4.0
-            right.angle = -10.0 - 5.0 * wave(1.7)
-            face["mouth_open"] = 0.30 + 0.22 * greeting
+            head.angle = -1.0 * motion
         elif phase == "sleep":
             face["sleep_blend"] = 1.0
             # The original sleep drawing already bows its head. Only breathe
@@ -341,7 +358,7 @@ class RigMotion:
             face["suspension"] = 1.0
             # In Qt's y-down coordinates a clockwise rotation about the grip
             # makes the body below it lag left during a rightward mouse move.
-            root.angle = drag_angle * (0.12 if self.reduced_motion else 0.25)
+            root.angle = drag_angle * (0.12 if self.reduced_motion else 0.44)
             root.dx = root.dy = 0.0
             body.dx = body.dy = head.dx = head.dy = 0.0
             body.sx = body.sy = 1.0
@@ -361,7 +378,7 @@ class RigMotion:
             nodes["leg_left"].angle = 4.0 * wave(1.6)
             nodes["leg_right"].angle = -4.0 * wave(1.6)
 
-        if phase == "idle" and action in {"knock", "hop", "wave"}:
+        if phase == "idle" and action in {"knock", "wave"}:
             self._idle_targets(nodes, face, action, elapsed, duration, motion)
 
         # Hair follows the *actual* head angle through slower springs rather
@@ -420,31 +437,6 @@ class RigMotion:
             mix(root, "dy", -0.5 * impact)
             face["gaze_x"] = 0.0
             face["gaze_y"] = -0.1
-        elif action == "hop":
-            # Each of three hops has a crouch, a parabolic flight, and a soft
-            # landing. Keeping all movement inside this canvas avoids desktop
-            # drift and makes click/drag interruption straightforward.
-            lift = compression = stretch = 0.0
-            for center in (0.24, 0.49, 0.74):
-                part = (progress - (center - 0.10)) / 0.20
-                if not 0.0 <= part <= 1.0:
-                    continue
-                if part < 0.18:
-                    compression = math.sin(math.pi * part / 0.18)
-                elif part < 0.80:
-                    flight = (part - 0.18) / 0.62
-                    lift = 4.0 * flight * (1.0 - flight)
-                    stretch = math.sin(math.pi * flight)
-                else:
-                    compression = math.sin(math.pi * (part - 0.80) / 0.20)
-                break
-            mix(root, "dy", motion * (-22.0 * lift + 2.3 * compression))
-            mix(body, "sy", 1.0 + motion * (0.020 * stretch - 0.052 * compression))
-            mix(body, "sx", 1.0 + motion * (0.027 * compression - 0.010 * stretch))
-            mix(head, "angle", 0.7 * motion * math.sin(progress * 6.0 * math.pi))
-            mix(left, "angle", -7.0 * motion * stretch)
-            mix(right, "angle", 7.0 * motion * stretch)
-            face["mouth_open"] = 0.28 * lift
 
     @staticmethod
     def _walk_foot(cycle, step):
@@ -524,9 +516,12 @@ class RigMotion:
         self._tap_elapsed = min(100.0, self._tap_elapsed + dt)
         drag_angle = float(drag_angle)
         drag_angle = _clamp(drag_angle, -26.0, 26.0) if math.isfinite(drag_angle) else 0.0
+        vertical = 0.0
         if phase == "dragged" and self._drag_event_driven:
             stale = max(0.0, self._time - self._last_drag_event - 0.035)
-            drag_angle = self._drag_event_angle * math.exp(-stale * 10.0)
+            decay = math.exp(-stale * 23.0)
+            drag_angle = self._drag_event_angle * decay
+            vertical = self._drag_vertical * decay
         gaze = tuple(_clamp(float(v), -1.0, 1.0) if math.isfinite(float(v)) else 0.0 for v in pointer)
         targets, face_targets = self._targets(phase, drag_angle, gaze, action, elapsed, duration)
         result = RigPose(phase=phase, idle_action=action,
@@ -543,10 +538,7 @@ class RigMotion:
                 elif channel in ("sx", "sy"):
                     value = _clamp(value, 0.92, 1.08)
                 elif channel in ("dx", "dy"):
-                    limit = 10.0
-                    if bone == "root" and channel == "dy" and (action == "hop" or value < -10.0):
-                        limit = 24.0
-                    value = _clamp(value, -limit, 10.0)
+                    value = _clamp(value, -10.0, 10.0)
                 elif channel == "angle":
                     limit = 5.0 if bone == "head" else 16.0
                     value = _clamp(value, -limit, limit)
@@ -567,6 +559,11 @@ class RigMotion:
                 frequency = 15.0
             value = self._face[name].advance(target, dt, frequency)
             setattr(result, name, _clamp(value, -1.0 if name.startswith("gaze_") else 0.0, 1.0))
+        target_pull = -vertical * (3 if self.reduced_motion else 11)
+        result.hem_pull = _clamp(self._hem_spring.advance(target_pull, dt, 12), -14, 14)
+        if phase == "done" or action == "hop":
+            progress = result.action_progress if action else min(1.0, self._phase_elapsed / 2.1)
+            seated_cheer(result, progress, 0.2 if self.reduced_motion else 1.0)
         if action == "walk":
             self._apply_walk(result, walk_cue, duration)
         return result

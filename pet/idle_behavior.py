@@ -39,7 +39,7 @@ class IdleBehavior:
     is treated as application suspension and starts a fresh quiet interval.
     """
 
-    ACTIONS = ("walk", "knock", "hop")
+    ACTIONS = ("walk", "knock", "hop", "rice")
     WALK_RADIUS_PX = 80.0
     WALK_STEP_PX = 13.0
     TURN_SECONDS = 0.52
@@ -72,6 +72,10 @@ class IdleBehavior:
     def notify_activity(self):
         """Stop attention seeking and require a new full quiet interval."""
         self._reset_wait(first=True)
+
+    def finish_action(self):
+        """Begin the quiet interval after a completed gesture."""
+        self._reset_wait(first=False)
 
     def cancel(self):
         """Clear an active cue without emitting a successful-completion event."""
@@ -187,7 +191,7 @@ class IdleBehavior:
             self._elapsed = min(self._duration, self._elapsed + elapsed)
             if self._elapsed >= self._duration:
                 completed = self._cue(finished=True)
-                self._reset_wait(first=False)
+                self.finish_action()
                 return completed
             return self._cue()
 
@@ -196,4 +200,5 @@ class IdleBehavior:
             return IdleCue()
         choices = [action for action in self.ACTIONS if action != self._last_action]
         # Start one gesture, never a catch-up loop of missed attention events.
-        return self.force_action(self._random.choice(choices))
+        weights = [1 if action == "rice" else 6 for action in choices]
+        return self.force_action(self._random.choices(choices, weights=weights, k=1)[0])

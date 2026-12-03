@@ -79,6 +79,19 @@ class SuspensionMotionTests(unittest.TestCase):
         self.assertLess(abs(rested.nodes["root"].angle), 0.1)
         self.assertLess(rested.suspension, 0.05)
 
+    def test_vertical_pull_reverses_and_settles_without_sideways_sway(self):
+        motion = RigMotion()
+        motion.begin_drag()
+        for direction in (-1, 1):
+            for _ in range(48):
+                motion.note_drag_motion(0, direction)
+                pose = motion.step(1 / 60, "dragged")
+            self.assertGreater(-direction * pose.hem_pull, 9)
+            self.assertAlmostEqual(pose.nodes["root"].angle, 0)
+        for _ in range(150):
+            pose = motion.step(1 / 60, "dragged")
+        self.assertAlmostEqual(pose.hem_pull, 0, places=3)
+
     def test_reduced_motion_has_a_smaller_hanging_response(self):
         peaks = []
         for reduced in (False, True):
@@ -157,6 +170,17 @@ class SuspensionGripTests(unittest.TestCase):
         for before, after in zip(renderer.vertices, vertices):
             self.assertAlmostEqual(before.x(), after.x())
             self.assertAlmostEqual(before.y(), after.y())
+
+    def test_vertical_stretch_leaves_grip_and_face_fixed(self):
+        renderer = self.renderer
+        base = renderer.deformed_vertices(RigPose(suspension=1))
+        stretch = renderer.deformed_vertices(RigPose(suspension=1, hem_pull=11))
+        for source, rest, pulled in zip(renderer.vertices, base, stretch):
+            self.assertAlmostEqual(rest.x(), pulled.x())
+            if source.y() <= 318:
+                self.assertAlmostEqual(rest.y(), pulled.y())
+            elif source.y() >= 493:
+                self.assertAlmostEqual(pulled.y() - rest.y(), 11)
 
 
 if __name__ == "__main__":

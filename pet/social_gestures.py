@@ -7,7 +7,8 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QCursor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QLabel
 
-from pet import photo_share_motion
+from pet import photo_share_motion, rice_motion
+from pet.rig_motion import seated_cheer
 from pet.companion import smooth
 
 
@@ -70,6 +71,8 @@ class SocialGestures:
         self.hover = 0.0
         self.hiccup = False
         self.catch_point = QPointF()
+        self.caught_at = None
+        self.window.rice_caught.connect(self.catch_rice)
         self.window.feed_requested.connect(self.offer_snack)
         self.window.snack_given.connect(self.take_snack)
         self.window.joke_answered.connect(self.answer_joke)
@@ -77,6 +80,8 @@ class SocialGestures:
 
     def clear(self):
         self.pointer_food.hide()
+        self.window.rice_visible = False
+        self.caught_at = None
         self.window.cup_offered = False
         self.window.snack_offered = False
         if self.prompt is not None and self.prompt is self.window._speech_popup:
@@ -129,6 +134,11 @@ class SocialGestures:
         self._reveal_photo = on_reveal
         return True
 
+    def catch_rice(self):
+        if self.kind == "rice" and self.window.rice_visible:
+            self.caught_at = self.age
+            self.window.rice_visible = False
+
     def greet_after_work(self):
         if (self.rig.work_mode and not self.kind and not self.rig.call and not self.rig.face.kind
                 and self.rig.pomodoro_mode != "focus_done" and not self.window._speech_popup
@@ -150,6 +160,15 @@ class SocialGestures:
         before = self.age
         self.age += dt
         t = self.age
+        if self.kind == "rice":
+            if self.window._left_down and self.window.rice_visible:
+                self.age = before
+                return
+            visible, _, _, _ = rice_motion.stages(t, self.caught_at)
+            self.window.rice_visible = visible > 0.22 and self.caught_at is None
+            if t >= (self.caught_at + 2.0 if self.caught_at is not None else rice_motion.DURATION):
+                self.clear()
+            return
         if self.kind == "offer_food":
             self.pointer_food.move(cursor - self.pointer_food.rect().center())
             local = self.window.mapFromGlobal(cursor)
@@ -208,10 +227,9 @@ class SocialGestures:
                 pose.nodes["arm_right"].dy -= 12 * reach
                 head.angle += 3.5 * reach
         elif self.kind == "laugh":
-            grin = smooth((t - 0.32) / 0.14) * (1 - smooth((t - 1.48) / 0.45))
-            pose.eye_open = min(pose.eye_open, 1 - grin)
-            head.angle += 3 * grin
-            pose.nodes["body"].dy -= abs(math.sin((t - 0.32) * 7.4)) * 5 * grin
+            seated_cheer(pose, min(1.0, t / 2.1), 0.2 if self.rig.motion.reduced_motion else 1)
+        elif self.kind == "rice":
+            rice_motion.apply_pose(pose, t, self.caught_at)
         elif self.kind == "exploration_photo":
             photo_share_motion.apply_pose(pose, t, self.photo_style)
 

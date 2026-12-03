@@ -109,7 +109,9 @@ class FaceReaction:
             weight = smooth(age / 0.12) * (1 - smooth((age - 0.40) / 0.30))
             if self.kind == "head":
                 pose.eye_open = min(pose.eye_open, 1 - weight)
-                head.dy += 4 * weight
+                head.dy += 3 * weight
+                for side in ("left", "right"):
+                    pose.nodes["arm_" + side].dy -= 3 * weight
             elif self.kind == "cheek":
                 head.angle -= self.side * 5 * weight
                 head.dx -= self.side * 4 * weight

@@ -49,7 +49,7 @@ class PetWindow(QWidget):
     quit_requested = Signal()
     drag_started = Signal()
     drag_ended = Signal()
-    drag_moved = Signal(float)
+    drag_moved = Signal(float, float)
     interaction_started = Signal()
     character_switch_requested = Signal()
     pomodoro_requested = Signal()
@@ -58,6 +58,7 @@ class PetWindow(QWidget):
     music_history_requested = Signal()
     feed_requested = Signal()
     snack_given = Signal(QPoint)
+    rice_caught = Signal()
     toast_clicked = Signal()
     joke_answered = Signal()
     come_here_requested = Signal()
@@ -130,6 +131,7 @@ class PetWindow(QWidget):
         # Belly triple-tap easter egg
         self.cup_offered = False
         self.snack_offered = False
+        self.rice_visible = False
         self._character = "dafeiyu"
         self._last_reply_text = None
         self._belly_tap_times = []
@@ -327,6 +329,7 @@ class PetWindow(QWidget):
             self._dragging = False
             self._press_global = event.globalPosition().toPoint()
             self._last_global_pos = self._press_global
+            self._drag_sample_time = event.timestamp() / 1000 or time.perf_counter()
             self._sway_velocity_smooth = 0.0
             self._sway_angle = 0.0
 
@@ -353,31 +356,41 @@ class PetWindow(QWidget):
             dy = cur.y() - self._last_global_pos.y()
             self._last_global_pos = cur
 
-            # Drive sway from BOTH axes: purely vertical drags often have dx≈0 and looked "dead".
-            # Horizontal dominates; vertical contributes ~35% so diagonal / vertical drag still rocks.
-            combined = 1.35 * float(dx) + 0.42 * float(dy)
-            self._sway_velocity_smooth = (
-                0.58 * self._sway_velocity_smooth + 0.42 * combined
-            )
+            vertical = 0.0
+            if self._rig_handles_sway:
+                # Sample pixels per second rather than pixels per mouse event.
+                now = event.timestamp() / 1000 or time.perf_counter()
+                dt = max(0.001, now - self._drag_sample_time)
+                self._drag_sample_time = now
+                speed_unit = max(180.0, self.width() * 3.2)
+                self._sway_angle = 26 * math.tanh(dx / (dt * speed_unit))
+                vertical = math.tanh(dy / (dt * speed_unit))
+            else:
+                # Drive sway from BOTH axes: purely vertical drags often have dx≈0 and looked "dead".
+                # Horizontal dominates; vertical contributes ~35% so diagonal / vertical drag still rocks.
+                combined = 1.35 * float(dx) + 0.42 * float(dy)
+                self._sway_velocity_smooth = (
+                    0.58 * self._sway_velocity_smooth + 0.42 * combined
+                )
 
-            sens = 0.95
-            max_deg = 26.0
-            target = max(
-                -max_deg,
-                min(max_deg, self._sway_velocity_smooth * sens),
-            )
-            # Faster angle response so rotation is obvious while dragging.
-            self._sway_angle = 0.38 * self._sway_angle + 0.62 * target
+                sens = 0.95
+                max_deg = 26.0
+                target = max(
+                    -max_deg,
+                    min(max_deg, self._sway_velocity_smooth * sens),
+                )
+                # Faster angle response so rotation is obvious while dragging.
+                self._sway_angle = 0.38 * self._sway_angle + 0.62 * target
 
-            # Gentle settle only when the pointer really stopped (no micro-jitter kill).
-            speed = math.hypot(float(dx), float(dy))
-            if speed < 0.35:
-                self._sway_angle *= 0.91
-                self._sway_velocity_smooth *= 0.88
+                # Gentle settle only when the pointer really stopped (no micro-jitter kill).
+                speed = math.hypot(float(dx), float(dy))
+                if speed < 0.35:
+                    self._sway_angle *= 0.91
+                    self._sway_velocity_smooth *= 0.88
 
             self.move(cur - self._drag_offset)
             self._apply_label_pixmap()
-            self.drag_moved.emit(self._sway_angle)
+            self.drag_moved.emit(self._sway_angle, vertical)
 
     def mouseReleaseEvent(self, event: QMouseEvent):
         if event.button() == Qt.LeftButton:
@@ -400,6 +413,9 @@ class PetWindow(QWidget):
                 if self._character == "dafeiyu":
                     popup = self._speech_popup
                     if popup is not None and popup.answer_on_pet_tap and popup.accept_answer():
+                        return
+                    if self.rice_visible:
+                        self.rice_caught.emit()
                         return
                     if self.snack_offered and self.at_mouth(pos):
                         self.snack_given.emit(pos)

@@ -58,16 +58,15 @@ class IdleActionMotionTests(unittest.TestCase):
         self.assertGreater(max(hand) - min(hand), 3)
         self.assertGreater(max(pose.knock_blend for pose in poses), 0.98)
 
-    def test_three_hops_crouch_leave_ground_and_land(self):
+    def test_seated_cheer_lifts_hands_before_two_toe_taps(self):
         _, poses = action_frames("hop")
-        heights = [-pose.nodes["root"].dy for pose in poses]
-        flights = runs_above(heights, 8)
-        self.assertEqual(len(flights), 3)
-        self.assertTrue(all(max(heights[index] for index in flight) > 14 for flight in flights))
-        body_scale = [pose.nodes["body"].sy for pose in poses]
-        self.assertLess(min(body_scale), 0.985)
-        self.assertGreater(max(body_scale), 1.005)
-        self.assertGreater(max(pose.hop_blend for pose in poses), 0.98)
+        self.assertLess(max(abs(p.nodes["root"].dy) for p in poses), 1)
+        self.assertLess(max(abs(p.nodes["body"].sy - 1) for p in poses), 0.01)
+        self.assertGreater(max(p.cheer_lift for p in poses), 0.98)
+        taps = runs_above([-p.nodes["leg_right"].dy for p in poses], 5)
+        self.assertEqual(len(taps), 2)
+        self.assertGreater(poses[taps[0][0]].cheer_lift, 0.95)
+        self.assertEqual(poses[-1].cheer_lift, 0)
 
     def test_work_sleep_and_drag_immediately_suppress_idle_gestures(self):
         for phase in ("reading", "writing", "thinking", "executing", "question", "done", "angry", "dragged", "sleep"):

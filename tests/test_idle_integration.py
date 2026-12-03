@@ -216,6 +216,30 @@ class IdleIntegrationTests(unittest.TestCase):
             self.window._settings_popup = None
             popup.close()
 
+    def test_clicking_rice_freezes_then_hides_the_bowl_and_drag_still_wins(self):
+        self.rig.idle_behavior.force_action("rice")
+        self.paint(0)
+        self.paint(1.95)
+        self.assertTrue(self.window.rice_visible)
+        pos = self.window.mapToGlobal(self.window.rect().center())
+        self.mouse(QEvent.MouseButtonPress, pos)
+        self.paint(0.25)
+        self.mouse(QEvent.MouseButtonRelease, pos)
+        self.assertAlmostEqual(self.rig.social.caught_at, 1.95)
+        self.assertFalse(self.window.rice_visible)
+        self.assertIsNone(self.window._speech_popup)
+        self.paint(2.1)
+        self.assertEqual(self.rig.social.kind, "")
+        self.rig.idle_behavior.force_action("rice")
+        self.paint(0)
+        self.paint(1.4)
+        self.mouse(QEvent.MouseButtonPress, pos)
+        self.mouse(QEvent.MouseMove, pos + QPoint(40, -15))
+        self.assertEqual(self.rig.social.kind, "")
+        self.assertFalse(self.window.rice_visible)
+        self.assertEqual(self.engine.current_phase, "dragged")
+        self.mouse(QEvent.MouseButtonRelease, pos + QPoint(40, -15))
+
     def test_penguin_switch_discards_pending_attention_actions(self):
         self.start_walk()
         self.window.character_switch_requested.emit()

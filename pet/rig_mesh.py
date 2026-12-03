@@ -279,6 +279,11 @@ class OriginalMeshRenderer:
                     point.setY(point.y() + ((original.y() - cy) * 0.13 - 8.0) * strength * weight)
         suspension = max(0.0, min(1.0, getattr(pose, "suspension", 0.0)))
         if suspension > 0:
+            if pose.hem_pull:
+                # Vertical pulls reach the hanging skirt first and the shoes last.
+                # Keep the face rigid and the cloth at the fingertips anchored.
+                for source, point in zip(self.vertices, vertices):
+                    point.setY(point.y() + pose.hem_pull * suspension * _smooth(318, 493, source.y()))
             # Pin the actual *painted triangle*, not just a theoretical bone
             # point: breathing/head springs must not pull cloth off the fingers.
             triangle, barycentric = self._grip_triangle()

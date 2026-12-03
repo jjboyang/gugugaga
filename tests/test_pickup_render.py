@@ -31,7 +31,7 @@ class PickupRenderTests(unittest.TestCase):
     def pickup_pose(angle=0.0):
         return RigPose(nodes={"root": NodePose(angle=angle)}, drag_blend=1.0, suspension=1.0)
 
-    def test_dedicated_pickup_asset_is_loaded_and_neutral_pose_matches_it(self):
+    def test_pickup_uses_original_art_and_matches_seated_face_proportions(self):
         config = json.loads((ASSETS / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(config["pickup_image"], "pickup.png")
         self.assertTrue(config["pickup_hand_polygons"])
@@ -39,7 +39,28 @@ class PickupRenderTests(unittest.TestCase):
         self.assertFalse(source.isNull(), "The configured hanging pose must ship with the project")
         expected = source.scaled(512, 512, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
         actual = self.renderer.render(self.pickup_pose())
-        self.assertEqual(actual.toImage(), expected.toImage())
+        self.assertNotEqual(actual.toImage(), expected.toImage())
+        # Compare the visible head width at the eyes and the pupil spacing, in
+        # canvas pixels (the held eyes sit higher because the legs are extended).
+        def pupil_x(image, cx, cy):
+            xs = [x for x in range(cx - 15, cx + 16) for y in range(cy - 12, cy + 13)
+                  if (c := image.pixelColor(x, y)).blue() > c.red() + 85 and c.green() > 70]
+            self.assertTrue(xs)
+            return sum(xs) / len(xs)
+
+        def landmarks(image, left_y, right_y):
+            distance = pupil_x(image, 300, right_y) - pupil_x(image, 215, left_y)
+            # The tips of the ears are at different heights in each pose.
+            widths = []
+            for y in range(right_y - 24, right_y + 19):
+                xs = [x for x in range(image.width()) if image.pixelColor(x, y).alpha() > 200]
+                widths.append(max(xs) - min(xs))
+            return distance, max(widths)
+
+        seated = landmarks(self.renderer.base_pixmap.toImage(), 332, 322)
+        held = landmarks(actual.toImage(), 281, 271)
+        self.assertAlmostEqual(held[0], seated[0], delta=4)
+        self.assertAlmostEqual(held[1], seated[1], delta=12)
         self.assertNotEqual(actual.toImage(), self.renderer.base_pixmap.toImage())
 
     def test_hand_pixels_stay_fixed_while_the_body_changes_angle(self):

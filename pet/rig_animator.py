@@ -16,7 +16,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QApplication
 
-from pet import photo_share_motion
+from pet import photo_share_motion, rice_motion
 from pet.browsing_motion import HUM_START
 from pet.rig_motion import NodePose, RigMotion
 from pet.rig_mesh import OriginalMeshRenderer
@@ -48,12 +48,15 @@ class RigRenderer(OriginalMeshRenderer):
             pickup = QPixmap(str(pickup_path))
             if pickup.isNull():
                 raise ValueError(f"Cannot load pickup pose: {pickup_path}")
-            self._pickup_complete = pickup.scaled(*self.size, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            source = pickup.scaled(*self.size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self._pickup_complete, grip_transform = self._fit_pickup(source)
             # The fingers hold still while the character swings below them.
             # A binary mask partitions the source without double alpha edges.
             hand_mask = QPixmap(*self.size)
             hand_mask.fill(Qt.transparent)
             painter = QPainter(hand_mask)
+            painter.setTransform(grip_transform)
+            painter.fillRect(QRectF(203, 0, 107, 55), Qt.white)
             for points in self.rig_manifest.get("pickup_hand_polygons", []):
                 if len(points) < 3:
                     continue
@@ -120,6 +123,27 @@ class RigRenderer(OriginalMeshRenderer):
         self._prepare_walk_artwork()
         self._prepare_cover_artwork()
 
+    def _fit_pickup(self, source):
+        # Match the seated eye spacing (~85 px vs ~69) and the width at the
+        # temples with a single uniform scale about the pinch. Below the chin,
+        # fit the apron and dangling shoes independently into the same canvas.
+        scale = 1.20
+        x, y = self.suspension_anchor
+        transform = QTransform()
+        transform.translate(x, y)
+        transform.scale(scale, scale)
+        transform.translate(-x, -y)
+        left, top = transform.map(QPointF(0, 0)).toTuple()
+        chin = transform.map(QPointF(0, 288)).y()
+        result = QPixmap(*self.size)
+        result.fill(Qt.transparent)
+        painter = QPainter(result)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        for a, b, upper, lower in ((0, 288, top, chin), (288, 403, chin, 430), (403, 512, 430, 543)):
+            painter.drawPixmap(QRectF(left, upper, 512 * scale, lower - upper), source, QRectF(0, a, 512, b - a))
+        painter.end()
+        return result, transform
+
     def _prepare_cover_artwork(self):
         # Use the raised arms and the unobstructed apron from the atlas cheer.
         cheer = self.attention.hop_frame
@@ -136,6 +160,11 @@ class RigRenderer(OriginalMeshRenderer):
             painter.end()
             return result
 
+        self._cheer_stars = cut([(43, 248), (51, 218), (51, 185), (63, 152),
+                                 (114, 152), (124, 170), (119, 211), (99, 224),
+                                 (88, 248), (77, 270), (44, 270)])
+        self._cheer_mouth = cut([(231, 313), (246, 309), (265, 310), (277, 315),
+                                 (274, 333), (264, 344), (250, 345), (237, 336)])
         self._cover_bodice = QPixmap(*self.size)
         self._cover_bodice.fill(Qt.transparent)
         painter = QPainter(self._cover_bodice)
@@ -347,7 +376,7 @@ class RigRenderer(OriginalMeshRenderer):
         awake = self.base_pixmap
         if walk > 0:
             awake = self._standing_walk if walk >= 1 else self._walk_texture(walk)
-        if blink < 0.0001 and book < 0.0001 and angry < 0.0001 and not pose.cover_hands:
+        if blink < 0.0001 and book < 0.0001 and angry < 0.0001 and not (pose.cover_hands or pose.cheer_lift):
             return awake
         result = QPixmap(awake)
         painter = QPainter(result)
@@ -361,6 +390,26 @@ class RigRenderer(OriginalMeshRenderer):
         if book >= 0.0001:
             painter.setOpacity(max(0.0, min(1.0, book)))
             painter.drawPixmap(0, 0, self._book)
+        if pose.cheer_lift:
+            lift = pose.cheer_lift
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            painter.setOpacity(min(1.0, lift * 7))
+            painter.drawPixmap(0, 0, self._cover_bodice)
+            for arm, side, px, py in self._cover_arms:
+                painter.save()
+                painter.translate(px - side * 8, 397 - 6 * lift)
+                painter.rotate(side * (5 * lift - 147 * (1 - lift)))
+                reach = 0.32 + 0.55 * lift
+                painter.scale(reach, reach)
+                painter.drawPixmap(-px, -py, arm)
+                painter.restore()
+            painter.setOpacity(lift)
+            painter.translate(256, 355)
+            painter.scale(0.82, 0.78)
+            painter.drawPixmap(-254, -325, self._cheer_mouth)
+            painter.resetTransform()
+            painter.setOpacity(pose.cheer_stars)
+            painter.drawPixmap(6, 13, self._cheer_stars)
         if pose.cover_hands:
             self._draw_cover(painter, pose)
         painter.end()
@@ -633,11 +682,11 @@ class RigAnimator(QObject):
             self._last_tick = time.monotonic()
             self._paint(0.0)
 
-    def notify_drag_motion(self, angle=0.0):
+    def notify_drag_motion(self, angle=0.0, vertical=0.0):
         # Input-driven rendering also works when a busy stream of mouse
         # events delays a timer callback. Bound work on high-rate mice.
         if self.enabled:
-            self.motion.note_drag_motion(angle)
+            self.motion.note_drag_motion(angle, vertical)
             if self._last_tick is None or time.monotonic() - self._last_tick >= 1 / 90:
                 self._tick()
 
@@ -668,6 +717,9 @@ class RigAnimator(QObject):
         dragging = getattr(self.window, "_dragging", False) or self.engine.current_phase == "dragged"
         if dragging or not self.window.isVisible() or elapsed > IdleBehavior.RESUME_GAP_S:
             self.cancel_interaction()
+        if self.social.kind == "rice" and (self.engine.current_phase != "idle" or self._exploring
+                                          or self._idle_blocked(allow_mouse_hold=self.window.rice_visible)):
+            self.social.clear()
         if self.social.kind:
             self.social.advance(elapsed, cursor)
         interacting = bool(self.call or self.face.kind or self.social.kind)
@@ -691,6 +743,9 @@ class RigAnimator(QObject):
                 self.idle_behavior.notify_activity()
         elif gesture:
             phase, cue = "idle", gesture
+        elif self.social.kind == "rice":
+            # The bowl can pause or be put away early when clicked.
+            cue = IdleCue()
         else:
             blocked = interacting or exploring or self._idle_blocked()
             room = self._walk_room() if phase == "idle" and not blocked else None
@@ -698,6 +753,10 @@ class RigAnimator(QObject):
                 elapsed, phase, blocked=blocked, walk_room=room,
                 step_length=IdleBehavior.WALK_STEP_PX * self.window.width() / 140,
             )
+            if cue.action == "rice" and not cue.finished:
+                self.social.kind = "rice"
+                self.idle_behavior.finish_action()
+                interacting = True
             self._apply_idle_walk(cue)
         angle = getattr(self.window, "_sway_angle", 0.0)
         pose = self.motion.step(
@@ -765,6 +824,12 @@ class RigAnimator(QObject):
                 if self.social.kind == "eat":
                     texture = self.social.eating_texture(self.renderer._awake_texture(pose))
                     deformer = self.social.lift_snack
+                elif self.social.kind == "rice":
+                    age, caught = self.social.age, self.social.caught_at
+                    texture = rice_motion.texture(self.renderer._awake_texture(pose), age, caught)
+                    deformer = lambda vertices: rice_motion.deform_vertices(
+                        self.renderer.vertices, vertices, age, caught,
+                    )
                 elif self.social.kind == "exploration_photo":
                     texture = photo_share_motion.texture(
                         self.renderer._awake_texture(pose), self.social.photo, self.social.age, self.social.photo_style,
@@ -772,10 +837,10 @@ class RigAnimator(QObject):
             pixmap = self.renderer.render(pose, scale=scale, texture=texture, vertex_deformer=deformer)
         self._present(pixmap)
 
-    def _idle_blocked(self, *, allowed_speech=None, allow_passive_modes=False):
+    def _idle_blocked(self, *, allowed_speech=None, allow_passive_modes=False, allow_mouse_hold=False):
         if not allow_passive_modes and (self.work_mode or self.pomodoro_mode != "idle"):
             return True
-        if not self.window.isVisible() or getattr(self.window, "_left_down", False):
+        if not self.window.isVisible() or (self.window._left_down and not allow_mouse_hold):
             return True
         popup = QApplication.activePopupWidget()
         if popup is not None and popup.isVisible():

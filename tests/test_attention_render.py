@@ -29,7 +29,8 @@ class AttentionRenderingTests(unittest.TestCase):
         self.assertEqual(renderer.render(RigPose()).toImage(), renderer.base_pixmap.toImage())
         for action in ("walk", "knock", "hop", "wave"):
             pose = RigPose(idle_action=action, action_elapsed=1)
-            setattr(pose, "hop_blend" if action == "wave" else action + "_blend", 1)
+            field = {"wave": "hop_blend", "hop": "cheer_lift"}.get(action, action + "_blend")
+            setattr(pose, field, 1)
             with self.subTest(action=action):
                 self.assertNotEqual(renderer.render(pose).toImage(), renderer.base_pixmap.toImage())
 

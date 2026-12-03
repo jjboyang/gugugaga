@@ -18,7 +18,7 @@ PHASES = (
     ("done", "完成"), ("sleep", "睡觉"), ("angry", "生气"),
     ("dragged", "拖动"), ("waddle", "原地行走姿势"),
 )
-ACTIONS = (("walk", "待机走动"), ("knock", "敲敲屏幕"), ("hop", "蹦跳引起注意"))
+ACTIONS = (("walk", "待机走动"), ("knock", "敲敲屏幕"), ("hop", "坐着乐"))
 
 
 def parse_args():
