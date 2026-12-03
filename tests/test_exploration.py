@@ -1080,6 +1080,38 @@ class ExplorationIntegrationTests(unittest.TestCase):
         self.assertEqual(edit.key.text(), "")
         self.assertIn("钥匙串", edit.key.placeholderText())
 
+    def test_daily_limit_fits_the_editor_and_saves_from_agent_settings(self):
+        self.assertEqual(self.controller.save_settings(ExplorationSettings(daily_limit=20)), "")
+        settings = AgentSettingsPanel(self.controller, self.window)
+        font = settings.limit.font()
+        font.setPixelSize(24)
+        settings.limit.setFont(font)
+        settings.show()
+        self.addCleanup(settings.close)
+        self.app.processEvents()
+
+        editor = settings.limit.lineEdit()
+        metrics = editor.fontMetrics()
+        self.assertEqual(editor.text(), f"{settings.limit.locale().toString(20)} 轮")
+        self.assertGreater(editor.width(), metrics.horizontalAdvance(editor.text()))
+        self.assertGreaterEqual(editor.height(), metrics.height())
+        buttons = {item.accessibleName(): item for item in settings.findChildren(QPushButton)}
+        self.assertFalse(buttons["增加每日探索上限"].isEnabled())
+        buttons["减少每日探索上限"].click()
+        self.assertEqual(settings.limit.value(), 19)
+        self.assertTrue(buttons["增加每日探索上限"].isEnabled())
+
+        settings.limit.selectAll()
+        QTest.keyClicks(settings.limit, "1")
+        save = next(item for item in settings.findChildren(QPushButton) if item.text() == "保存探索设置")
+        save.click()
+        self.assertEqual(self.controller.diary.settings().daily_limit, 1)
+        reopened = AgentSettingsPanel(self.controller, self.window)
+        self.addCleanup(reopened.close)
+        minus = next(item for item in reopened.findChildren(QPushButton)
+                     if item.accessibleName() == "减少每日探索上限")
+        self.assertFalse(minus.isEnabled())
+
     def test_deepseek_rotates_presets_and_revisits_a_learned_website_after_restart(self):
         secret = "deepseek-test-key"
         self.image_download.side_effect = lambda url, **_kw: picture_bytes() if url == PICTURE_URL else b""

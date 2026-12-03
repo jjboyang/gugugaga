@@ -84,6 +84,16 @@ QLineEdit[readOnly="true"], QLineEdit:disabled, QComboBox:disabled {
     color: #4d6180;
 }
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #5d85c4; }
+QSpinBox#dailyExplorationLimit {
+    min-height: 33px;
+    padding: 0 6px;
+}
+QSpinBox#dailyExplorationLimit QLineEdit {
+    background: transparent;
+    border: none;
+    min-height: 0;
+    padding: 0;
+}
 QComboBox { padding-right: 27px; }
 QComboBox::drop-down {
     subcontrol-origin: padding;

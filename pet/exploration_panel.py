@@ -10,7 +10,7 @@ from PySide6.QtCore import QEvent, QRect, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QImage, QPainter
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLayout,
-    QLineEdit, QProgressBar, QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
+    QLineEdit, QProgressBar, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from pet.exploration import (
@@ -747,12 +747,14 @@ class AgentSettingsPanel(QDialog):
         quota.addWidget(label("每日探索上限"))
         quota.addStretch()
         self.limit = QSpinBox()
+        self.limit.setObjectName("dailyExplorationLimit")
         self.limit.setAccessibleName("每日探索上限")
         self.limit.setRange(1, 20)
         self.limit.setSuffix(" 轮")
         self.limit.setAlignment(Qt.AlignCenter)
         self.limit.setButtonSymbols(QAbstractSpinBox.NoButtons)
-        self.limit.setFixedWidth(68)
+        self.limit.setMinimumWidth(68)
+        self.limit.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         minus = button("−")
         plus = button("+")
         for control, name in ((minus, "减少每日探索上限"), (plus, "增加每日探索上限")):
@@ -760,8 +762,11 @@ class AgentSettingsPanel(QDialog):
             control.setAccessibleName(name)
         minus.clicked.connect(self.limit.stepDown)
         plus.clicked.connect(self.limit.stepUp)
-        self.limit.valueChanged.connect(lambda value: minus.setEnabled(value > self.limit.minimum()))
-        self.limit.valueChanged.connect(lambda value: plus.setEnabled(value < self.limit.maximum()))
+
+        def update_limit_buttons(value):
+            minus.setEnabled(value > self.limit.minimum())
+            plus.setEnabled(value < self.limit.maximum())
+
         quota.addWidget(minus)
         quota.addWidget(self.limit)
         quota.addWidget(plus)
@@ -776,6 +781,8 @@ class AgentSettingsPanel(QDialog):
         settings = controller.diary.settings()
         self.automatic.setChecked(settings.automatic)
         self.limit.setValue(settings.daily_limit)
+        update_limit_buttons(self.limit.value())
+        self.limit.valueChanged.connect(update_limit_buttons)
         self.share.setChecked(settings.invite_to_share)
         self.transcribe.setChecked(settings.transcribe_public_video)
         self._refresh_agents()
