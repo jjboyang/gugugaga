@@ -55,6 +55,7 @@ class PetWindow(QWidget):
     pomodoro_requested = Signal()
     work_mode_requested = Signal()
     exploration_requested = Signal()
+    family_share_requested = Signal()
     music_history_requested = Signal()
     feed_requested = Signal()
     snack_given = Signal(QPoint)
@@ -674,6 +675,10 @@ class PetWindow(QWidget):
             feed_btn.setCursor(Qt.PointingHandCursor)
             feed_btn.clicked.connect(lambda: self._on_menu_action(popup, "feed"))
             layout.addWidget(feed_btn)
+            share_btn = QPushButton("跟她聊聊", popup)
+            share_btn.setCursor(Qt.PointingHandCursor)
+            share_btn.clicked.connect(lambda: self._on_menu_action(popup, "family_share"))
+            layout.addWidget(share_btn)
             exploration_btn = QPushButton("她在干嘛", popup)
             exploration_btn.setCursor(Qt.PointingHandCursor)
             exploration_btn.clicked.connect(lambda: self._on_menu_action(popup, "exploration"))
@@ -750,6 +755,8 @@ class PetWindow(QWidget):
             self.work_mode_requested.emit()
         elif action == "exploration":
             self.exploration_requested.emit()
+        elif action == "family_share":
+            self.family_share_requested.emit()
         elif action == "music_history":
             self.music_history_requested.emit()
         elif action == "quit":

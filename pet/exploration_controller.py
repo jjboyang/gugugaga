@@ -31,6 +31,7 @@ from pet.exploration_growth import FFMPEG_HELP, SHARE_LEARN_DAYS, ffmpeg_install
 from pet.exploration_panel import AgentSettingsPanel, ExplorationPanel, GrowthPanel, WebsiteSettingsPanel
 from pet.exploration_pictures import PICTURE_TIMEOUT, PictureCandidate, collect_pictures
 from pet.exploration_video import AudioSample, TimedText, VIDEO_TIMEOUT, VideoMaterial, collect_video, video_page
+from pet.family_share_panel import FamilyShareController
 
 
 IDLE_BEFORE_EXPLORING = 10 * 60
@@ -134,6 +135,7 @@ class ExplorationController(QObject):
         except (OSError, sqlite3.Error):
             self.diary = None
             self.status = DIARY_ERROR
+        self.family_share = FamilyShareController(window, self.diary.family_shares if self.diary else None, is_active)
 
         self.network = QNetworkAccessManager(self)
         self.deadline = QTimer(self)
@@ -388,6 +390,7 @@ class ExplorationController(QObject):
             if activity is None:
                 activity = choose_activity(self.diary.recent(), capabilities, self.rng, music=music,
                                            videos=self.diary.watched_topics(today), tastes=tastes,
+                                           shares=self.diary.family_shares.topics(),
                                            known_questions=self.diary.growth.known_questions())
             matching = [agent for agent in agents if agent.capability == activity.capability]
             direct = next((agent for agent in matching if activity.retry_url and agent.provider == "deepseek"), None)
@@ -809,6 +812,8 @@ class ExplorationController(QObject):
             intro.append("你说先留着，我就收好啦。")
         if entry["project_title"]:
             intro.append(f"「{entry['project_title']}」又多了一页。")
+        if entry["related_family_share"]:
+            intro.append("这让我想起你之前分享给我的。")
         if not image.isNull():
             def reveal():
                 self._share_invited_note(entry["id"], "\n".join([*intro, answer or picture.reason]), image)
@@ -864,6 +869,7 @@ class ExplorationController(QObject):
         if (self.outing is not None or now - self.last_touch < INVITATION_QUIET_SECONDS
                 or (self.panel is not None and self.panel.isVisible())
                 or (self.growth_panel is not None and self.growth_panel.isVisible())
+                or self.family_share.is_open()
                 or not self.rig.can_show_exploration() or not self.diary.settings().invite_to_share):
             return
         entry = self.diary.latest_unshared()
@@ -924,6 +930,7 @@ class ExplorationController(QObject):
     def shutdown(self):
         self.closing = True
         self.timer.stop()
+        self.family_share.shutdown()
         if self.panel is not None:
             self.panel.finish_reading()
         self._cancel_invitation()

@@ -57,6 +57,7 @@ class VideoMaterial:
     audio: list[AudioSample] = field(default_factory=list)
     status: str = ""
     needs_ffmpeg: bool = False
+    title: str = ""
 
 
 def playback_url(url, timestamp_ms):
@@ -121,9 +122,15 @@ def _metadata(extractor, url, cancelled, deadline):
     return info
 
 
-def _windows(duration):
+def _windows(duration, timestamp_ms=None):
     if type(duration) not in {int, float} or not math.isfinite(duration) or duration < 0.5:
         return []
+    if timestamp_ms is not None:
+        seconds = timestamp_ms / 1000
+        if not 0 <= seconds < duration:
+            return []
+        length = min(duration, SAMPLE_SECONDS)
+        return [(min(max(0, seconds - length / 2), duration - length), length)]
     if duration <= SAMPLE_SECONDS * 2:
         return [(0, duration)]
     late_start = min(int(duration * 0.58), int(duration - SAMPLE_SECONDS))
@@ -293,17 +300,23 @@ def _audio(ffmpeg, url, page, start, duration, folder, cancelled, deadline, *, r
         return None
 
 
-def collect_video(source, cancelled):
+def collect_video(source, cancelled, *, timestamp_ms=None, include_audio=True):
     extractor, page = source
     ffmpeg = shutil.which("ffmpeg")
     if importlib.util.find_spec("yt_dlp") is None:
         return VideoMaterial(status="安装 yt-dlp 后，我就能试着读取视频片段。")
     deadline = monotonic() + VIDEO_TIMEOUT - 3
     info = _metadata(extractor, page, cancelled, deadline)
-    windows = _windows(info.get("duration"))
+    title = info.get("title")
+    title = " ".join(title.split())[:150] if isinstance(title, str) else ""
+    duration = info.get("duration")
+    windows = _windows(duration, timestamp_ms)
     if not windows:
-        return VideoMaterial(status="这次没读到可公开播放的视频片段。")
-    material = VideoMaterial(captions=_captions(info, extractor, windows, cancelled))
+        status = ("你标的时间超出视频长度了，我先收好链接。"
+                  if timestamp_ms is not None and type(duration) in {int, float} and timestamp_ms / 1000 >= duration
+                  else "这次没读到可公开播放的视频片段。")
+        return VideoMaterial(status=status, title=title)
+    material = VideoMaterial(captions=_captions(info, extractor, windows, cancelled), title=title)
     video, audio = _streams(info, extractor)
     if ffmpeg is None:
         if video or audio:
@@ -315,7 +328,7 @@ def collect_video(source, cancelled):
         for start, duration in windows:
             if video:
                 material.frames.extend(_frames(ffmpeg, video["url"], page, start, duration, folder, cancelled, deadline))
-            if audio:
+            if audio and include_audio:
                 sample = _audio(ffmpeg, audio["url"], page, start, duration, folder, cancelled, deadline)
                 if sample:
                     material.audio.append(sample)

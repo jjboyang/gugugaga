@@ -12,6 +12,7 @@ import time
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 from pet.exploration_growth import ExplorationGrowth, curiosity_key, goal_key
+from pet.family_share_memory import FamilyShares
 
 
 OPENAI_ENDPOINT = "https://api.openai.com/v1/responses"
@@ -234,13 +235,13 @@ class ExplorationSettings:
     transcribe_public_video: bool = False
 
 
-def choose_activity(history, capabilities, rng, *, music=(), videos=(), tastes=(), known_questions=()):
+def choose_activity(history, capabilities, rng, *, music=(), videos=(), tastes=(), shares=(), known_questions=()):
     """Revisit saved threads, with room for interests independent of the user."""
     if not capabilities:
         return None
 
     # Weights decide where to look. Only a reaction to evidence can form her taste.
-    if music or videos or tastes:
+    if music or videos or tastes or shares:
         pools = {"music": music, "video": videos, "taste": tastes}
         odds = {"explore": 3}
         if music:
@@ -250,6 +251,9 @@ def choose_activity(history, capabilities, rng, *, music=(), videos=(), tastes=(
         if tastes:
             strongest = max(weight for _, weight in tastes)
             odds["taste"] = min(6, 2 + strongest)
+        if shares:
+            pools["share"] = [(topic, weight) for topic, _, weight in shares]
+            odds["share"] = 4
         group = rng.choices(list(odds), list(odds.values()), k=1)[0]
         if group != "explore":
             options = pools[group]
@@ -257,13 +261,14 @@ def choose_activity(history, capabilities, rng, *, music=(), videos=(), tastes=(
             pool = [(topic, weight) for topic, weight in options if topic not in recent_topics] or options
             topics, weights = zip(*pool)
             subject = rng.choices(topics, weights, k=1)[0]
-            if group == "music":
+            kind = next(kind for topic, kind, _ in shares if topic == subject) if group == "share" else group
+            if kind == "music":
                 topic = f"{subject} " + rng.choice(("现场演出", "创作故事", "翻唱"))
-            elif group == "video":
+            elif kind == "video":
                 topic = f"{subject} 相关视频"
             else:
                 topic = f"{subject} " + rng.choice(("其他例子", "相关故事", "不同场景"))
-            capability = "video" if group == "video" and "video" in capabilities else rng.choice(capabilities)
+            capability = "video" if kind == "video" and "video" in capabilities else rng.choice(capabilities)
             return Activity(topic, capability, subject, from_memory=True)
 
     recent_topics = {entry["topic"] for entry in history[:5]}
@@ -344,6 +349,7 @@ class ExplorationDiary:
                 CREATE UNIQUE INDEX IF NOT EXISTS one_open_question ON shared_questions((1)) WHERE answer_id IS NULL;
             """)
             self.growth = ExplorationGrowth(self.db)
+            self.family_shares = FamilyShares(self.db)
         except sqlite3.Error:
             self.db.close()
             raise
@@ -542,6 +548,8 @@ class ExplorationDiary:
                         # Still a diary entry, but there is no answer to bring back.
                         self.db.execute("UPDATE outings SET shared = 1 WHERE id = ?", (outing_id,))
             project_subject = (discovery.subject or discovery.liked_detail) if evidence else ""
+            if evidence:
+                self.family_shares.relate(outing_id, discovery, source)
             if goal_id is not None:
                 answer = discovery.followup_answer if evidence and source != avoid_url else ""
                 answered = self.growth.finish(goal_id, outing_id, answer=answer, blocked_video=blocked_video,
@@ -622,6 +630,7 @@ class ExplorationDiary:
             SELECT o.*, q.question, q.answer, g.question AS goal_question, g.answer AS goal_answer,
                    (h.id IS NOT NULL) AS held_for_later,
                    CASE WHEN g.id IS NOT NULL AND p.started_from <= o.id THEN p.title END AS project_title,
+                   fs.id IS NOT NULL AS related_family_share,
                    EXISTS (
                 SELECT 1 FROM exploration_impressions past JOIN outings prev ON prev.id = past.outing_id
                 WHERE i.liked_detail != '' AND past.liked_detail = i.liked_detail AND past.source != i.source
@@ -633,6 +642,8 @@ class ExplorationDiary:
             LEFT JOIN exploration_sharing_feedback h ON h.outing_id=o.id
             LEFT JOIN exploration_project_evidence e ON e.outing_id=o.id
             LEFT JOIN exploration_projects p ON p.subject_key=e.subject_key
+            LEFT JOIN outings_family_shares ofs ON ofs.outing_id=o.id
+            LEFT JOIN family_shares fs ON fs.id=ofs.share_id AND fs.use_for_exploration=1
             WHERE o.state = 'done' AND o.shared = 0 AND (h.hold_until IS NULL OR h.hold_until <= ?)
             ORDER BY (q.id IS NOT NULL) DESC, (g.id IS NOT NULL) DESC, (h.id IS NOT NULL) DESC, o.id DESC LIMIT 1
         """, (time.time() if now is None else now,)).fetchone()

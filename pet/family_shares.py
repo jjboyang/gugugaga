@@ -1,0 +1,240 @@
+"""Parse an explicit share and read public video or music information."""
+from __future__ import annotations
+
+from html.parser import HTMLParser
+from http.client import HTTPException
+import json
+import re
+from urllib.parse import parse_qs, quote, urljoin
+
+from pet.exploration import read_url, video_page, within_website
+from pet.exploration_pictures import _PublicHTTPSConnection
+from pet.exploration_video import collect_video, timestamp_text
+from pet.family_share_memory import SharedMessage, ShareReading
+
+
+LINK = re.compile(r"https?://[^\s<>「」『』【】。，“”！、；]+", re.IGNORECASE)
+CLOCK = re.compile(r"(?<![\d:])(\d{1,3}):([0-5]\d)(?::([0-5]\d))?(?![\d:])")
+MUSIC_LINE = re.compile(r"(?:分享\s*)?([^《\r\n]{1,80}?)\s*的(?:单曲|歌曲|音乐)\s*《([^》]{1,120})》")
+MAX_MESSAGE = 1200
+MAX_PAGE = 768 * 1024
+MAX_START_MS = 24 * 3600 * 1000
+
+
+def compact(text, length):
+    return " ".join(text.split())[:length] if isinstance(text, str) else ""
+
+
+def shared_video_page(url):
+    parts = read_url(url)
+    if parts and parts.hostname == "m.bilibili.com":
+        url = parts._replace(netloc="www.bilibili.com").geturl()
+    return video_page(url)
+
+
+def classify_link(url):
+    parts = read_url(url)
+    if not parts or parts.scheme not in {"http", "https"} or parts.port not in (None, 80, 443):
+        return ""
+    secure = parts._replace(scheme="https", netloc=parts.hostname).geturl()
+    if shared_video_page(secure) or parts.hostname in {"b23.tv", "www.b23.tv"}:
+        return "video"
+    if within_website(parts.hostname, "y.qq.com"):
+        return "music"
+    return ""
+
+
+def start_time(url, note):
+    match = CLOCK.search(note)
+    if match:
+        first, second, third = match.groups()
+        seconds = (int(first) * 60 + int(second)) if third is None else (
+            int(first) * 3600 + int(second) * 60 + int(third))
+        return min(seconds * 1000, MAX_START_MS)
+    query = parse_qs(read_url(url).query)
+    raw = (query.get("t") or query.get("start") or [""])[0]
+    if re.fullmatch(r"\d{1,7}s?", raw):
+        return min(int(raw.removesuffix("s")) * 1000, MAX_START_MS)
+    clock = re.fullmatch(r"(?:(\d{1,3})h)?(?:(\d{1,3})m)?(?:(\d{1,3})s)?", raw)
+    if clock and raw:
+        hours, minutes, seconds = [int(value or 0) for value in clock.groups()]
+        return min((hours * 3600 + minutes * 60 + seconds) * 1000, MAX_START_MS)
+    return None
+
+
+def topic_from(text):
+    text = CLOCK.sub(" ", LINK.sub(" ", text)).strip(" ，。！：；-")
+    text = re.sub(r"^(?:我(?:特别|很|最近|平时)?(?:喜欢|爱看|爱听|爱|想看)|我想分享)", "", text)
+    topic = compact(text.strip(" ，。！：；-"), 80)
+    return "" if topic in {"这个", "这段", "这首", "的镜头", "的画面", "这一幕", "这首歌", "这个视频"} else topic
+
+
+def parse_shared_message(text):
+    text = text.strip()
+    if not text or len(text) > MAX_MESSAGE:
+        raise ValueError(f"写点想说的话，或贴一个链接（最多 {MAX_MESSAGE} 字）。")
+    match = LINK.search(text)
+    if not match:
+        return SharedMessage(text, topic=topic_from(text))
+    raw = match[0].rstrip("),）.！!：:；;】]")
+    kind = classify_link(raw)
+    if not kind:
+        raise ValueError("作品链接目前支持 B 站、YouTube 和 QQ 音乐。")
+    parts = read_url(raw)
+    url = parts._replace(scheme="https", netloc=parts.hostname, fragment="").geturl()
+    note = f"{text[:match.start()]} {text[match.start()+len(raw):]}".strip(" ：:，。)）]")
+    start = start_time(url, note)
+    title = artist = ""
+    if kind == "video":
+        media = shared_video_page(url)
+        if media:
+            url = media[1]
+    else:
+        song = MUSIC_LINE.search(note)
+        if song:
+            artist, title = map(lambda value: compact(value, 100), song.groups())
+            note = (note[:song.start()] + note[song.end():]).strip(" \n：:，。")
+    return SharedMessage(text, kind, url, note, topic_from(note), title, artist, start)
+
+
+class TrackPage(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.tags = {}
+        self.in_title = False
+        self.page_title = ""
+        self.in_schema = False
+        self.schema = []
+        self.track = ("", "")
+
+    def handle_starttag(self, tag, attrs):
+        data = dict(attrs)
+        if tag == "title":
+            self.in_title = True
+        elif tag == "meta":
+            prop = data.get("property") or data.get("name") or data.get("itemprop")
+            if prop:
+                self.tags[prop.casefold()] = data.get("content") or ""
+        elif tag == "script" and data.get("type") == "application/ld+json":
+            self.in_schema = True
+            self.schema = []
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.page_title += data
+        if self.in_schema:
+            self.schema.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self.in_title = False
+        elif tag == "script" and self.in_schema:
+            self.in_schema = False
+            try:
+                self.track = song_data(json.loads("".join(self.schema))) or self.track
+            except (ValueError, RecursionError):
+                pass
+
+    def names(self):
+        title, artist = self.track
+        if title:
+            return title, artist
+        value = self.tags.get("og:title") or self.tags.get("twitter:title") or self.page_title
+        title = re.split(r"\s*[-_|·]\s*QQ音乐", value, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+        title, _, inferred = title.partition(" - ")
+        artist = self.tags.get("music:artist") or self.tags.get("artist") or inferred
+        if title.casefold().startswith(("qq音乐", "qq music")) or "播放器" == title:
+            return "", ""
+        return compact(title, 120), compact(artist, 100)
+
+
+def song_data(data):
+    if isinstance(data, list):
+        return next((track for item in data if (track := song_data(item)) and track[0]), None)
+    if not isinstance(data, dict):
+        return None
+    kind = data.get("@type")
+    if kind == "MusicRecording" or isinstance(kind, list) and "MusicRecording" in kind:
+        artist = data.get("byArtist")
+        names = artist if isinstance(artist, list) else [artist]
+        names = [compact(item.get("name"), 80) for item in names if isinstance(item, dict)]
+        return compact(data.get("name"), 120), compact("、".join(filter(None, names)), 100)
+    graph = data.get("@graph")
+    return song_data(graph) if isinstance(graph, list) else None
+
+
+def public_landing(url, kind, cancelled):
+    """Follow a short link only between supported public HTTPS sites."""
+    for _ in range(4):
+        if cancelled.is_set() or classify_link(url) != kind:
+            break
+        if kind == "video" and shared_video_page(url):
+            return url, b""
+        parts = read_url(url)
+        if parts.scheme != "https" or parts.port not in (None, 443):
+            break
+        connection = _PublicHTTPSConnection(parts.hostname, 443, timeout=3)
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        try:
+            connection.request("GET", quote(path, safe="/%?&=:+,;@!$'()*[]-._~"), headers={
+                "User-Agent": "Mozilla/5.0 DaFeiYu-Share/1.0", "Accept": "text/html",
+            })
+            response = connection.getresponse()
+            if response.status in {301, 302, 303, 307, 308}:
+                target = response.getheader("Location")
+                if target:
+                    url = urljoin(url, target)
+                    continue
+            if kind == "music" and response.status == 200 and "text/html" in response.getheader("Content-Type", ""):
+                data = response.read(MAX_PAGE + 1)
+                return url, data if len(data) <= MAX_PAGE else b""
+        except (OSError, HTTPException, UnicodeError, ValueError):
+            break
+        finally:
+            connection.close()
+        break
+    return "", b""
+
+
+def read_shared_media(row, cancelled):
+    url, body = public_landing(row["url"], row["kind"], cancelled)
+    if row["kind"] == "music":
+        return read_track(row, url, body)
+    source = shared_video_page(url) if url else None
+    if source is None:
+        return ShareReading("视频链接收好啦，这次没读到公开画面或字幕。")
+    start = row["start_ms"]
+    if start is None:
+        start = start_time(url, "")
+    material = collect_video(source, cancelled, timestamp_ms=start, include_audio=False)
+    position = start if start is not None else 0
+    caption = min(material.captions, default=None,
+                  key=lambda cue: max(cue.start_ms - position, position - cue.end_ms, 0))
+    frame = min(material.frames, default=None, key=lambda picture: abs((picture.timestamp_ms or 0) - (start or 0)))
+    if caption:
+        excerpt = compact(caption.text, 130)
+        reply = f"我读到 {timestamp_text(caption.start_ms)} 的字幕啦：「{excerpt}」"
+        return ShareReading(reply, material.title, url=source[1], evidence=excerpt, evidence_ms=caption.start_ms,
+                            jpeg=frame.jpeg if frame else None, frame_ms=frame.timestamp_ms if frame else None)
+    if frame:
+        moment = frame.timestamp_ms or 0
+        return ShareReading(f"我翻到 {timestamp_text(moment)} 这一帧啦，留了一张给你。", material.title, url=source[1],
+                            jpeg=frame.jpeg, frame_ms=moment)
+    return ShareReading(material.status or "视频链接收好啦，这次没读到公开画面或字幕。",
+                        material.title, url=source[1])
+
+
+def read_track(row, url, body):
+    page = TrackPage()
+    page.feed(body.decode("utf-8", errors="replace"))
+    title, artist = page.names()
+    title, artist = row["title"] or title, row["artist"] or artist
+    if title:
+        track = f"{artist}的《{title}》" if artist else f"《{title}》"
+        reply = f"鲸鲸，{track}我收好啦！"
+        if row["start_ms"] is not None:
+            reply += f"你提到的 {timestamp_text(row['start_ms'])} 我也记下了。"
+        return ShareReading(reply + "这次读到了曲目信息，留着以后再听。", title, artist, url)
+    return ShareReading("歌曲链接收好啦。这次没读到曲名，你分享时写的感想还在。", url=url)
