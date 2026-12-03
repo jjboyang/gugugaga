@@ -56,6 +56,7 @@ class VideoMaterial:
     captions: list[TimedText] = field(default_factory=list)
     audio: list[AudioSample] = field(default_factory=list)
     status: str = ""
+    needs_ffmpeg: bool = False
 
 
 def playback_url(url, timestamp_ms):
@@ -303,10 +304,12 @@ def collect_video(source, cancelled):
     if not windows:
         return VideoMaterial(status="这次没读到可公开播放的视频片段。")
     material = VideoMaterial(captions=_captions(info, extractor, windows, cancelled))
-    if ffmpeg is None:
-        material.status = "安装 FFmpeg 后，我就能截取画面和音频。"
-        return material
     video, audio = _streams(info, extractor)
+    if ffmpeg is None:
+        if video or audio:
+            material.status = "这次读不到画面和音频片段。"
+            material.needs_ffmpeg = not material.captions
+        return material
     with TemporaryDirectory(prefix="dafeiyu-video-") as tmp:
         folder = Path(tmp)
         for start, duration in windows:

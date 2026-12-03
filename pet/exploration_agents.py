@@ -70,9 +70,23 @@ VIDEO_INSTRUCTIONS = """
 选择字幕或转写时，程序会保留原文。没有参考片段时填 null。"""
 
 FOLLOWUP_INSTRUCTIONS = """
-这次是在接着聊上一次分享，user_question 是家人的原话。结合原话所指的事去找资料。
 只有本次所选来源的正文、字幕、实际画面或配图直接回答了这个问题，才用自己的话写一句简短的回答。
 回答要能从保留的 observation 或选中的图片中核对。只有简介、仅仅同题、靠常识猜测或没找到时留空。"""
+
+
+def followup_context(activity):
+    if not activity.question:
+        return {}, ""
+    if activity.goal_id is None:
+        context = {"user_question": activity.question}
+        instructions = "\n这次是在接着聊上一次分享，user_question 是家人的原话。结合原话去找资料。"
+    else:
+        context = {"self_question": activity.question}
+        instructions = "\nself_question 是你自己之前想弄明白的问题，结合上一次发现继续找。"
+        if activity.avoid_url:
+            context["avoid_url"] = activity.avoid_url
+            instructions += "找其他有依据的公开来源，跳过 avoid_url 指定的视频。"
+    return context, instructions + FOLLOWUP_INSTRUCTIONS
 
 
 def build_audio_request(sample):
@@ -105,14 +119,15 @@ def build_request(connection, activity, *, website=None):
         previous = {"url": activity.previous_url, "reaction": activity.previous_reaction}
         if activity.previous_observation:
             previous["observation"] = activity.previous_observation
+    followup, followup_instructions = followup_context(activity)
     if connection.provider == "openai":
         context = {"topic": activity.topic, "previous": previous}
         if activity.familiar_details:
             context["familiar_details"] = activity.familiar_details
         instructions = INSTRUCTIONS
-        if activity.question:
-            context["user_question"] = activity.question
-            instructions += FOLLOWUP_INSTRUCTIONS + "另起一行写「回答：」，没有答案就留空。"
+        if followup:
+            context.update(followup)
+            instructions += followup_instructions + "另起一行写「回答：」，没有答案就留空。"
         return {
             "model": connection.model,
             "instructions": instructions,
@@ -130,14 +145,14 @@ def build_request(connection, activity, *, website=None):
         "topic": activity.topic,
         "previous": previous,
         "locale": "zh-CN",
+        **followup,
     }
     if activity.familiar_details:
         task["familiar_details"] = activity.familiar_details
     instructions = ""
     fields = ["liked_detail", "subject"]
-    if activity.question:
-        task["user_question"] = activity.question
-        instructions = FOLLOWUP_INSTRUCTIONS + "用 followup_answer 字段返回回答或空字符串。"
+    if followup:
+        instructions = followup_instructions + "用 followup_answer 字段返回回答或空字符串。"
         fields.append("followup_answer")
     if connection.provider == "dify":
         return {
@@ -166,18 +181,19 @@ def _clean(value, limit):
     return " ".join(value.split())[:limit]
 
 
-def _website_result_url(value, domain):
+def _website_result_url(value, domain, *, allow_articles=False):
     parts = read_url(value)
     host = website_domain(value) if parts else None
     if not host or not within_website(host, domain):
         return ""
     video = video_page(value)
-    if domain == BILIBILI_DOMAIN:
-        return video[1] if video else ""
+    if domain == BILIBILI_DOMAIN and not video:
+        if not allow_articles or not re.fullmatch(r"/read/cv\d+/?", parts.path):
+            return ""
     return video[1] if video else parts._replace(fragment="").geturl()
 
 
-def parse_website_search(raw, website):
+def parse_website_search(raw, website, *, allow_articles=False):
     result = _json_object(raw, "DeepSeek 没有返回可读取的搜索结果。")
     items = result.get("results")
     if not isinstance(items, list):
@@ -187,7 +203,7 @@ def parse_website_search(raw, website):
     for item in items:
         if not isinstance(item, dict):
             continue
-        url = _website_result_url(item.get("url"), website.domain)
+        url = _website_result_url(item.get("url"), website.domain, allow_articles=allow_articles)
         title = _clean(item.get("title"), 150)
         if not url or not title or url in seen:
             continue
@@ -249,11 +265,12 @@ def build_website_reaction(connection, activity, results, links, pictures=(), ti
     if activity.familiar_details:
         task["familiar_details"] = activity.familiar_details
     instructions = DEEPSEEK_WEBSITE_INSTRUCTIONS
-    if activity.question:
-        task["user_question"] = activity.question
+    followup, followup_instructions = followup_context(activity)
+    if followup:
+        task.update(followup)
         task["previous_reaction"] = activity.previous_reaction
         task["previous_observation"] = activity.previous_observation
-        instructions += FOLLOWUP_INSTRUCTIONS + "用 followup_answer 字段返回回答或空字符串。"
+        instructions += followup_instructions + "用 followup_answer 字段返回回答或空字符串。"
     evidence = _video_evidence(timed_text, pictures)
     if evidence:
         instructions += VIDEO_INSTRUCTIONS

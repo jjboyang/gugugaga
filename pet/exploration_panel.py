@@ -17,6 +17,7 @@ from pet.exploration import (
     AgentConnection, DEEPSEEK_MODEL, DEEPSEEK_SEARCH_ENDPOINT, DIFY_ENDPOINT,
     ExplorationSettings, OPENAI_ENDPOINT, public_url, read_url, website_domain,
 )
+from pet.exploration_growth import INSTALL_FFMPEG, PUBLIC_SOURCES, PUBLIC_TRANSCRIPTION
 from pet.exploration_ui import (
     ConnectorPicker, Toggle, add_card, button, card_list, character, header, label, surface, themed_layout,
 )
@@ -295,6 +296,9 @@ class ExplorationPanel(QDialog):
         self.settings_button = button("Agent 连接")
         self.settings_button.clicked.connect(controller.open_settings)
         actions.addWidget(self.settings_button)
+        self.growth_button = button("好奇清单")
+        self.growth_button.clicked.connect(controller.open_growth)
+        actions.addWidget(self.growth_button)
         actions.addStretch()
         self.explore = button("去逛一会儿", "primary")
         self.explore.clicked.connect(lambda: controller.start_exploring())
@@ -340,6 +344,7 @@ class ExplorationPanel(QDialog):
             self.empty_text.setText(message)
         self.websites_button.setEnabled(available)
         self.settings_button.setEnabled(available)
+        self.growth_button.setEnabled(available)
         self.explore.setEnabled(connected and not exploring)
 
     def _select_entry(self, index):
@@ -413,6 +418,164 @@ class ExplorationPanel(QDialog):
     def _open_source(self):
         if public_url(self.source_url):
             QDesktopServices.openUrl(QUrl(self.source_url))
+
+
+class GrowthPanel(QDialog):
+    STATES = {
+        "waiting": "等你决定", "alternative": "准备换个来源", "open": "想接着找",
+        "paused": "先放一放", "done": "找到答案",
+    }
+
+    def __init__(self, controller, parent):
+        super().__init__(parent, Qt.Window)
+        self.controller = controller
+        self.rows = []
+        self.goal_id = None
+        self.can_install = self.installing = False
+        self.setWindowTitle("大肥鱼的好奇清单")
+        self.setMinimumHeight(460)
+        layout = themed_layout(self, 660, 550)
+        banner, _ = header("她的好奇清单", "thinking", art_size=58)
+        layout.addWidget(banner)
+        self.status = label(role="muted", wrap=True)
+        self.status.hide()
+        layout.addWidget(self.status)
+
+        content = QHBoxLayout()
+        content.setSpacing(10)
+        self.goals = card_list("想继续的事")
+        self.goals.setMinimumWidth(210)
+        self.goals.currentRowChanged.connect(self._show_goal)
+        content.addWidget(self.goals, 1)
+        detail = surface()
+        detail_layout = QVBoxLayout(detail)
+        detail_layout.setContentsMargins(13, 12, 13, 12)
+        self.summary = QScrollArea()
+        self.summary.setWidgetResizable(True)
+        self.summary.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.summary.setMinimumHeight(64)
+        self.summary.viewport().setAutoFillBackground(False)
+        summary_text = QWidget()
+        self.summary.setWidget(summary_text)
+        summary_layout = QVBoxLayout(summary_text)
+        summary_layout.setContentsMargins(0, 0, 4, 0)
+        self.title = label(role="section", wrap=True)
+        self.detail = label(wrap=True)
+        self.detail.setAlignment(Qt.AlignTop)
+        summary_layout.addWidget(self.title)
+        summary_layout.addWidget(self.detail)
+        summary_layout.addStretch()
+        detail_layout.addWidget(self.summary, 1)
+        self.summary.viewport().installEventFilter(self)
+        self.primary = button("", "primary")
+        self.primary.clicked.connect(lambda: self._act(self.primary.property("action")))
+        self.alternative = button("改找其他来源")
+        self.alternative.clicked.connect(lambda: self._act("alternative"))
+        self.pause = button("这件事先放下")
+        self.pause.clicked.connect(lambda: self._act("pause"))
+        self.check = button("检查 FFmpeg")
+        self.check.clicked.connect(lambda: self._act("check"))
+        self.help = button("安装说明")
+        self.help.clicked.connect(lambda: self._act("help"))
+        detail_layout.addWidget(self.primary)
+        decisions = QHBoxLayout()
+        decisions.addWidget(self.alternative)
+        decisions.addWidget(self.pause)
+        detail_layout.addLayout(decisions)
+        utilities = QHBoxLayout()
+        utilities.addWidget(self.check)
+        utilities.addWidget(self.help)
+        detail_layout.addLayout(utilities)
+        content.addWidget(detail, 2)
+        layout.addLayout(content, 1)
+
+        capabilities = surface()
+        summary = QVBoxLayout(capabilities)
+        summary.setContentsMargins(13, 10, 13, 10)
+        settings = button("转写设置")
+        settings.clicked.connect(controller.open_settings)
+        summary.addLayout(heading_row("能力清单", settings))
+        self.capability_rows = [label(wrap=True) for _ in range(3)]
+        for row in self.capability_rows:
+            summary.addWidget(row)
+        layout.addWidget(capabilities)
+
+    def refresh(self, rows, status, *, ffmpeg, can_install, installing, transcription, connected):
+        self.can_install, self.installing = can_install, installing
+        selected = self.goals.currentRow()
+        selected_id = self.rows[selected]["id"] if 0 <= selected < len(self.rows) else None
+        if rows != self.rows:
+            self.rows = rows
+            self.goals.blockSignals(True)
+            self.goals.clear()
+            for row in rows:
+                add_card(self.goals, row["question"], self.STATES[row["state"]])
+            self.goals.setCurrentRow(next((i for i, row in enumerate(rows) if row["id"] == selected_id), 0))
+            self.goals.blockSignals(False)
+        self.goals.setVisible(bool(rows))
+        self._show_goal(self.goals.currentRow())
+        self.status.setText(status)
+        self.status.setVisible(bool(status))
+        labels = (
+            (INSTALL_FFMPEG, "已就绪" if ffmpeg else "需要你确认安装"),
+            (PUBLIC_TRANSCRIPTION, "已授权" if transcription else "可在设置里授权"),
+            (PUBLIC_SOURCES, "她可以自己用" if connected else "等待 Agent 连接"),
+        )
+        for line, (ability, state) in zip(self.capability_rows, labels):
+            line.setText(f"{'一二三'[ability.level - 1]}级  ·  {ability.name}  ·  {state}")
+            line.setToolTip(ability.scope)
+
+    def _show_goal(self, index):
+        row = self.rows[index] if 0 <= index < len(self.rows) else None
+        goal_id = row["id"] if row else None
+        if goal_id != self.goal_id:
+            self.summary.verticalScrollBar().setValue(0)
+            self.goal_id = goal_id
+        self.title.setText(row["question"] if row else "还没有想继续追的事")
+        state = row["state"] if row else ""
+        summary = "她看过有意思的正文、字幕或画面，又有了想接着找的问题，就会记在这里。"
+        if row:
+            summary = row["answer"] or f"从「{row['title']}」想到的。"
+        if state == "waiting":
+            summary = ("原视频没有读到字幕，换了来源也没找到答案。"
+                       "FFmpeg 可以帮她截取画面和音频。音频转写需要在设置里授权。")
+            if self.installing:
+                summary += "\n安装已交给系统包管理器。"
+        self.detail.setText(summary)
+        self._fit_summary()
+        if state == "waiting":
+            self.primary.setText("允许安装 FFmpeg" if self.can_install else "查看安装说明")
+            self.primary.setProperty("action", "install" if self.can_install else "help")
+        elif state == "paused":
+            self.primary.setText("继续找")
+            self.primary.setProperty("action", "resume")
+        self.primary.setVisible(state in {"waiting", "paused"})
+        self.primary.setEnabled(state == "paused" or not self.installing)
+        self.alternative.setVisible(state == "waiting")
+        self.pause.setVisible(state in {"waiting", "open", "alternative"})
+        self.check.setVisible(state == "waiting")
+        self.check.setEnabled(not self.installing)
+        self.help.setVisible(state == "waiting" and self.can_install)
+
+    def _fit_summary(self):
+        width = max(1, self.summary.viewport().width() - 4)
+        for field in (self.title, self.detail):
+            field.setMinimumHeight(field.heightForWidth(width))
+
+    def eventFilter(self, watched, event):
+        if watched is self.summary.viewport() and event.type() == QEvent.Resize:
+            self._fit_summary()
+        return super().eventFilter(watched, event)
+
+    def _act(self, action):
+        index = self.goals.currentRow()
+        if 0 <= index < len(self.rows):
+            self.controller.choose_growth_action(self.rows[index]["id"], action)
+
+    def select_goal(self, goal_id):
+        index = next((i for i, row in enumerate(self.rows) if row["id"] == goal_id), None)
+        if index is not None:
+            self.goals.setCurrentRow(index)
 
 
 class WebsiteSettingsPanel(QDialog):
@@ -559,8 +722,12 @@ class AgentSettingsPanel(QDialog):
         pref_layout.addWidget(label("探索设置", "section"))
         self.automatic = Toggle("允许她空闲时自行探索")
         self.share = Toggle("有新发现时，偶尔来问我在不在")
+        self.share.setToolTip("也用于提醒她遇到了需要你确认的能力。")
+        self.transcribe = Toggle("允许 DeepSeek 转写公开视频片段")
+        self.transcribe.setToolTip(PUBLIC_TRANSCRIPTION.scope)
         pref_layout.addWidget(self.automatic)
         pref_layout.addWidget(self.share)
+        pref_layout.addWidget(self.transcribe)
         quota = QHBoxLayout()
         quota.addWidget(label("每日探索上限"))
         quota.addStretch()
@@ -595,6 +762,7 @@ class AgentSettingsPanel(QDialog):
         self.automatic.setChecked(settings.automatic)
         self.limit.setValue(settings.daily_limit)
         self.share.setChecked(settings.invite_to_share)
+        self.transcribe.setChecked(settings.transcribe_public_video)
         self._refresh_agents()
 
     def _refresh_agents(self):
@@ -635,7 +803,7 @@ class AgentSettingsPanel(QDialog):
 
     def _save(self):
         settings = ExplorationSettings(
-            self.automatic.isChecked(), self.limit.value(), self.share.isChecked(),
+            self.automatic.isChecked(), self.limit.value(), self.share.isChecked(), self.transcribe.isChecked(),
         )
         error = self.controller.save_settings(settings)
         if error:

@@ -10,6 +10,8 @@ import re
 import sqlite3
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
+from pet.exploration_growth import ExplorationGrowth, goal_key
+
 
 OPENAI_ENDPOINT = "https://api.openai.com/v1/responses"
 DIFY_ENDPOINT = "https://api.dify.ai/v1/chat-messages"
@@ -99,6 +101,11 @@ def video_page(url):
         if YOUTUBE_ID.fullmatch(video_id):
             return "youtube", "https://www.youtube.com/watch?" + urlencode({"v": video_id})
     return None
+
+
+def exploration_source(url):
+    video = video_page(url)
+    return video[1] if video else url.partition("#")[0]
 
 
 def within_website(host, domain):
@@ -205,6 +212,9 @@ class Activity:
     question_id: int | None = None
     question: str = ""
     previous_observation: str = ""
+    goal_id: int | None = None
+    avoid_url: str = ""
+    retry_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -212,9 +222,10 @@ class ExplorationSettings:
     automatic: bool = False
     daily_limit: int = 3
     invite_to_share: bool = True
+    transcribe_public_video: bool = False
 
 
-def choose_activity(history, capabilities, rng, *, music=(), videos=(), tastes=()):
+def choose_activity(history, capabilities, rng, *, music=(), videos=(), tastes=(), known_questions=()):
     """Revisit saved threads, with room for interests independent of the user."""
     if not capabilities:
         return None
@@ -251,7 +262,8 @@ def choose_activity(history, capabilities, rng, *, music=(), videos=(), tastes=(
     new_topics = [topic for topic in TOPICS if topic not in recent_interests] or list(TOPICS)
     # Threads left open on separate visits make the fish more likely to return to them.
     followups = [entry for entry in history if entry["next_topic"]
-                 and entry["next_topic"] not in recent_topics]
+                 and entry["next_topic"] not in recent_topics
+                 and goal_key(entry["next_topic"]) not in known_questions]
     if followups and (len(history) == 1 or rng.random() < 0.7):
         visits = defaultdict(set)
         for item in history:
@@ -322,6 +334,7 @@ class ExplorationDiary:
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS one_open_question ON shared_questions((1)) WHERE answer_id IS NULL;
             """)
+            self.growth = ExplorationGrowth(self.db)
         except sqlite3.Error:
             self.db.close()
             raise
@@ -332,7 +345,8 @@ class ExplorationDiary:
     def settings(self):
         # Keep the existing column so the user's sharing preference survives an upgrade.
         row = self.db.execute("SELECT automatic, daily_limit, share_after_work FROM settings").fetchone()
-        return ExplorationSettings(bool(row[0]), row[1], bool(row[2])) if row else ExplorationSettings()
+        return (ExplorationSettings(bool(row[0]), row[1], bool(row[2]), self.growth.transcription_allowed())
+                if row else ExplorationSettings())
 
     def save_settings(self, settings):
         if not 1 <= settings.daily_limit <= 20:
@@ -340,6 +354,7 @@ class ExplorationDiary:
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO settings VALUES (1, ?, ?, ?)",
                             (settings.automatic, settings.daily_limit, settings.invite_to_share))
+            self.growth.set_transcription_allowed(settings.transcribe_public_video)
 
     def connections(self):
         return [AgentConnection(**dict(row)) for row in self.db.execute("SELECT * FROM agents ORDER BY rowid")]
@@ -411,6 +426,8 @@ class ExplorationDiary:
                     UPDATE shared_questions SET last_attempt = ? WHERE id = ? AND answer_id IS NULL
                     """, (outing_id, activity.question_id)).rowcount:
                     raise ValueError("你刚刚换了个问题，我下次再去找。")
+            if activity.goal_id is not None:
+                self.growth.reserve(activity.goal_id, outing_id)
             return outing_id
 
     def pending_question(self):
@@ -453,21 +470,44 @@ class ExplorationDiary:
                         pending["url"], pending["reaction"], from_memory=True,
                         question_id=pending["id"], question=question, previous_observation=pending["observation"])
 
+    def goal_activity(self, capabilities):
+        goal = self.growth.next_goal()
+        if goal is None:
+            return None
+        alternative = goal["state"] == "alternative"
+        retry_url = goal["video_url"] if goal["install_choice"] in {"approved", "available"} else ""
+        capability = ("web" if alternative and "web" in capabilities else
+                      "video" if retry_url and "video" in capabilities else
+                      goal["capability"] if goal["capability"] in capabilities else capabilities[0])
+        return Activity(
+            goal["question"], capability, goal["interest"], goal["url"], goal["reaction"],
+            from_memory=True, question=goal["question"], previous_observation=goal["observation"],
+            goal_id=goal["id"], avoid_url=goal["video_url"] if alternative else "",
+            retry_url=retry_url,
+        )
+
     def calls_on(self, day):
         return self.db.execute("SELECT count(*) FROM outings WHERE local_day = ?", (day,)).fetchone()[0]
 
-    def finish(self, outing_id, discovery=None, *, website=None, video_agent=False, question_id=None):
+    def finish(self, outing_id, discovery=None, *, website=None, video_agent=False, question_id=None,
+               goal_id=None, blocked_video="", alternative_tried=False, avoid_url=""):
         with self.db:
-            if discovery is None:
-                self.db.execute("UPDATE outings SET state = 'error' WHERE id = ?", (outing_id,))
-            else:
+            if not self.db.execute("""
+                UPDATE outings SET state=? WHERE id=? AND state='pending'
+            """, ("done" if discovery else "error", outing_id)).rowcount:
+                return False
+            evidence = False
+            if discovery is not None:
                 self.db.execute("""
-                    UPDATE outings SET state = 'done', title = ?, url = ?, evidence_kind = ?,
+                    UPDATE outings SET title = ?, url = ?, evidence_kind = ?,
                         observation = ?, reaction = ?, next_topic = ? WHERE id = ?
                     """, (discovery.title, discovery.url, discovery.evidence_kind, discovery.observation,
                           discovery.reaction, discovery.next_topic, outing_id))
                 video = video_page(discovery.url)
-                source = video[1] if video else discovery.url.partition("#")[0]
+                source = exploration_source(discovery.url)
+                evidence = bool(discovery.evidence_kind != "metadata" or (
+                    discovery.picture and discovery.picture.kind in {"figure", "frame"}
+                ))
                 is_video = bool(video or video_agent or discovery.video or discovery.evidence_kind == "transcript")
                 detail = discovery.liked_detail if discovery.evidence_kind != "metadata" or discovery.picture else ""
                 self.db.execute("INSERT OR REPLACE INTO exploration_impressions VALUES (?, ?, ?, ?, ?)",
@@ -484,8 +524,7 @@ class ExplorationDiary:
                         """, (outing_id, video.start_ms, video.end_ms, video.picture_ms))
                 if question_id is not None:
                     answered = False
-                    has_figure = discovery.picture and discovery.picture.kind in {"figure", "frame"}
-                    if discovery.followup_answer and (discovery.evidence_kind != "metadata" or has_figure):
+                    if discovery.followup_answer and evidence:
                         answered = self.db.execute("""
                             UPDATE shared_questions SET answer = ?, answer_id = ?
                             WHERE id = ? AND last_attempt = ? AND answer_id IS NULL
@@ -493,12 +532,20 @@ class ExplorationDiary:
                     if not answered:
                         # Still a diary entry, but there is no answer to bring back.
                         self.db.execute("UPDATE outings SET shared = 1 WHERE id = ?", (outing_id,))
-                if website:
-                    inserted = self.db.execute("""
-                        INSERT OR IGNORE INTO exploration_websites (domain, kind, link_url, source_url, topic)
-                        VALUES (?, 'learned', ?, ?, ?)
-                        """, (website.domain, website.link_url, website.source_url, website.topic))
-                    return inserted.rowcount == 1
+            if goal_id is not None:
+                answer = discovery.followup_answer if evidence and source != avoid_url else ""
+                answered = self.growth.finish(goal_id, outing_id, answer=answer, blocked_video=blocked_video,
+                                              alternative_tried=alternative_tried)
+                if discovery and not answered:
+                    self.db.execute("UPDATE outings SET shared=1 WHERE id=?", (outing_id,))
+            elif question_id is None and evidence:
+                self.growth.remember(outing_id, discovery.next_topic)
+            if discovery and website:
+                inserted = self.db.execute("""
+                    INSERT OR IGNORE INTO exploration_websites (domain, kind, link_url, source_url, topic)
+                    VALUES (?, 'learned', ?, ?, ?)
+                """, (website.domain, website.link_url, website.source_url, website.topic))
+                return inserted.rowcount == 1
         return False
 
     def recent(self, limit=25):
@@ -556,14 +603,16 @@ class ExplorationDiary:
 
     def latest_unshared(self):
         return self.db.execute("""
-            SELECT o.*, q.question, q.answer, EXISTS (
+            SELECT o.*, q.question, q.answer, g.question AS goal_question, g.answer AS goal_answer, EXISTS (
                 SELECT 1 FROM exploration_impressions past JOIN outings prev ON prev.id = past.outing_id
                 WHERE i.liked_detail != '' AND past.liked_detail = i.liked_detail AND past.source != i.source
                     AND prev.local_day < o.local_day
             ) AS familiar
             FROM outings o LEFT JOIN shared_questions q ON q.answer_id = o.id
             LEFT JOIN exploration_impressions i ON i.outing_id = o.id
-            WHERE o.state = 'done' AND o.shared = 0 ORDER BY (q.id IS NOT NULL) DESC, o.id DESC LIMIT 1
+            LEFT JOIN exploration_goals g ON g.answer_id = o.id
+            WHERE o.state = 'done' AND o.shared = 0
+            ORDER BY (q.id IS NOT NULL) DESC, (g.id IS NOT NULL) DESC, o.id DESC LIMIT 1
         """).fetchone()
 
     def mark_shared(self, outing_id):
@@ -573,11 +622,18 @@ class ExplorationDiary:
             ).rowcount:
                 return False
             self.db.execute("""UPDATE outings SET shared = 1 WHERE id < ? AND state = 'done' AND shared = 0
-                AND id NOT IN (SELECT answer_id FROM shared_questions WHERE answer_id IS NOT NULL)""", (outing_id,))
+                AND id NOT IN (SELECT answer_id FROM shared_questions WHERE answer_id IS NOT NULL)
+                AND id NOT IN (SELECT answer_id FROM exploration_goals WHERE answer_id IS NOT NULL)""", (outing_id,))
             return True
 
-    def reserve_invitation(self, day, limit):
+    def reserve_invitation(self, day, limit, *, goal_id=None):
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if goal_id is not None:
+                attempts = self.db.execute("SELECT attempts FROM exploration_invitations WHERE local_day=?",
+                                           (day,)).fetchone()
+                if (attempts and attempts[0] >= limit) or not self.growth.mark_prompted(goal_id):
+                    return False
             return bool(self.db.execute("""
                 INSERT INTO exploration_invitations (local_day, attempts) VALUES (?, 1)
                 ON CONFLICT (local_day) DO UPDATE SET attempts = attempts + 1 WHERE attempts < ?

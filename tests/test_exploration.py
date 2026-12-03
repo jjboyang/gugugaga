@@ -363,6 +363,142 @@ class ExplorationIntegrationTests(unittest.TestCase):
             QTest.qWait(20)
         self.assertIsNone(self.controller.outing, "the exploration outing did not finish")
 
+    def seed_personal_goal(self, agent):
+        diary = self.controller.diary
+        now = datetime.now()
+        outing_id = diary.reserve(agent, Activity("找海鸟", agent.capability, "海鸟"),
+                                  now.timestamp(), now.date().isoformat(), 20)
+        diary.finish(outing_id, Discovery(
+            WEB_RESULT["title"], WEB_RESULT["url"], "article", WEB_RESULT["observation"],
+            WEB_RESULT["reaction"], WEB_RESULT["next_topic"],
+        ))
+        return diary.growth.next_goal()["id"]
+
+    def test_personal_goal_uses_own_question_after_restart_and_shares_the_answer(self):
+        agent = self.connection("answer", "web")
+        self.assertEqual(self.controller.save_connection(agent, None, None), "")
+        self.assertEqual(self.controller.save_settings(ExplorationSettings(True, 10)), "")
+        goal_id = self.seed_personal_goal(agent)
+        self.close_pet(self.controller, self.window)
+        self.make_pet()
+        self.controller.last_touch -= IDLE_BEFORE_EXPLORING + 1
+        self.controller._tick()
+        self.finish_round()
+
+        request = self.server.received[0][1]
+        self.assertEqual(request["self_question"], WEB_RESULT["next_topic"])
+        self.assertNotIn("user_question", request)
+        goal, = self.controller.diary.growth.rows()
+        self.assertEqual((goal["id"], goal["state"]), (goal_id, "done"))
+        share = self.controller.diary.latest_unshared()
+        self.window.show()
+        self.controller._accept_invitation(share)
+        self.assertEqual(share["goal_answer"], "退潮后，它去了沙洲。")
+        self.assertIn("我接着去找了", self.window._speech_popup.reply.text)
+        self.assertIn(share["goal_answer"], self.window._speech_popup.reply.text)
+
+    def test_alternatives_precede_install_request_and_only_confirmation_starts_package_manager(self):
+        controller = self.controller
+        agent = deepseek_connection()
+        self.credentials.get.return_value = "deepseek-test-key"
+        self.assertEqual(controller.save_connection(agent, None, "deepseek-test-key"), "")
+        self.assertEqual(controller.save_settings(ExplorationSettings(daily_limit=10)), "")
+        goal_id = self.seed_personal_goal(agent)
+        self.video_read.return_value = VideoMaterial(needs_ffmpeg=True)
+        paths = {
+            DEEPSEEK_SEARCH_ENDPOINT: "/deepseek-search",
+            DEEPSEEK_FETCH_ENDPOINT: "/deepseek-bilibili-page",
+            DEEPSEEK_CHAT_ENDPOINT: "/deepseek-chat",
+        }
+        original_post = controller.network.post
+
+        def post(request, body):
+            request.setUrl(QUrl(f"http://127.0.0.1:{self.server.server_port}{paths[request.url().toString()]}"))
+            return original_post(request, body)
+
+        command = ["/usr/local/bin/brew", "install", "ffmpeg"]
+        with patch.object(controller.network, "post", side_effect=post), \
+                patch("pet.exploration_controller.shutil.which", return_value=None) as which, \
+                patch("pet.exploration_controller.ffmpeg_install_command", return_value=command), \
+                patch("pet.exploration_controller.subprocess.Popen") as launch:
+            controller.start_exploring()
+            self.finish_round()
+            self.assertEqual(controller.diary.growth.rows()[0]["state"], "alternative")
+            self.assertIsNone(controller.diary.growth.pending_install())
+            self.assertTrue(controller.diary.growth.rows()[0]["video_url"])
+
+            # Give her one outing of her own before the second attempt at the goal.
+            controller.start_exploring()
+            self.finish_round()
+            controller.start_exploring()
+            self.finish_round()
+            self.assertEqual(controller.diary.growth.pending_install()["id"], goal_id)
+            self.assertEqual(self.server.received[-2][1]["url"], LINKED_PAGE)
+            launch.assert_not_called()
+
+            controller.last_touch -= 60
+            controller.invitation_day = datetime.now().date().isoformat()
+            controller.next_invitation = 0
+            self.window.show()
+            controller._maybe_invite(time.monotonic(), controller.invitation_day)
+            self.assertIsNotNone(controller.invitation)
+            self.assertIsNone(controller.diary.growth.pending_install())
+            controller._cancel_invitation()
+            controller.open_panel()
+            controller.panel.growth_button.click()
+            panel = controller.growth_panel
+            self.assertEqual(panel.primary.text(), "允许安装 FFmpeg")
+            launch.assert_not_called()
+            panel.primary.click()
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[0], command)
+            self.assertEqual(controller.diary.growth.rows()[0]["install_choice"], "approved")
+
+            which.return_value = "/usr/local/bin/ffmpeg"
+            launch.return_value.poll.return_value = 0
+            controller._check_ffmpeg_install()
+            goal = controller.diary.growth.rows()[0]
+            self.assertEqual(goal["state"], "open")
+            controller.start_exploring()
+            self.finish_round()
+            self.assertEqual(self.server.received[-2][1]["url"], BILIBILI_URL)
+            launch.assert_called_once()
+
+    def test_declining_install_keeps_the_decision_after_restart(self):
+        from pet.exploration import ExplorationDiary
+
+        agent = self.connection("video", "video")
+        goal_id = self.seed_personal_goal(agent)
+        diary = self.controller.diary
+        with diary.db:
+            diary.db.execute("""
+                UPDATE exploration_goals SET state='waiting', video_url=? WHERE id=?
+            """, (BILIBILI_URL, goal_id))
+        with patch("pet.exploration_controller.shutil.which", return_value=None):
+            self.controller.open_growth()
+            self.controller.growth_panel.alternative.click()
+        reopened = ExplorationDiary(self.path)
+        try:
+            goal, = reopened.growth.rows()
+            self.assertEqual((goal["state"], goal["install_choice"]), ("alternative", "skipped"))
+            self.assertIsNone(reopened.growth.pending_install())
+            activity = reopened.goal_activity(["video", "web"])
+            self.assertEqual((activity.capability, activity.avoid_url), ("web", BILIBILI_URL))
+        finally:
+            reopened.close()
+
+    def test_public_audio_is_discarded_before_request_without_opt_in(self):
+        controller = self.controller
+        controller.outing = SimpleNamespace(audio=[AudioSample(0, 1000, b"RIFFsample")])
+        try:
+            with patch.object(controller, "_post") as post, patch.object(controller, "_post_website_reaction") as react:
+                controller._transcribe_next()
+                self.assertFalse(controller.outing.audio)
+                post.assert_not_called()
+                react.assert_called_once_with()
+        finally:
+            controller.outing = None
+
     def test_music_topic_and_daughter_persona_reach_agent_with_legacy_fallback(self):
         self.controller.save_connection(self.connection("strict-agent", "web"), None, "")
         self.controller.music_topics = lambda _today: [("合唱", 1)]
@@ -997,6 +1133,7 @@ class ExplorationIntegrationTests(unittest.TestCase):
         secret = "deepseek-test-key"
         self.credentials.get.return_value = secret
         self.assertEqual(self.controller.save_connection(deepseek_connection(), None, secret), "")
+        self.assertEqual(self.controller.save_settings(ExplorationSettings(transcribe_public_video=True)), "")
         self.video_read.return_value = VideoMaterial(
             frames=[PictureCandidate(BILIBILI_URL, "frame", "", picture_bytes("JPEG"), 15300)],
             captions=[TimedText("subtitle", 11200, 13000, "潮水退得很快。")],
