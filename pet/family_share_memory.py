@@ -45,6 +45,13 @@ class FamilyShares:
                 outing_id INTEGER PRIMARY KEY REFERENCES outings(id),
                 share_id INTEGER NOT NULL REFERENCES family_shares(id)
             );
+            CREATE TABLE IF NOT EXISTS family_chat_turns (
+                share_id INTEGER NOT NULL REFERENCES family_shares(id),
+                position INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                reply TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (share_id, position)
+            );
         """)
 
     def save(self, message, use_for_exploration, now):
@@ -64,6 +71,39 @@ class FamilyShares:
 
     def get(self, share_id):
         return self.db.execute("SELECT * FROM family_shares WHERE id=?", (share_id,)).fetchone()
+
+    def append_turn(self, share_id, text):
+        with self.db:
+            position, = self.db.execute("""
+                INSERT INTO family_chat_turns(share_id,position,text)
+                SELECT ?, COALESCE(MAX(position),0)+1, ? FROM family_chat_turns WHERE share_id=?
+                RETURNING position
+            """, (share_id, text, share_id)).fetchone()
+            return position
+
+    def turns(self, share_id, *, before=None, limit=50):
+        return self.db.execute("""
+            SELECT position,text,reply FROM family_chat_turns WHERE share_id=? AND position>0
+            AND (? IS NULL OR position<?) ORDER BY position DESC LIMIT ?
+        """, (share_id, before, before, limit)).fetchall()[::-1]
+
+    def root_reply(self, share_id):
+        row = self.db.execute("""
+            SELECT reply FROM family_chat_turns WHERE share_id=? AND position=0
+        """, (share_id,)).fetchone()
+        return row["reply"] if row else ""
+
+    def finish_turn(self, share_id, position, reply):
+        with self.db:
+            if position == 0:
+                self.db.execute("""
+                    INSERT INTO family_chat_turns(share_id,position,text,reply) VALUES (?,0,'',?)
+                    ON CONFLICT(share_id,position) DO UPDATE SET reply=excluded.reply
+                """, (share_id, reply))
+            else:
+                self.db.execute("""
+                    UPDATE family_chat_turns SET reply=? WHERE share_id=? AND position=? AND reply=''
+                """, (reply, share_id, position))
 
     def begin_read(self, share_id):
         with self.db:

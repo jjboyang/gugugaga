@@ -1,20 +1,24 @@
 """Exercise explicit shares, timestamped media, and reuse in exploration."""
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Thread
 import unittest
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, Qt, QUrl
 from PySide6.QtGui import QContextMenuEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
-from pet.exploration import Activity, AgentConnection, Discovery, choose_activity
+from pet.exploration import (
+    Activity, AgentConnection, DEEPSEEK_MODEL, DEEPSEEK_SEARCH_ENDPOINT, Discovery, OPENAI_ENDPOINT, choose_activity,
+)
 from pet.exploration_controller import ExplorationController
 from pet.exploration_video import TimedText, VideoMaterial, _windows
 from pet.family_share_memory import ShareReading
@@ -100,6 +104,64 @@ class FamilyShareAppTests(unittest.TestCase):
         QTest.mouseClick(send, Qt.LeftButton)
         return panel
 
+    def configure_model(self, scripted_replies, *, provider="deepseek"):
+        """Drive the desktop network callbacks with a deterministic local service."""
+        requests = []
+        responses = iter(scripted_replies)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append(body)
+                status, reply = next(responses)
+                if provider == "deepseek":
+                    data = {"choices": [{"message": {"content": json.dumps(reply)}}]}
+                else:
+                    data = {"status": "completed", "output": [{"type": "message", "content": [
+                        {"type": "output_text", "text": json.dumps(reply)},
+                    ]}]}
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(data).encode())
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.exploration.credentials = Mock()
+        self.exploration.credentials.get.return_value = "fixture-credentials"
+        if provider == "deepseek":
+            agent = AgentConnection("chat", "DeepSeek", "deepseek", DEEPSEEK_SEARCH_ENDPOINT,
+                                    DEEPSEEK_MODEL, "video", True, False, True)
+        else:
+            agent = AgentConnection("chat", "OpenAI", "openai", OPENAI_ENDPOINT, "gpt-5-mini",
+                                    "web", True, False, True)
+        self.exploration.diary.save_connection(agent)
+        manager = self.exploration.family_share.chat.network
+        post = manager.post
+
+        def send_locally(request, body):
+            request.setUrl(QUrl(f"http://127.0.0.1:{server.server_port}/reply"))
+            return post(request, body)
+
+        redirect = patch.object(manager, "post", side_effect=send_locally)
+        redirect.start()
+        self.addCleanup(redirect.stop)
+        return requests
+
+    def wait_for_reply(self):
+        controller = self.exploration.family_share
+        for _ in range(150):
+            if not (controller.job or controller.replying or controller.reply_queue or controller.pending):
+                break
+            QTest.qWait(20)
+        self.assertFalse(controller.job or controller.replying or controller.reply_queue or controller.pending)
+
     def test_menu_shares_a_preference_and_keeps_it_separate_from_her_own_interest(self):
         self.window.set_character("dafeiyu")
         point = self.window.rect().center()
@@ -154,3 +216,81 @@ class FamilyShareAppTests(unittest.TestCase):
         row = controller.memory.get(panel.selected_id)
         self.assertEqual((row["title"], row["artist"], panel.reply.text()), ("十年", "陈奕迅", "收到啦！"))
         self.assertEqual(controller.memory.topics(), [("十年 陈奕迅", "music", 4)])
+
+    def test_followup_corrects_the_reply_and_a_new_work_starts_with_its_own_evidence(self):
+        requests = self.configure_model([
+            (200, {"reply": "海鸥迎着风站得真稳。", "basis": "subtitle"}),
+            (200, {"reply": "哦，你更喜欢这段安静的感觉。", "basis": "message"}),
+            (200, {"reply": "你说后面那段也有同样的安静呀。", "basis": "message"}),
+            (200, {"reply": "我刚刚听到了副歌。", "basis": "metadata"}),
+        ])
+        self.window.family_share_requested.emit()
+        controller = self.exploration.family_share
+        with patch("pet.family_share_panel.read_shared_media", side_effect=[
+            ShareReading("我读到了视频字幕。", "海鸥迎风", evidence="海鸥一直迎着风。", evidence_ms=81_000),
+            ShareReading("曲目信息收好啦。", "海边的日子", "这位歌手"),
+        ]):
+            panel = self.send("我喜欢 1:23 https://www.bilibili.com/video/BV1TestFish/")
+            first_id = panel.selected_id
+            self.send("我其实更喜欢它很安静")
+            self.send("后面那段也是")
+            self.wait_for_reply()
+            self.assertEqual(panel.selected_id, first_id)
+            self.assertEqual(panel.reply.text(), "海鸥迎着风站得真稳。")
+            self.assertIn("这段安静", panel.displayed_turns[0][1])
+            self.send("这首也想给你 https://c.y.qq.com/share")
+            second_id = panel.selected_id
+            self.wait_for_reply()
+        self.assertNotEqual(first_id, second_id)
+        self.assertEqual(panel.displayed_turns, ())
+        self.assertEqual(panel.reply.text(), "曲目信息收好啦。")
+        contexts = [json.loads(body["messages"][-1]["content"]) for body in requests]
+        self.assertEqual(len(contexts), 4)
+        self.assertEqual(contexts[0]["current_work"]["requested_time"], "01:23")
+        self.assertEqual(contexts[1]["current_work"]["subtitle"]["text"], "海鸥一直迎着风。")
+        self.assertEqual(contexts[1]["opening_reply"], "海鸥迎着风站得真稳。")
+        self.assertEqual(contexts[2]["latest_message"], "后面那段也是")
+        self.assertEqual(contexts[2]["recent_turns"], [
+            {"user": "我其实更喜欢它很安静", "dafeiyu": "哦，你更喜欢这段安静的感觉。"},
+        ])
+        self.assertEqual(contexts[3]["current_work"], {"kind": "music", "title": "海边的日子", "artist": "这位歌手"})
+        self.assertEqual(contexts[3]["recent_turns"], [])
+        self.assertFalse(contexts[3]["opening_reply"])
+        self.assertNotIn("bilibili.com", json.dumps(contexts))
+        self.assertEqual(controller.memory.turns(first_id)[-1]["text"], "后面那段也是")
+
+    def test_openai_can_retry_a_rejected_frame_without_claiming_to_see_it(self):
+        requests = self.configure_model([
+            (415, {}),
+            (200, {"reply": "原来你喜欢它安静的感觉。", "basis": "message"}),
+        ], provider="openai")
+        self.window.family_share_requested.emit()
+        with patch("pet.family_share_panel.read_shared_media",
+                   return_value=ShareReading("留了一帧。", "海边", jpeg=b"test-frame", frame_ms=83_000)):
+            panel = self.send("我喜欢这段安静的感觉 https://youtu.be/yXrYMkGzvh0?t=83")
+            self.wait_for_reply()
+        visual_input = requests[0]["input"][0]["content"]
+        self.assertEqual(visual_input[1]["type"], "input_image")
+        self.assertEqual(json.loads(visual_input[0]["text"])["current_work"]["frame_time"], "01:23")
+        text_input = json.loads(requests[1]["input"])
+        self.assertNotIn("frame_attached", text_input["current_work"])
+        self.assertNotIn("tools", requests[1])
+        self.assertEqual(panel.reply.text(), "原来你喜欢它安静的感觉。")
+
+    def test_old_shares_can_be_continued_after_restart_or_replaced_by_a_new_topic(self):
+        self.window.family_share_requested.emit()
+        panel = self.send("我喜欢海边黄昏")
+        first_id = panel.selected_id
+        self.send("因为光线很软")
+        self.close_pet(self.exploration, self.window)
+        self.make_pet()
+        self.window.family_share_requested.emit()
+        panel = self.exploration.family_share.panel
+        self.assertEqual(panel.selected_id, first_id)
+        self.assertEqual(panel.displayed_turns[0][0], "因为光线很软")
+        new_topic = next(control for control in panel.findChildren(QPushButton) if control.text() == "新话题")
+        QTest.mouseClick(new_topic, Qt.LeftButton)
+        self.assertIsNone(panel.selected_id)
+        self.send("我最近也爱听钢琴")
+        self.assertNotEqual(panel.selected_id, first_id)
+        self.assertEqual(panel.displayed_turns, ())

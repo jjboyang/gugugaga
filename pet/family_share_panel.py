@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections import deque
-from datetime import datetime
 from queue import Empty, SimpleQueue
 import sqlite3
 from threading import Event, Thread
@@ -14,8 +13,9 @@ from PySide6.QtWidgets import QDialog, QHBoxLayout, QPlainTextEdit, QScrollArea,
 
 from pet.exploration_ui import Toggle, add_card, button, card_list, header, label, surface, themed_layout
 from pet.exploration_video import VIDEO_TIMEOUT, playback_url, timestamp_text
+from pet.family_chat import FamilyChatClient, HISTORY_TURNS, build_prompt, local_reply
 from pet.family_share_memory import ShareReading
-from pet.family_shares import classify_link, parse_shared_message, read_shared_media
+from pet.family_shares import LINK, classify_link, parse_shared_message, read_shared_media
 
 
 SHARE_NAMES = {"text": "聊聊喜好", "video": "视频", "music": "音乐"}
@@ -28,6 +28,9 @@ class FamilySharePanel(QDialog):
         super().__init__(controller.window, Qt.Window)
         self.controller = controller
         self.selected_id = None
+        self.draft_topic = False
+        self.displayed_id = None
+        self.displayed_turns = ()
         self.setWindowTitle("跟大肥鱼聊聊")
         layout = themed_layout(self, 664, 576, minimum_width=537)
         banner, _ = header("跟她聊聊", "reading", art_size=62)
@@ -35,18 +38,26 @@ class FamilySharePanel(QDialog):
 
         content = QHBoxLayout()
         content.setSpacing(10)
+        sidebar = QVBoxLayout()
+        new_topic = button("新话题")
+        new_topic.clicked.connect(self._start_topic)
+        sidebar.addWidget(new_topic)
         self.history = card_list("你分享过的喜好和作品")
         self.history.setMinimumWidth(155)
         self.history.setMaximumWidth(207)
         self.history.currentItemChanged.connect(self._select)
-        content.addWidget(self.history, 1)
+        sidebar.addWidget(self.history, 1)
+        content.addLayout(sidebar, 1)
 
         detail = surface()
         detail_layout = QVBoxLayout(detail)
         detail_layout.setContentsMargins(12, 10, 12, 9)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll_timer = QTimer(self)
+        self.scroll_timer.setSingleShot(True)
+        self.scroll_timer.timeout.connect(self._scroll_to_latest)
         note = QWidget()
         note.setObjectName("familyNote")
         note.setStyleSheet("QWidget#familyNote { background: #fcfdff; }")
@@ -54,14 +65,18 @@ class FamilySharePanel(QDialog):
         note_layout.setContentsMargins(1, 1, 4, 2)
         self.message = label(role="section", wrap=True)
         self.reply = label(role="reaction", wrap=True)
+        self.caption = label(role="muted", wrap=True)
         self.frame = label()
         self.frame.setAlignment(Qt.AlignHCenter)
         self.frame.setAccessibleName("她从分享的视频里截取的画面")
-        for element in (self.message, self.reply, self.frame):
+        for element in (self.message, self.reply, self.caption, self.frame):
             note_layout.addWidget(element)
+        self.turn_layout = QVBoxLayout()
+        self.turn_layout.setSpacing(10)
+        note_layout.addLayout(self.turn_layout)
         note_layout.addStretch()
-        scroll.setWidget(note)
-        detail_layout.addWidget(scroll, 1)
+        self.scroll.setWidget(note)
+        detail_layout.addWidget(self.scroll, 1)
         self.keep = Toggle("用于探索")
         self.keep.toggled.connect(self._set_use)
         detail_layout.addWidget(self.keep)
@@ -70,8 +85,11 @@ class FamilySharePanel(QDialog):
         self.open_source.clicked.connect(self._open_link)
         self.retry = button("再试着读")
         self.retry.clicked.connect(self._retry)
+        self.retry_reply = button("再回一次")
+        self.retry_reply.clicked.connect(self._retry_reply)
         controls.addWidget(self.open_source)
         controls.addWidget(self.retry)
+        controls.addWidget(self.retry_reply)
         controls.addStretch()
         detail_layout.addLayout(controls)
         content.addWidget(detail, 2)
@@ -79,7 +97,6 @@ class FamilySharePanel(QDialog):
 
         self.input = QPlainTextEdit()
         self.input.setAccessibleName("想对大肥鱼说的话")
-        self.input.setPlaceholderText("说说你喜欢什么，或贴一个视频、音乐的分享链接…")
         self.input.setFixedHeight(76)
         self.input.setStyleSheet(
             "QPlainTextEdit {background:#fcfdff; color:#203356; border:1px solid #d1def3;"
@@ -95,16 +112,23 @@ class FamilySharePanel(QDialog):
         self.use_new.setToolTip("选中后，她可能用你写的喜好或作品名称作为搜索词。")
         actions.addWidget(self.use_new)
         actions.addStretch()
+        self.model_status = button("")
+        self.model_status.clicked.connect(controller.open_settings)
+        actions.addWidget(self.model_status)
         send = button("发给她", "primary")
         send.clicked.connect(self._send)
         actions.addWidget(send)
         layout.addLayout(actions)
+        self.input.textChanged.connect(self._update_composer)
 
     def refresh(self, rows, selected_id=None):
-        selected_id = selected_id if selected_id is not None else self.selected_id
+        if selected_id is not None:
+            self.draft_topic = False
+        else:
+            selected_id = self.selected_id
         self.history.blockSignals(True)
         self.history.clear()
-        index = 0 if rows else -1
+        index = 0 if rows and not self.draft_topic else -1
         for i, row in enumerate(rows):
             summary = row["title"] or " ".join(row["text"].split())[:80]
             extra = " · " + row["artist"] if row["artist"] else ""
@@ -124,12 +148,37 @@ class FamilySharePanel(QDialog):
         if self.controller.send(self.input.toPlainText(), self.use_new.isChecked()):
             self.input.clear()
             self.input.setFocus()
+            self.scroll_timer.start(0)
 
     def _select(self, item):
         self.selected_id = item.data(Qt.UserRole) if item else None
+        if item:
+            self.draft_topic = False
+        self._update_composer()
         self.controller.show_message(self.selected_id)
 
-    def show_message(self, row, *, reading=False):
+    def _start_topic(self):
+        self.draft_topic = True
+        self.history.setCurrentRow(-1)
+        self.input.setFocus()
+
+    def _update_composer(self):
+        self.use_new.setVisible(self.selected_id is None or bool(LINK.search(self.input.toPlainText())))
+        placeholder = ("说说你喜欢什么，或贴一个视频、音乐的分享链接…" if self.selected_id is None
+                       else "接着聊这一件事，也可以贴个新作品链接…")
+        self.input.setPlaceholderText(placeholder)
+
+    def show_model(self, agent):
+        provider = "DeepSeek" if agent and agent.provider == "deepseek" else "OpenAI"
+        self.model_status.setText(f"{provider} 接话" if agent else "配置回复模型")
+        self.model_status.setToolTip(f"用 {agent.model} 回复当前对话和公开作品片段。" if agent
+                                    else "连接 DeepSeek 或 OpenAI 后，她可以根据对话接话。")
+
+    def show_message(self, row, *, reading=False, root_reply="", waiting=(), turns=()):
+        bar = self.scroll.verticalScrollBar()
+        row_id = row["id"] if row else None
+        follow_latest = row_id != self.displayed_id or bar.maximum() - bar.value() <= 8
+        self.displayed_id = row_id
         message = "有喜欢的东西，就发给她吧。"
         if row and row["url"]:
             title = row["title"] or f"你分享的{SHARE_NAMES[row['kind']]}"
@@ -139,7 +188,20 @@ class FamilySharePanel(QDialog):
         elif row:
             message = row["text"]
         self.message.setText(message)
-        self.reply.setText("我在读你发的链接…" if reading else row["reply"] if row else "")
+        if reading:
+            reply = "我在读你发的链接…"
+        elif 0 in waiting:
+            reply = "鲸鲸在想…"
+        else:
+            reply = root_reply or (row["reply"] if row else "")
+        self.reply.setText(reply)
+        evidence = row["evidence"] if row else ""
+        if evidence and evidence not in reply:
+            time_label = f" · {timestamp_text(row['evidence_ms'])}" if row["evidence_ms"] is not None else ""
+            self.caption.setText(f"字幕{time_label}　{evidence}")
+            self.caption.show()
+        else:
+            self.caption.hide()
         self.open_source.setVisible(bool(row and row["url"]))
         self.retry.setVisible(bool(row and row["url"] and not reading and not row["evidence"]
                                    and not row["jpeg"] and (row["kind"] == "video" or not row["title"])))
@@ -155,6 +217,29 @@ class FamilySharePanel(QDialog):
         self.keep.blockSignals(True)
         self.keep.setChecked(bool(row and row["use_for_exploration"]))
         self.keep.blockSignals(False)
+        display = tuple((turn["text"], turn["reply"] or (
+            "鲸鲸在想…" if turn["position"] in waiting else "这句还没回上。")) for turn in turns)
+        if display != self.displayed_turns:
+            self.displayed_turns = display
+            while self.turn_layout.count():
+                old = self.turn_layout.takeAt(0)
+                old.widget().hide()
+                old.widget().deleteLater()
+            for text, answer in display:
+                pair = surface()
+                pair_layout = QVBoxLayout(pair)
+                pair_layout.setContentsMargins(9, 7, 9, 7)
+                pair_layout.setSpacing(5)
+                pair_layout.addWidget(label("你　" + text, "section", wrap=True))
+                pair_layout.addWidget(label("鲸鲸　" + answer, "reaction", wrap=True))
+                self.turn_layout.addWidget(pair)
+        self.retry_reply.setVisible(any(not turn["reply"] and turn["position"] not in waiting for turn in turns))
+        if follow_latest:
+            self.scroll_timer.start(0)
+
+    def _scroll_to_latest(self):
+        bar = self.scroll.verticalScrollBar()
+        bar.setValue(bar.maximum())
 
     def _set_use(self, enabled):
         if self.selected_id is not None:
@@ -166,14 +251,23 @@ class FamilySharePanel(QDialog):
     def _retry(self):
         self.controller.read(self.selected_id)
 
+    def _retry_reply(self):
+        self.controller.retry_reply(self.selected_id)
+
 
 class FamilyShareController(QObject):
-    def __init__(self, window, memory, is_active):
+    def __init__(self, window, memory, is_active, *, chat_agent, read_key, open_settings):
         super().__init__(window)
         self.window = window
         self.memory = memory
         self.is_active = is_active
         self.panel = None
+        self.chat_agent = chat_agent
+        self.read_key = read_key
+        self._open_agent_settings = open_settings
+        self.chat = FamilyChatClient(self)
+        self.reply_queue = deque()
+        self.replying = None
         self.pending = deque()
         self.job = None
         self.timer = QTimer(self, interval=100)
@@ -182,6 +276,10 @@ class FamilyShareController(QObject):
 
     def is_open(self):
         return self.panel is not None and self.panel.isVisible()
+
+    def open_settings(self):
+        self._open_agent_settings()
+        self._refresh()
 
     def open(self):
         if not self.is_active():
@@ -202,6 +300,8 @@ class FamilyShareController(QObject):
         if self.panel is not None and self.memory is not None:
             try:
                 self.panel.refresh(self.memory.recent(), selected_id)
+                agent = self.chat_agent()
+                self.panel.show_model(agent)
             except sqlite3.Error:
                 self.panel.show_error(SHARE_ERROR)
 
@@ -210,7 +310,12 @@ class FamilyShareController(QObject):
             return False
         try:
             message = parse_shared_message(text)
-            share_id = self.memory.save(message, use_for_exploration, time())
+            share_id = self.panel.selected_id
+            if message.url or share_id is None:
+                share_id = self.memory.save(message, use_for_exploration, time())
+                position = 0
+            else:
+                position = self.memory.append_turn(share_id, message.text)
         except ValueError as error:
             self.panel.show_error(str(error))
             return False
@@ -221,14 +326,22 @@ class FamilyShareController(QObject):
         self.panel.show_error("")
         if message.url:
             self.read(share_id)
+        else:
+            self._queue_reply(share_id, position)
         self._refresh(share_id)
         return True
 
     def show_message(self, share_id):
         try:
             row = self.memory.get(share_id) if share_id is not None else None
-            reading = share_id is not None and (share_id in self.pending or self.job and self.job[0] == share_id)
-            self.panel.show_message(row, reading=bool(reading))
+            if not row:
+                self.panel.show_message(None)
+                return
+            waiting = [position for entry_id, position in self.reply_queue if entry_id == share_id]
+            if self.replying and self.replying[0] == share_id:
+                waiting.append(self.replying[1])
+            self.panel.show_message(row, reading=self._is_reading(share_id), waiting=waiting,
+                                    root_reply=self.memory.root_reply(share_id), turns=self.memory.turns(share_id))
         except sqlite3.Error:
             self.panel.show_error(SHARE_ERROR)
 
@@ -253,11 +366,82 @@ class FamilyShareController(QObject):
             QDesktopServices.openUrl(QUrl(playback_url(row["url"], row["start_ms"])))
 
     def read(self, share_id):
-        if share_id is None or self.memory is None or share_id in self.pending or (self.job and share_id == self.job[0]):
+        if share_id is None or self.memory is None or self._is_reading(share_id):
             return
         self.pending.append(share_id)
         self._start_read()
+        self._queue_reply(share_id, 0)
         self._refresh()
+
+    def _is_reading(self, share_id):
+        return bool(share_id in self.pending or self.job and self.job[0] == share_id)
+
+    def _queue_reply(self, share_id, position):
+        ticket = (share_id, position)
+        if ticket != self.replying and ticket not in self.reply_queue:
+            self.reply_queue.append(ticket)
+        self._start_reply()
+
+    def retry_reply(self, share_id):
+        if share_id is None or self.memory is None:
+            return
+        try:
+            turn = next((turn for turn in self.memory.turns(share_id) if not turn["reply"]
+                         and (share_id, turn["position"]) not in self.reply_queue
+                         and (share_id, turn["position"]) != self.replying), None)
+            if turn:
+                self._queue_reply(share_id, turn["position"])
+                self.show_message(share_id)
+        except sqlite3.Error:
+            self.panel.show_error(SHARE_ERROR)
+
+    def _start_reply(self):
+        while self.memory is not None and self.replying is None:
+            ticket = next((ticket for ticket in self.reply_queue if not self._is_reading(ticket[0])), None)
+            if ticket is None:
+                return
+            self.reply_queue.remove(ticket)
+            share_id, position = ticket
+            try:
+                row = self.memory.get(share_id)
+                if row is None:
+                    continue
+                turns = self.memory.turns(share_id, before=position + 1, limit=HISTORY_TURNS + 1) if position else []
+                if position and (not turns or turns[-1]["position"] != position or turns[-1]["reply"]):
+                    continue
+                latest = turns[-1]["text"] if position else (
+                    row["text"] if row["kind"] == "text" else row["note"] or "（分享了这个作品）")
+                fallback = local_reply(row, latest, position)
+                agent = self.chat_agent()
+                secret = self.read_key(agent) if agent else None
+                if not secret:
+                    self.memory.finish_turn(share_id, position, fallback)
+                    continue
+                opening = (self.memory.root_reply(share_id) or row["reply"]) if position else ""
+                history = turns[:-1]
+                self.replying = ticket
+                self._request_reply(ticket, row, latest, history, opening, agent, secret, fallback)
+            except sqlite3.Error:
+                self.panel.show_error(SHARE_ERROR)
+
+    def _request_reply(self, ticket, row, latest, history, opening, agent, secret, fallback, *, with_frame=True):
+        context, frame = build_prompt(row, latest, history, opening, with_frame=with_frame)
+
+        def finished(output, retry_without_frame):
+            if self.memory is None or self.replying != ticket:
+                return
+            if retry_without_frame and frame:
+                self._request_reply(ticket, row, latest, history, opening, agent, secret, fallback, with_frame=False)
+                return
+            self.replying = None
+            try:
+                self.memory.finish_turn(*ticket, output or fallback)
+            except sqlite3.Error:
+                self.panel.show_error(SHARE_ERROR)
+            self._start_reply()
+            self._refresh()
+
+        self.chat.respond(agent, secret, context, frame, finished)
 
     def _start_read(self):
         while self.job is None and self.pending:
@@ -301,9 +485,13 @@ class FamilyShareController(QObject):
         except sqlite3.Error:
             self.panel.show_error(SHARE_ERROR)
         self._start_read()
+        self._start_reply()
         self._refresh()
 
     def shutdown(self):
+        self.chat.shutdown()
+        self.replying = None
+        self.reply_queue.clear()
         self.timer.stop()
         if self.job:
             self.job[2].set()

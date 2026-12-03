@@ -135,7 +135,10 @@ class ExplorationController(QObject):
         except (OSError, sqlite3.Error):
             self.diary = None
             self.status = DIARY_ERROR
-        self.family_share = FamilyShareController(window, self.diary.family_shares if self.diary else None, is_active)
+        self.family_share = FamilyShareController(
+            window, self.diary.family_shares if self.diary else None, is_active,
+            chat_agent=self._family_chat_agent, read_key=self._read_key, open_settings=self.open_settings,
+        )
 
         self.network = QNetworkAccessManager(self)
         self.deadline = QTimer(self)
@@ -362,6 +365,11 @@ class ExplorationController(QObject):
     def _available_agents(self, automatic=False):
         return [agent for agent in self.diary.connections()
                 if agent.enabled and (not automatic or agent.background)]
+
+    def _family_chat_agent(self):
+        agents = self._available_agents() if self.diary else []
+        return next((agent for provider in ("deepseek", "openai") for agent in agents
+                     if agent.provider == provider), None)
 
     def start_exploring(self, *, automatic=False):
         if self.outing is not None or not self.is_active() or self.diary is None or self.closing:
