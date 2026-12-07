@@ -10,6 +10,7 @@ from PySide6.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QPainter
 from PySide6.QtWidgets import QLineEdit, QPushButton, QWidget
 
 from pet.exploration import QUESTION_LIMIT
+from pet.memory_movie import MemoryMovie
 
 
 @dataclass(frozen=True)
@@ -302,7 +303,7 @@ class DiscoveryBubble(SpeechBubble):
     TEXT_FLAGS = Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap | Qt.TextWrapAnywhere
     INSET = 12
 
-    def __init__(self, text, image, pet_size, parent, *, on_question=None, replacing=False):
+    def __init__(self, text, image, pet_size, parent, *, on_question=None, replacing=False, animation=None):
         hold_ms = max(11_000 if not image.isNull() else 8_000, min(28_000, 4_000 + len(text) * 80))
         label = ("换个问题…" if replacing else "我还想知道…") if on_question else ""
         super().__init__(Reply(text, "whale"), pet_size=pet_size, parent=parent, hold_ms=hold_ms,
@@ -313,6 +314,10 @@ class DiscoveryBubble(SpeechBubble):
             self.answer_button.clicked.disconnect(self.accept_answer)
             self.answer_button.clicked.connect(self._edit_or_send)
         self.image = image
+        self.movie = MemoryMovie(animation, self) if animation else None
+        if self.movie:
+            self.movie.frameChanged.connect(self._next_frame)
+            self.movie.start()
         self._font.setPixelSize(min(16, self._font.pixelSize()))
         self._font.setWeight(QFont.Medium)
         if self.answer_button:
@@ -323,6 +328,10 @@ class DiscoveryBubble(SpeechBubble):
         self._available_size = QSize()
         self._image_size = QSize()
         self.setAccessibleName(text or "大肥鱼分享的图片")
+
+    def _next_frame(self):
+        self.image = self.movie.currentImage()
+        self.update()
 
     def _edit_or_send(self):
         if self._closing:

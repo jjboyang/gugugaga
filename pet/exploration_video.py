@@ -58,6 +58,7 @@ class VideoMaterial:
     status: str = ""
     needs_ffmpeg: bool = False
     title: str = ""
+    stream: tuple[str, float] | None = None
 
 
 def playback_url(url, timestamp_ms):
@@ -318,6 +319,8 @@ def collect_video(source, cancelled, *, timestamp_ms=None, include_audio=True):
         return VideoMaterial(status=status, title=title)
     material = VideoMaterial(captions=_captions(info, extractor, windows, cancelled), title=title)
     video, audio = _streams(info, extractor)
+    if video:
+        material.stream = (video["url"], duration)
     if ffmpeg is None:
         if video or audio:
             material.status = "这次读不到画面和音频片段。"
@@ -335,3 +338,41 @@ def collect_video(source, cancelled, *, timestamp_ms=None, include_audio=True):
     if not (material.frames or material.captions or material.audio):
         material.status = "这次没读到可公开播放的视频片段。"
     return material
+
+
+def read_motion_frames(source, cancelled):
+    """Read only the evidenced moment, re-resolving the public page after a restart."""
+    page, anchor_ms, stream = source
+    origin = video_page(page)
+    ffmpeg = shutil.which("ffmpeg")
+    if not origin or not ffmpeg:
+        return []
+    extractor, canonical = origin
+    deadline = monotonic() + 25
+    if stream is None:
+        info = _metadata(extractor, canonical, cancelled, deadline)
+        video, _ = _streams(info, extractor)
+        if not video:
+            return []
+        stream = (video["url"], info.get("duration"))
+    url, duration = stream
+    if not _media_address(url, extractor) or not _windows(duration, anchor_ms):
+        return []
+    length = min(2.5, duration)
+    start = min(max(0, anchor_ms / 1000 - length / 2), duration - length)
+    command = _input(ffmpeg, url, canonical, start, remote=True)
+    return _decode_sequence(command, length, cancelled, deadline)
+
+
+def _decode_sequence(command, length, cancelled, deadline):
+    from PIL import Image
+
+    width, height = 256, 144
+    size = width * height * 3
+    command = command + ["-map", "0:v:0", "-an", "-t", str(length), "-vf",
+                         "fps=8,scale=256:144:force_original_aspect_ratio=decrease,pad=256:144:(ow-iw)/2:(oh-ih)/2",
+                         "-frames:v", "20", "-threads", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+    raw = _run(command, cancelled, deadline, capture=20 * size)
+    if not raw or len(raw) % size or len(raw) // size < max(4, int(length * 8) - 1):
+        return []
+    return [Image.frombytes("RGB", (width, height), raw[i:i + size]) for i in range(0, len(raw), size)]

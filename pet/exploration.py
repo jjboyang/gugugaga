@@ -12,6 +12,7 @@ import time
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 from pet.exploration_growth import ExplorationGrowth, curiosity_key, goal_key
+from pet.exploration_methods import MethodNotebook, ShareNeed
 from pet.family_share_memory import FamilyShares
 
 
@@ -208,6 +209,7 @@ class Discovery:
     liked_detail: str = ""
     subject: str = ""
     followup_answer: str = ""
+    share_need: ShareNeed | None = None
 
 
 @dataclass(frozen=True)
@@ -349,6 +351,7 @@ class ExplorationDiary:
                 CREATE UNIQUE INDEX IF NOT EXISTS one_open_question ON shared_questions((1)) WHERE answer_id IS NULL;
             """)
             self.growth = ExplorationGrowth(self.db)
+            self.methods = MethodNotebook(self.db)
             self.family_shares = FamilyShares(self.db)
         except sqlite3.Error:
             self.db.close()
@@ -415,6 +418,8 @@ class ExplorationDiary:
 
     def remove_website(self, domain):
         with self.db:
+            self.db.execute("""UPDATE exploration_trials SET state='paused', lease=0
+                WHERE domain=? AND state IN ('ready','running','waiting')""", (domain,))
             self.db.execute("UPDATE exploration_websites SET kind = 'removed' WHERE domain = ?", (domain,))
 
     def reserve(self, agent, activity, now, day, allowance, *, website=None):
@@ -505,7 +510,7 @@ class ExplorationDiary:
         return self.db.execute("SELECT count(*) FROM outings WHERE local_day = ?", (day,)).fetchone()[0]
 
     def finish(self, outing_id, discovery=None, *, website=None, video_agent=False, question_id=None,
-               goal_id=None, blocked_video="", alternative_tried=False, avoid_url=""):
+               goal_id=None, blocked_video="", alternative_tried=False, avoid_url="", method_agent="", method_domain="", automatic=False):
         with self.db:
             if not self.db.execute("""
                 UPDATE outings SET state=? WHERE id=? AND state='pending'
@@ -537,6 +542,8 @@ class ExplorationDiary:
                     self.db.execute("""
                         INSERT OR REPLACE INTO exploration_video_moments VALUES (?, ?, ?, ?)
                         """, (outing_id, video.start_ms, video.end_ms, video.picture_ms))
+                if discovery.share_need and method_agent and (discovery.share_need.anchor_ms is None or video_page(discovery.url)):
+                    self.methods.remember_need(outing_id, discovery.share_need, method_agent, method_domain, automatic)
                 if question_id is not None:
                     answered = False
                     if discovery.followup_answer and evidence:
@@ -576,7 +583,9 @@ class ExplorationDiary:
         return self.db.execute(
             """SELECT outings.*, EXISTS (
                    SELECT 1 FROM exploration_pictures WHERE outing_id = outings.id
-               ) AS has_picture, COALESCE(impression.is_video, (outings.capability = 'video' AND EXISTS (
+               ) AS has_picture, EXISTS (
+                   SELECT 1 FROM exploration_trials WHERE outing_id=outings.id AND state='done'
+               ) AS has_artifact, COALESCE(impression.is_video, (outings.capability = 'video' AND EXISTS (
                        SELECT 1 FROM agents WHERE agents.name = outings.agent_name AND agents.provider IN ('dify', 'http')
                    ))) AS is_video, video.start_ms AS video_start_ms, video.end_ms AS video_end_ms,
                    video.picture_ms AS picture_ms FROM outings LEFT JOIN exploration_video_moments AS video
@@ -645,6 +654,9 @@ class ExplorationDiary:
             LEFT JOIN outings_family_shares ofs ON ofs.outing_id=o.id
             LEFT JOIN family_shares fs ON fs.id=ofs.share_id AND fs.use_for_exploration=1
             WHERE o.state = 'done' AND o.shared = 0 AND (h.hold_until IS NULL OR h.hold_until <= ?)
+            AND NOT EXISTS (SELECT 1 FROM exploration_trials t WHERE t.outing_id=o.id AND t.state IN ('running','waiting','ready')
+                AND EXISTS (SELECT 1 FROM agents a WHERE a.id=t.agent_id AND a.enabled AND a.provider='deepseek'
+                AND (NOT t.automatic OR (a.background AND EXISTS(SELECT 1 FROM settings WHERE automatic)))))
             ORDER BY (q.id IS NOT NULL) DESC, (g.id IS NOT NULL) DESC, (h.id IS NOT NULL) DESC, o.id DESC LIMIT 1
         """, (time.time() if now is None else now,)).fetchone()
 
@@ -655,19 +667,25 @@ class ExplorationDiary:
             ).rowcount:
                 return False
             self.db.execute("""UPDATE outings SET shared = 1 WHERE id < ? AND state = 'done' AND shared = 0
+                AND id NOT IN (SELECT outing_id FROM exploration_trials WHERE state IN ('ready','running','waiting','done'))
                 AND id NOT IN (SELECT answer_id FROM shared_questions WHERE answer_id IS NOT NULL)
                 AND id NOT IN (SELECT answer_id FROM exploration_goals WHERE answer_id IS NOT NULL)
                 AND id NOT IN (SELECT outing_id FROM exploration_sharing_feedback WHERE outing_id IS NOT NULL)
             """, (outing_id,))
             return True
 
-    def reserve_invitation(self, day, limit, *, goal_id=None):
+    def reserve_invitation(self, day, limit, *, goal_id=None, trial_id=None):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            if goal_id is not None:
+            if goal_id is not None or trial_id is not None:
                 attempts = self.db.execute("SELECT attempts FROM exploration_invitations WHERE local_day=?",
                                            (day,)).fetchone()
-                if (attempts and attempts[0] >= limit) or not self.growth.mark_prompted(goal_id):
+                if attempts and attempts[0] >= limit:
+                    return False
+                if goal_id is not None and not self.growth.mark_prompted(goal_id):
+                    return False
+                if trial_id is not None and not self.db.execute("""UPDATE exploration_trials SET prompted=1
+                    WHERE outing_id=? AND state='waiting' AND prompted=0""", (trial_id,)).rowcount:
                     return False
             return bool(self.db.execute("""
                 INSERT INTO exploration_invitations (local_day, attempts) VALUES (?, 1)

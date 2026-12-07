@@ -476,9 +476,10 @@ class PetWindow(QWidget):
             on_answer=on_reply, answer_on_pet_tap=True,
         )
 
-    def share_exploration_note(self, text, image, *, on_question=None, replacing=False):
+    def share_exploration_note(self, text, image, *, on_question=None, replacing=False, animation=None):
         self._dismiss_speech_bubble()
-        popup = DiscoveryBubble(text, image, self._pet_size, self, on_question=on_question, replacing=replacing)
+        popup = DiscoveryBubble(text, image, self._pet_size, self, on_question=on_question, replacing=replacing,
+                                animation=animation)
         return self._present_speech_bubble(popup)
 
     def _show_speech_bubble(self, reply, *, answer="", hold_ms=None, on_answer=None,

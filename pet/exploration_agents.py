@@ -12,6 +12,7 @@ from pet.exploration import (
     BILIBILI_DOMAIN, Discovery, ExplorationPicture, ExplorationWebsite, VideoMoment, public_url, read_url,
     website_domain, within_website,
 )
+from pet.exploration_methods import ShareNeed
 from pet.exploration_video import TimedText, timestamp_text, video_page
 
 
@@ -274,6 +275,14 @@ def build_website_reaction(connection, activity, results, links, pictures=(), ti
         task["previous_observation"] = activity.previous_observation
         instructions += followup_instructions + "用 followup_answer 字段返回回答或空字符串。"
     evidence = _video_evidence(timed_text, pictures)
+    if evidence or (candidates and candidates[0].get("excerpt")):
+        instructions += """
+可选 share_need：只有你特别想让家人看到某个具体细节，但现有材料或表达方式讲不清时才填写。
+先用自己的话写 purpose（你想让家人看到什么）和 gap（现有表达具体缺什么）。
+effect 写需要达到的效果：一定要看见随时间发生的动作变化用 motion，必须同时对照前后状态用 comparison，
+其他效果用你自己的短语描述。无论你会不会做，都可以记下这个需要。不要推荐软件或编造已经会的能力。
+视频的 anchor 填直接支持这个需要的 video_choice 编号，文章则在 passage 引用支撑它的原文。
+普通分享、单张图就够、依据不足时留空。不要为了学本领硬找理由。"""
     if evidence:
         instructions += VIDEO_INSTRUCTIONS
         candidates[0]["video_evidence"] = [
@@ -354,7 +363,19 @@ def parse_website_reaction(raw, candidates, links, activity, pictures=(), timed_
                                                                reason, candidate.jpeg))
         if candidate.timestamp_ms is not None:
             moment = replace(moment or VideoMoment(), picture_ms=candidate.timestamp_ms)
-    return replace(discovery, video=moment), learned
+    need = None
+    reflection = result.get("share_need")
+    if selected == 1 and isinstance(reflection, dict):
+        anchor = reflection.get("anchor")
+        purpose = _clean(reflection.get("purpose"), 90)
+        gap = _clean(reflection.get("gap"), 90)
+        effect = _clean(reflection.get("effect"), 40)
+        if type(anchor) is int and 1 <= anchor <= len(evidence) and purpose and gap and effect:
+            need = ShareNeed(purpose, gap, effect, evidence[anchor - 1].start_ms)
+        elif (not evidence and purpose and gap and effect and passage and
+              passage in candidate.get("excerpt", "") and discovery.evidence_kind == "article"):
+            need = ShareNeed(purpose, gap, effect, None)
+    return replace(discovery, video=moment, share_need=need), learned
 
 
 def _validate_result(result, *, capability):

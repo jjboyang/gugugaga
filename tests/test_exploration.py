@@ -289,6 +289,13 @@ class AgentHandler(BaseHTTPRequestHandler):
                 {"url": "https://movie.ysjf.com/", "title": "观影信息发布平台"},
             ]},
             "/deepseek-bilibili-page": BILIBILI_PAGE,
+            "/second-video": {"results": [{"url": BILIBILI_URL.replace("TestFish", "OtherFish"),
+                                            "title": "第二段观察", "snippet": "另一段真实画面。"}]},
+            "/motion-need": {"choices": [{"message": {"content": json.dumps({
+                "choice": 1, "reaction": "我想把这个变化给你看。", "video_choice": 1,
+                "share_need": {"purpose": "想给你看看这几秒怎么变的", "gap": "一张图看不出变化",
+                               "effect": "motion", "anchor": 1},
+            })}}]},
             "/deepseek-linked-page": LINKED_DOCUMENT,
             "/deepseek-chat": BILIBILI_REACTION,
             "/deepseek-asr": {"text": "它顺着潮水退去的方向往前走。", "duration_ms": 2800},
@@ -947,6 +954,126 @@ class ExplorationIntegrationTests(unittest.TestCase):
         diary.finish(attempt, Discovery(**WEB_RESULT, followup_answer="旧问题的答案"), question_id=retry.question_id)
         self.assertEqual(diary.latest_unshared()["id"], ordinary)
         self.assertEqual(diary.pending_question()["question"], "冬天也来吗？")
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg is unavailable")
+    def test_discovers_method_from_an_outing_then_reuses_it_on_a_different_video(self):
+        from pet import exploration_methods, exploration_video
+
+        executable = shutil.which("ffmpeg")
+        videos = []
+        for n, generator in enumerate(("testsrc2", "testsrc")):
+            video = Path(self.folder.name) / f"{n}.mp4"
+            subprocess.run([executable, "-loglevel", "error", "-f", "lavfi", "-i",
+                            f"{generator}=size=320x180:rate=16", "-t", "4", "-c:v", "mpeg4",
+                            "-threads", "1", str(video)], check=True, timeout=15)
+            videos.append(video)
+        original_input = exploration_video._input
+        key = "fixture-deepseek-key"
+        self.credentials.get.return_value = key
+        self.controller.save_connection(deepseek_connection(), None, key)
+        self.assertEqual(self.controller.diary.methods.learned(), [])
+        images = []
+        for n, video in enumerate(videos):
+            if n:
+                self.close_pet(self.controller, self.window)
+                self.make_pet()
+            controller = self.controller
+            diary = controller.diary
+            self.video_read.return_value = VideoMaterial(
+                captions=[TimedText("subtitle", 1500, 2500, "它开始往前移动。")],
+                stream=("https://upos.example.bilivideo.com/video.m4s", 4.0))
+            paths = {DEEPSEEK_CHAT_ENDPOINT: "/motion-need", DEEPSEEK_FETCH_ENDPOINT: "/deepseek-bilibili-page",
+                     DEEPSEEK_SEARCH_ENDPOINT: "/second-video" if n else "/deepseek-search"}
+            send = controller.network.post
+
+            def post(request, body):
+                request.setUrl(QUrl(f"http://127.0.0.1:{self.server.server_port}{paths[request.url().toString()]}"))
+                return send(request, body)
+
+            def local_input(ffmpeg, url, page, start, *, remote):
+                self.assertTrue(remote)
+                self.assertAlmostEqual(start, 0.25)
+                return original_input(ffmpeg, video, page, start, remote=False)
+
+            with patch.object(controller.network, "post", side_effect=post), \
+                    patch.object(exploration_video, "_input", side_effect=local_input), \
+                    patch.object(exploration_methods, "plan", wraps=exploration_methods.plan) as planner:
+                controller.start_exploring()
+                self.finish_round()
+                deadline = time.monotonic() + 7
+                while controller.practice_job and time.monotonic() < deadline:
+                    time.sleep(0.025)
+                    self.app.processEvents()
+                    controller._check_practice()
+                self.assertIsNone(controller.practice_job)
+                if n:
+                    self.assertTrue(any(len(call.args) > 1 and call.args[1] == ["sample_frames", "loop_frames"]
+                                        for call in planner.call_args_list))
+            row, = diary.methods.learned()
+            self.assertEqual(row["uses"], n + 1)
+            note = diary.latest_unshared()
+            self.assertIn("OtherFish" if n else "TestFish", note["url"])
+            artifact = diary.methods.artifact(note["id"])
+            images.append(artifact["artifact"])
+            with Image.open(BytesIO(images[-1])) as image:
+                self.assertEqual(image.format, "GIF")
+                self.assertGreater(image.n_frames, 1)
+            controller.open_panel()
+            self.assertEqual(controller.panel.detail.picture_heading.text(), "我做的动图")
+            controller.panel.growth_button.click()
+            self.assertIn(f"成功 {n + 1} 次", controller.growth_panel.learned_methods.text())
+            controller.growth_panel.close()
+            controller.panel.close()
+            self.window.show()
+            self.rig.social.show_exploration_photo.return_value = False
+            controller._accept_invitation(note)
+            bubble = self.window._speech_popup
+            self.assertIsNotNone(bubble.movie)
+            QTest.qWait(300)
+            self.assertGreater(bubble.movie.currentFrameNumber(), 0)
+        self.assertNotEqual(*images)
+
+    def test_missing_practice_tool_waits_for_approval_then_retries_the_original_moment(self):
+        from pet.exploration_methods import ShareNeed
+
+        controller = self.controller
+        diary = controller.diary
+        agent = deepseek_connection()
+        self.assertEqual(controller.save_connection(agent, None, "deepseek-test-key"), "")
+        activity = Activity("想看看水里的变化", "video", "水鸟")
+        need = ShareNeed("想对照水位", "单看一张记不准", "comparison", 2100)
+        now = datetime.now()
+        entry_id = diary.reserve(agent, activity, now.timestamp(), now.date().isoformat(), 3)
+        diary.finish(entry_id, replace(Discovery(**VIDEO_RESULT), url=BILIBILI_URL, share_need=need),
+                     method_agent=agent.id, method_domain=BILIBILI_DOMAIN)
+        command = ["/usr/local/bin/brew", "install", "ffmpeg"]
+        frames = [Image.new("RGB", (256, 144), color) for color in ("blue", "green")]
+        with patch("pet.exploration_controller.shutil.which", return_value=None) as which, \
+                patch("pet.exploration_controller.ffmpeg_install_command", return_value=command), \
+                patch("pet.exploration_controller.subprocess.Popen") as launch, \
+                patch("pet.exploration_video.read_motion_frames", return_value=frames) as read:
+            controller._check_practice()
+            controller.open_growth()
+            self.assertTrue(controller.growth_panel.trial_install.isVisible())
+            self.assertEqual(diary.methods.waiting()["outing_id"], entry_id)
+            self.assertFalse(diary.methods.learned())
+            launch.assert_not_called()
+            read.assert_not_called()
+            controller.growth_panel.trial_install.click()
+            self.assertEqual(launch.call_args.args[0], command)
+            which.return_value = "/usr/local/bin/ffmpeg"
+            launch.return_value.poll.return_value = 0
+            controller._check_ffmpeg_install()
+            controller._check_practice()
+            deadline = time.monotonic() + 3
+            while controller.practice_job and time.monotonic() < deadline:
+                time.sleep(0.02)
+                controller._check_practice()
+            self.assertEqual(read.call_args.args[0], (BILIBILI_URL, 2100, None))
+            self.assertEqual(diary.methods.learned()[0]["uses"], 1)
+            with Image.open(BytesIO(diary.methods.artifact(entry_id)["artifact"])) as image:
+                self.assertEqual(image.size, (512, 144))
+            launch.assert_called_once()
 
     def test_recognized_detail_gets_eager_gesture_and_new_photo_can_be_playful(self):
         controller, diary = self.controller, self.controller.diary

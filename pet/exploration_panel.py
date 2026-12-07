@@ -18,6 +18,8 @@ from pet.exploration import (
     ExplorationSettings, OPENAI_ENDPOINT, public_url, read_url, website_domain,
 )
 from pet.exploration_growth import INSTALL_FFMPEG, PUBLIC_SOURCES, PUBLIC_TRANSCRIPTION, SHARE_LEARN_DAYS
+from pet.exploration_methods import method_description
+from pet.memory_movie import MemoryMovie
 from pet.exploration_ui import (
     ConnectorPicker, Toggle, add_card, button, card_list, character, header, label, surface, themed_layout,
 )
@@ -61,10 +63,34 @@ class MemoryImage(QWidget):
     def __init__(self):
         super().__init__()
         self.image = QImage()
+        self.movie = None
         self.setAccessibleName("探索时留下的图片")
 
-    def set_image(self, image):
+    def set_image(self, image, animation=None):
+        if self.movie:
+            self.movie.stop()
+            self.movie.deleteLater()
+            self.movie = None
         self.image = image
+        if animation:
+            self.movie = MemoryMovie(animation, self)
+            self.movie.frameChanged.connect(self._next_frame)
+            if self.isVisible():
+                self.movie.start()
+        self.update()
+
+    def hideEvent(self, event):
+        if self.movie:
+            self.movie.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.movie:
+            self.movie.start()
+
+    def _next_frame(self):
+        self.image = self.movie.currentImage()
         self.update()
 
     def paintEvent(self, event):
@@ -161,7 +187,7 @@ class DiscoveryNote(QScrollArea):
         for text in (self.title, self.reaction, self.picture_reason, self.observation, self.next_topic):
             text.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
 
-    def show_entry(self, entry, picture=None):
+    def show_entry(self, entry, picture=None, artifact=None):
         owner = read_url(entry["url"])
         domain = owner.hostname.removeprefix("www.") if owner else ""
         meta = [stamp(entry)]
@@ -173,12 +199,20 @@ class DiscoveryNote(QScrollArea):
         self.provenance.setText("  ·  ".join(meta))
         self.reaction.setText(entry["reaction"])
         image = QImage.fromData(picture.jpeg, "JPEG") if picture else QImage()
-        self.picture_view.set_image(image)
+        self.animation = None
+        if artifact:
+            image = QImage.fromData(artifact["artifact"])
+            self.animation = artifact["artifact"] if artifact["effect"] == "motion" else None
+        self.picture_view.set_image(image, self.animation)
         self.picture_card.setVisible(not image.isNull())
-        picture_ms = entry["picture_ms"]
+        picture_ms = artifact["anchor_ms"] if artifact else entry["picture_ms"]
         self.frame_url = playback_url(entry["url"], picture_ms) if picture_ms is not None else ""
         self.frame_source.setVisible(bool(self.frame_url))
-        if picture:
+        if artifact:
+            self.picture_heading.setText("我做的动图" if self.animation else "我做的对照图")
+            self.picture_reason.setText(artifact["purpose"])
+            self.picture_reason.show()
+        elif picture:
             origin = "来源页封面" if picture.kind == "cover" else "原页配图"
             if picture_ms is not None:
                 origin = f"视频画面 {timestamp_text(picture_ms)}"
@@ -211,12 +245,13 @@ class DiscoveryNote(QScrollArea):
         viewer.setWindowTitle(self.picture_heading.text())
         layout = themed_layout(viewer, 700, 541, minimum_width=360)
         large = MemoryImage()
-        large.set_image(self.picture_view.image)
+        large.set_image(self.picture_view.image, self.animation)
         layout.addWidget(large, 1)
         close_button = button("关闭")
         close_button.clicked.connect(viewer.accept)
         layout.addWidget(close_button, 0, Qt.AlignRight)
         viewer.exec()
+        viewer.deleteLater()
 
 
 class ExplorationPanel(QDialog):
@@ -225,6 +260,7 @@ class ExplorationPanel(QDialog):
         self.controller = controller
         self.entries = []
         self.entry_id = None
+        self.has_artifact = False
         self._reading_id = None
         self._read_since = None
         self.setWindowTitle("大肥鱼在干嘛")
@@ -308,7 +344,9 @@ class ExplorationPanel(QDialog):
     def refresh(self, status, entries, *, available, connected, exploring, quota):
         previous = self.history.currentRow()
         previous_id = self.entries[previous]["id"] if 0 < previous < len(self.entries) else None
-        if [row["id"] for row in self.entries] != [row["id"] for row in entries]:
+        before = [(row["id"], row["has_artifact"]) for row in self.entries]
+        after = [(row["id"], row["has_artifact"]) for row in entries]
+        if before != after:
             self.entries = entries
             self.history.blockSignals(True)
             self.history.clear()
@@ -316,6 +354,8 @@ class ExplorationPanel(QDialog):
                 origin = read_url(entry["url"])
                 site = origin.hostname.removeprefix("www.") if origin else entry["agent_name"]
                 picture_tag = "  ·  有图" if entry["has_picture"] else ""
+                if entry["has_artifact"]:
+                    picture_tag = "  ·  试做成品"
                 add_card(self.history, entry["title"], f"{stamp(entry)}  ·  {site}{picture_tag}")
             selected = next((i for i, row in enumerate(entries) if row["id"] == previous_id), 0)
             self.history.setCurrentRow(selected)
@@ -405,15 +445,19 @@ class ExplorationPanel(QDialog):
         self.source.setEnabled(public_url(self.source_url))
         if entry is None:
             self.entry_id = None
-        elif self.entry_id != entry["id"]:
+        elif self.entry_id != entry["id"] or self.has_artifact != entry["has_artifact"]:
             self.entry_id = entry["id"]
-            picture = None
-            if entry["has_picture"] and self.controller.diary is not None:
+            self.has_artifact = entry["has_artifact"]
+            picture = artifact = None
+            if self.controller.diary is not None:
                 try:
-                    picture = self.controller.diary.picture(self.entry_id)
+                    if self.has_artifact:
+                        artifact = self.controller.diary.methods.artifact(self.entry_id)
+                    elif entry["has_picture"]:
+                        picture = self.controller.diary.picture(self.entry_id)
                 except sqlite3.Error:
                     pass
-            self.detail.show_entry(entry, picture)
+            self.detail.show_entry(entry, picture, artifact)
 
     def _open_source(self):
         if public_url(self.source_url):
@@ -510,9 +554,29 @@ class GrowthPanel(QDialog):
         self.capability_rows = [label(wrap=True) for _ in range(3)]
         for row in self.capability_rows:
             summary.addWidget(row)
+        self.learned_methods = label(wrap=True)
+        self.practice_status = label(role="muted", wrap=True)
+        summary.addWidget(self.learned_methods)
+        summary.addWidget(self.practice_status)
+        trial_actions = QHBoxLayout()
+        self.trial_install = button("允许安装 FFmpeg")
+        self.trial_skip = button("这次先放下")
+        self.trial_install.clicked.connect(self._install_for_practice)
+        self.trial_skip.clicked.connect(lambda: controller.choose_trial_action(self.trial_id, False))
+        trial_actions.addWidget(self.trial_install)
+        trial_actions.addWidget(self.trial_skip)
+        trial_actions.addStretch()
+        summary.addLayout(trial_actions)
         layout.addWidget(capabilities)
 
-    def refresh(self, rows, status, *, ffmpeg, can_install, installing, transcription, connected, feedback_days=0):
+    def _install_for_practice(self):
+        if self.can_install:
+            self.controller.choose_trial_action(self.trial_id, True)
+        else:
+            self.controller.choose_growth_action(None, "help")
+
+    def refresh(self, rows, status, *, ffmpeg, can_install, installing, transcription, connected, feedback_days=0,
+                methods=(), needs=(), waiting_trial=None):
         self.can_install, self.installing = can_install, installing
         selected = self.goals.currentRow()
         selected_id = self.rows[selected]["id"] if 0 <= selected < len(self.rows) else None
@@ -539,6 +603,21 @@ class GrowthPanel(QDialog):
         for line, (ability, state) in zip(self.capability_rows, labels):
             line.setText(f"{'一二三'[ability.level - 1]}级  ·  {ability.name}  ·  {state}")
             line.setToolTip(ability.scope)
+        self.learned_methods.setText("\n".join(
+            f"三级 · {method_description(row['steps'])} · 成功 {row['uses']} 次" for row in methods))
+        self.learned_methods.setToolTip("\n".join(row["purpose"] for row in methods))
+        self.learned_methods.setVisible(bool(methods))
+        states = {"ready": "准备试做", "running": "正在试做", "waiting": "缺少 FFmpeg",
+                  "unsupported": "暂时没有合适的工具", "failed": "试做未通过", "paused": "先放下"}
+        self.practice_status.setText("\n".join(f"{states[row['state']]} · {row['purpose']}" for row in needs))
+        self.practice_status.setToolTip("\n".join(row["gap"] for row in needs))
+        self.practice_status.setVisible(bool(needs))
+        self.trial_id = waiting_trial["outing_id"] if waiting_trial else None
+        self.trial_install.setText("允许安装 FFmpeg" if can_install else "查看安装说明")
+        self.trial_install.setToolTip(waiting_trial["purpose"] if waiting_trial else "")
+        for action in (self.trial_install, self.trial_skip):
+            action.setVisible(bool(waiting_trial))
+            action.setEnabled(not installing)
 
     def _show_goal(self, index):
         row = self.rows[index] if 0 <= index < len(self.rows) else None

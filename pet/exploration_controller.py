@@ -28,6 +28,7 @@ from pet.exploration_agents import (
     read_audio_transcript, read_website_page, website_links,
 )
 from pet.exploration_growth import FFMPEG_HELP, SHARE_LEARN_DAYS, ffmpeg_install_command
+from pet.exploration_methods import practice
 from pet.exploration_panel import AgentSettingsPanel, ExplorationPanel, GrowthPanel, WebsiteSettingsPanel
 from pet.exploration_pictures import PICTURE_TIMEOUT, PictureCandidate, collect_pictures
 from pet.exploration_video import AudioSample, TimedText, VIDEO_TIMEOUT, VideoMaterial, collect_video, video_page
@@ -66,8 +67,18 @@ class Outing:
     timed_text: list[TimedText] = field(default_factory=list)
     audio: list[AudioSample] = field(default_factory=list)
     video_status: str = ""
+    stream: tuple[str, float] | None = None
     blocked_video: str = ""
     alternative_tried: bool = False
+
+
+@dataclass
+class PracticeJob:
+    row: sqlite3.Row
+    steps: tuple[str, ...]
+    lease: float
+    cancelled: Event
+    result: SimpleQueue
 
 
 class SystemCredentials:
@@ -116,6 +127,8 @@ class ExplorationController(QObject):
         self._displayed_quota_day = None
         self.reply = None
         self.media_job = None
+        self.practice_job = None
+        self.next_practice_check = 0.0
         self.outing = None
         self.buffer = bytearray()
         self.request_key = ""
@@ -214,10 +227,12 @@ class ExplorationController(QObject):
             self.growth_panel.refresh(
                 self.diary.growth.rows(), self.growth_status, ffmpeg=bool(shutil.which("ffmpeg")),
                 can_install=ffmpeg_install_command() is not None,
-                installing=self.ffmpeg_install is not None or self.diary.growth.install_running(time.time()),
+                installing=self.ffmpeg_install is not None or self._installation_running(time.time()),
                 transcription=self.diary.growth.transcription_allowed(),
                 connected=bool(self._available_agents()),
                 feedback_days=self.diary.growth.sharing_feedback_days(),
+                methods=self.diary.methods.learned(), needs=self.diary.methods.recent_needs(),
+                waiting_trial=self.diary.methods.waiting(),
             )
         except sqlite3.Error:
             self.growth_panel.status.setText(DIARY_ERROR)
@@ -246,7 +261,22 @@ class ExplorationController(QObject):
             self.growth_status = DIARY_ERROR
         self._refresh_growth()
 
-    def _install_ffmpeg(self, goal_id):
+    def _installation_running(self, now):
+        return self.diary.growth.install_running(now) or self.diary.methods.install_running(now)
+
+    def choose_trial_action(self, trial_id, install):
+        if self.diary is None or self.closing or not self.is_active() or trial_id is None:
+            return
+        try:
+            if install:
+                self._install_ffmpeg(None, trial_id=trial_id)
+            else:
+                self.diary.methods.pause_waiting(trial_id, time.time())
+        except sqlite3.Error:
+            self.growth_status = DIARY_ERROR
+        self._refresh_growth()
+
+    def _install_ffmpeg(self, goal_id, *, trial_id=None):
         if self._sync_ffmpeg() or shutil.which("ffmpeg"):
             self.growth_status = "已经找到 FFmpeg 了。"
             return
@@ -256,7 +286,10 @@ class ExplorationController(QObject):
             return
         started = time.time()
         with self.diary.db:
-            reserved = self.diary.growth.begin_install(goal_id, started)
+            self.diary.db.execute("BEGIN IMMEDIATE")
+            reserved = not self._installation_running(started) and (
+                self.diary.methods.begin_install(trial_id, started) if trial_id is not None
+                else self.diary.growth.begin_install(goal_id, started))
         if not reserved:
             self.growth_status = "安装正在进行，或这条请求已经处理过了。"
             return
@@ -265,23 +298,30 @@ class ExplorationController(QObject):
                                        stderr=subprocess.DEVNULL)
         except OSError:
             with self.diary.db:
-                self.diary.growth.finish_install(goal_id, started)
+                self._finish_install_reservation(goal_id, trial_id, started)
             self.growth_status = "没能启动系统包管理器，可以查看安装说明。"
             return
-        self.ffmpeg_install = (process, goal_id, started)
+        self.ffmpeg_install = (process, goal_id, trial_id, started)
         self.growth_status = "安装已交给系统包管理器。"
+
+    def _finish_install_reservation(self, goal_id, trial_id, started):
+        if trial_id is None:
+            self.diary.growth.finish_install(goal_id, started)
+        else:
+            self.diary.methods.finish_install(trial_id, started)
 
     def _check_ffmpeg_install(self):
         if self.ffmpeg_install is None:
             return
-        process, goal_id, started = self.ffmpeg_install
+        process, goal_id, trial_id, started = self.ffmpeg_install
         result = process.poll()
         if result is None:
             return
         with self.diary.db:
-            self.diary.growth.finish_install(goal_id, started)
+            self._finish_install_reservation(goal_id, trial_id, started)
         self.ffmpeg_install = None
-        if self._sync_ffmpeg():
+        self.next_practice_check = 0
+        if self._sync_ffmpeg() or shutil.which("ffmpeg"):
             self.growth_status = "FFmpeg 已就绪，我下次会接着找。"
         elif result == 0:
             self.growth_status = "包管理器已完成。请重启桌宠，让我重新检测 FFmpeg。"
@@ -300,6 +340,8 @@ class ExplorationController(QObject):
 
     def remove_website(self, domain):
         self.diary.remove_website(domain)
+        if self.practice_job and self.practice_job.row["domain"] == domain:
+            self._stop_practice()
         if self.outing and self.outing.website and self.outing.website.domain == domain:
             self._cancel("已移除这个探索网站。")
 
@@ -310,6 +352,8 @@ class ExplorationController(QObject):
             return str(error)
         except sqlite3.Error:
             return DIARY_ERROR
+        if not settings.automatic and self.practice_job and self.practice_job.row["automatic"]:
+            self._stop_practice()
         if not settings.automatic and self.outing and self.outing.automatic:
             self._cancel("已暂停自动探索。")
         elif not settings.transcribe_public_video and self.outing and self.outing.stage == "transcribe":
@@ -330,6 +374,8 @@ class ExplorationController(QObject):
             return str(error)
         error = self._update_connection(connection.id, old, secret,
                                         lambda: self.diary.save_connection(connection))
+        if not error and self.practice_job and self.practice_job.row["agent_id"] == connection.id:
+            self._stop_practice()
         if not error and self.outing and self.outing.agent.id == connection.id:
             self._cancel("连接设置已更新。")
         return error
@@ -337,6 +383,8 @@ class ExplorationController(QObject):
     def remove_connection(self, connection):
         error = self._update_connection(connection.id, connection, "" if connection.has_key else None,
                                         lambda: self.diary.remove_connection(connection.id))
+        if not error and self.practice_job and self.practice_job.row["agent_id"] == connection.id:
+            self._stop_practice()
         if not error and self.outing and self.outing.agent.id == connection.id:
             self._cancel("已移除此连接。")
         return error
@@ -559,7 +607,7 @@ class ExplorationController(QObject):
                     discovery = parse_result(agent, self.buffer)
                 key = self.request_key
                 if key and any(key == value or (len(key) >= 12 and key in value)
-                               for record in (discovery, learned, discovery.picture if discovery else None) if record
+                               for record in (discovery, learned, discovery.picture, discovery.share_need) if record
                                for value in vars(record).values() if isinstance(value, str)):
                     discovery = learned = None
                     problem = "这个 Agent 把凭据写进了回复。"
@@ -584,7 +632,9 @@ class ExplorationController(QObject):
                                            video_agent=outing.agent.capability == "video" and not outing.website,
                                            goal_id=outing.activity.goal_id, blocked_video=outing.blocked_video,
                                            alternative_tried=outing.alternative_tried,
-                                           avoid_url=outing.activity.avoid_url)
+                                           avoid_url=outing.activity.avoid_url, method_agent=outing.agent.id,
+                                           method_domain=outing.website.domain if outing.website else "",
+                                           automatic=outing.automatic)
             if remembered:
                 self.status = f"我记住了 {learned.domain}，改天还想去看看。"
             elif discovery and discovery.picture:
@@ -596,7 +646,58 @@ class ExplorationController(QObject):
         except sqlite3.Error:
             self.status = DIARY_ERROR
         if not self.closing:
+            if discovery and discovery.share_need:
+                self.next_practice_check = 0
+                try:
+                    self._check_practice(outing)
+                except sqlite3.Error:
+                    self.status = DIARY_ERROR
             self._refresh()
+
+    def _check_practice(self, fresh=None):
+        if self.practice_job:
+            job = self.practice_job
+            try:
+                artifact = job.result.get_nowait()
+            except Empty:
+                return
+            try:
+                self.diary.methods.finish(job.row, job.steps, job.lease, artifact)
+            except sqlite3.Error:
+                job.result.put(artifact)
+                raise
+            self.practice_job = None
+            self.next_practice_check = 0
+            self._refresh()
+        now = time.monotonic()
+        if self.outing or not self.is_active() or now < self.next_practice_check:
+            return
+        self.next_practice_check = now + 30
+        claimed = self.diary.methods.claim(time.time(), bool(shutil.which("ffmpeg")))
+        if not claimed:
+            return
+        row, steps, lease = claimed
+        stream = fresh.stream if fresh and fresh.id == row["outing_id"] else None
+        source = row["url"], row["anchor_ms"], stream
+        result, cancelled = SimpleQueue(), Event()
+
+        def try_method():
+            try:
+                artifact = practice(steps, source, cancelled)
+            except Exception:
+                # A failed optional tool must leave the original discovery available.
+                artifact = None
+            result.put(artifact)
+
+        self.practice_job = PracticeJob(row, steps, lease, cancelled, result)
+        Thread(target=try_method, name="exploration-practice", daemon=True).start()
+
+    def _stop_practice(self):
+        if self.practice_job:
+            job = self.practice_job
+            job.cancelled.set()
+            self.practice_job = None
+            self.diary.methods.release(job.row["outing_id"], job.lease)
 
     def _continue_website(self, outing, problem):
         if outing.stage in {"search", "site_search"} and not problem:
@@ -701,6 +802,7 @@ class ExplorationController(QObject):
         self._stop_media()
         outing = self.outing
         outing.pictures = pictures
+        outing.stream = video.stream
         outing.timed_text = video.captions
         outing.audio = video.audio
         outing.video_status = video.status
@@ -804,12 +906,16 @@ class ExplorationController(QObject):
         self._touched()
         try:
             picture = self.diary.picture(entry["id"])
+            artifact = self.diary.methods.artifact(entry["id"])
         except sqlite3.Error:
             self.status = DIARY_ERROR
             self._refresh()
             return
 
-        image = QImage.fromData(picture.jpeg, "JPEG") if picture else QImage()
+        image = QImage.fromData(artifact["artifact"]) if artifact else QImage()
+        if image.isNull() and picture:
+            image = QImage.fromData(picture.jpeg, "JPEG")
+        animation = artifact["artifact"] if artifact and artifact["effect"] == "motion" else None
         answer = ""
         if entry["answer"]:
             answer = f"上次你问「{entry['question']}」\n{entry['answer']}"
@@ -824,18 +930,22 @@ class ExplorationController(QObject):
             intro.append("这让我想起你之前分享给我的。")
         if not image.isNull():
             def reveal():
-                self._share_invited_note(entry["id"], "\n".join([*intro, answer or picture.reason]), image)
+                caption = answer or (artifact["purpose"] if artifact else picture.reason)
+                self._share_invited_note(entry["id"], "\n".join([*intro, caption]), image, animation)
 
             style = "eager" if answer or entry["familiar"] else (
                 "peek" if self.rng.random() < 0.30 else "normal")
             if self.rig.social.show_exploration_photo(image, reveal, style):
+                return
+            if artifact:
+                reveal()
                 return
 
         reaction, observation = entry["reaction"], entry["observation"]
         text = reaction if reaction == observation else "\n".join(filter(None, (reaction, observation)))
         self._share_invited_note(entry["id"], "\n".join([*intro, answer or text]), QImage())
 
-    def _share_invited_note(self, entry_id, text, image):
+    def _share_invited_note(self, entry_id, text, image, animation=None):
         if (self.closing or not self.is_active() or self.diary is None or not self.window.isVisible()
                 or (self.panel is not None and self.panel.isVisible())):
             return
@@ -845,7 +955,7 @@ class ExplorationController(QObject):
             if self.diary.mark_shared(entry_id):
                 self.window.share_exploration_note(
                     text, image, on_question=lambda question: self._remember_question(entry_id, question, previous_id),
-                    replacing=pending is not None,
+                    replacing=pending is not None, animation=animation,
                 )
         except sqlite3.Error:
             self.status = DIARY_ERROR
@@ -883,9 +993,11 @@ class ExplorationController(QObject):
         entry = self.diary.latest_unshared()
         if not entry or not (entry["answer"] or entry["goal_answer"]):
             request = self.diary.growth.pending_install()
-            if request and not self._sync_ffmpeg():
-                goal_id = request["id"]
-                if not self.diary.reserve_invitation(day, DAILY_INVITATION_LIMIT, goal_id=goal_id):
+            trial = self.diary.methods.waiting(unprompted=True)
+            if (request or trial) and not shutil.which("ffmpeg"):
+                goal_id = request["id"] if request else None
+                trial_id = trial["outing_id"] if trial and not request else None
+                if not self.diary.reserve_invitation(day, DAILY_INVITATION_LIMIT, goal_id=goal_id, trial_id=trial_id):
                     return
                 prompt = self.window.ask_about_exploration_capability(
                     lambda: self.open_growth(goal_id=goal_id), INVITATION_HOLD_MS,
@@ -918,6 +1030,7 @@ class ExplorationController(QObject):
             except sqlite3.Error:
                 self.growth_status = DIARY_ERROR
         if not self.is_active() or self.diary is None:
+            self._stop_practice()
             self._cancel_invitation()
             return
         now = time.monotonic()
@@ -925,6 +1038,7 @@ class ExplorationController(QObject):
             day = datetime.now().date().isoformat()
             if self.panel is not None and self.panel.isVisible() and day != self._displayed_quota_day:
                 self._refresh(day=day)
+            self._check_practice()
             self._maybe_invite(now, day)
             if (now - self.last_touch >= IDLE_BEFORE_EXPLORING and now >= self.next_outing
                     and self.outing is None and self.invitation is None
@@ -947,5 +1061,6 @@ class ExplorationController(QObject):
             if self.reply is not None:
                 self._finished()
         if self.diary is not None:
+            self._stop_practice()
             self.diary.close()
             self.diary = None
