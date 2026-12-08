@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 
 from pet.exploration import (
     AgentConnection, DEEPSEEK_MODEL, DEEPSEEK_SEARCH_ENDPOINT, DIFY_ENDPOINT,
-    ExplorationSettings, OPENAI_ENDPOINT, public_url, read_url, website_domain,
+    ExplorationSettings, MAX_DAILY_EXPLORATIONS, OPENAI_ENDPOINT, public_url, read_url, website_domain,
 )
 from pet.exploration_growth import INSTALL_FFMPEG, PUBLIC_SOURCES, PUBLIC_TRANSCRIPTION, SHARE_LEARN_DAYS
 from pet.exploration_methods import method_description
@@ -828,7 +828,7 @@ class AgentSettingsPanel(QDialog):
         self.limit = QSpinBox()
         self.limit.setObjectName("dailyExplorationLimit")
         self.limit.setAccessibleName("每日探索上限")
-        self.limit.setRange(1, 20)
+        self.limit.setRange(1, MAX_DAILY_EXPLORATIONS)
         self.limit.setSuffix(" 轮")
         self.limit.setAlignment(Qt.AlignCenter)
         self.limit.setButtonSymbols(QAbstractSpinBox.NoButtons)

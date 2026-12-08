@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from ipaddress import ip_address
 from pathlib import Path
 import re
@@ -30,8 +30,22 @@ TOPICS = (
     "鸟是怎么选地方筑窝的", "窗边的光怎样影响照片", "潮水退下去能看到什么",
 )
 PENDING_OUTING_SECONDS = 260
+MAX_DAILY_EXPLORATIONS = 30
 DAILY_LIMIT_REACHED = "今天的探索次数用完啦。"
+AFTERNOON_START = 12
+AFTERNOON_SECOND_RELEASE = 15
+AFTERNOON_END = 18
+FIRST_AFTERNOON_RESERVATION = 4
+MAX_AFTERNOON_RESERVATION = 10
+AFTERNOON_ADJUSTMENT = 2
+LOW_USE_AFTERNOONS = 3
 QUESTION_LIMIT = 80
+
+
+class ExplorationQuotaWait(ValueError):
+    def __init__(self, message, retry_at):
+        super().__init__(message)
+        self.retry_at = retry_at
 
 
 def read_url(value):
@@ -317,6 +331,10 @@ class ExplorationDiary:
                     observation TEXT, reaction TEXT, next_topic TEXT, shared INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS outings_by_day ON outings(local_day);
+                CREATE TABLE IF NOT EXISTS exploration_afternoons (
+                    local_day TEXT PRIMARY KEY, target INTEGER NOT NULL, low_use_days INTEGER NOT NULL,
+                    reserved INTEGER NOT NULL, outings INTEGER NOT NULL, blocked INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS exploration_impressions (
                     outing_id INTEGER PRIMARY KEY REFERENCES outings(id),
                     source TEXT NOT NULL, liked_detail TEXT NOT NULL, is_video INTEGER NOT NULL, subject TEXT NOT NULL
@@ -350,12 +368,22 @@ class ExplorationDiary:
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS one_open_question ON shared_questions((1)) WHERE answer_id IS NULL;
             """)
+            self._upgrade_daily_limit()
             self.growth = ExplorationGrowth(self.db)
             self.methods = MethodNotebook(self.db)
             self.family_shares = FamilyShares(self.db)
         except sqlite3.Error:
             self.db.close()
             raise
+
+    def _upgrade_daily_limit(self):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.db.execute("PRAGMA user_version").fetchone()[0] >= 1:
+                return
+            self.db.execute("UPDATE settings SET daily_limit = ? WHERE daily_limit = 20",
+                            (MAX_DAILY_EXPLORATIONS,))
+            self.db.execute("PRAGMA user_version = 1")
 
     def close(self):
         self.db.close()
@@ -367,8 +395,8 @@ class ExplorationDiary:
                 if row else ExplorationSettings())
 
     def save_settings(self, settings):
-        if not 1 <= settings.daily_limit <= 20:
-            raise ValueError("每日探索上限需要在 1 到 20 轮之间。")
+        if not 1 <= settings.daily_limit <= MAX_DAILY_EXPLORATIONS:
+            raise ValueError(f"每日探索上限需要在 1 到 {MAX_DAILY_EXPLORATIONS} 轮之间。")
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO settings VALUES (1, ?, ?, ?)",
                             (settings.automatic, settings.daily_limit, settings.invite_to_share))
@@ -422,33 +450,102 @@ class ExplorationDiary:
                 WHERE domain=? AND state IN ('ready','running','waiting')""", (domain,))
             self.db.execute("UPDATE exploration_websites SET kind = 'removed' WHERE domain = ?", (domain,))
 
-    def reserve(self, agent, activity, now, day, allowance, *, website=None):
+    def _afternoon_plan(self, day):
+        last = self.db.execute("""
+            SELECT * FROM exploration_afternoons WHERE local_day <= ? ORDER BY local_day DESC LIMIT 1
+        """, (day,)).fetchone()
+        if last is None:
+            return 0, 0
+        target, low_use_days = last["target"], last["low_use_days"]
+        if last["local_day"] == day:
+            return target, low_use_days
+        if last["blocked"]:
+            increased = target + AFTERNOON_ADJUSTMENT if target else FIRST_AFTERNOON_RESERVATION
+            return min(MAX_AFTERNOON_RESERVATION, increased), 0
+        if last["reserved"] and 2 * last["outings"] < last["reserved"]:
+            if low_use_days + 1 == LOW_USE_AFTERNOONS:
+                return max(0, target - AFTERNOON_ADJUSTMENT), 0
+            return target, low_use_days + 1
+        return target, 0
+
+    def _record_afternoon(self, day, target, low_use_days, reserved, *, blocked=False):
+        self.db.execute("""
+            INSERT INTO exploration_afternoons (local_day, target, low_use_days, reserved, outings, blocked)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (local_day) DO UPDATE SET reserved = excluded.reserved,
+                outings = exploration_afternoons.outings + excluded.outings,
+                blocked = max(exploration_afternoons.blocked, excluded.blocked)
+        """, (day, target, low_use_days, reserved, int(not blocked), blocked))
+
+    def _outing_pending(self, now):
+        return self.db.execute(
+            "SELECT 1 FROM outings WHERE state = 'pending' AND started > ? LIMIT 1",
+            (now - PENDING_OUTING_SECONDS,),
+        ).fetchone() is not None
+
+    def reserve(self, agent, activity, now, day, allowance, *, website=None, automatic=False):
         """Count attempted outings and keep one in flight across pet instances."""
+        local_time = datetime.fromtimestamp(now) if automatic else None
+        afternoon = automatic and AFTERNOON_START <= local_time.hour < AFTERNOON_END
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            if self.calls_on(day) >= allowance:
-                raise ValueError(DAILY_LIMIT_REACHED)
-            if self.db.execute(
-                "SELECT 1 FROM outings WHERE state = 'pending' AND started > ? LIMIT 1",
-                (now - PENDING_OUTING_SECONDS,),
-            ).fetchone():
-                raise ValueError("已经在逛啦。")
-            if website and not self.db.execute("""
-                UPDATE exploration_websites SET last_visited = ? WHERE domain = ? AND kind != 'removed'
-                """, (now, website.domain)).rowcount:
-                raise ValueError("这个网站已移除，选一个别的网站再去逛吧。")
-            outing_id = self.db.execute("""
-                INSERT INTO outings (local_day, started, agent_name, topic, capability, interest, state)
-                VALUES (?, ?, ?, ?, ?, ?, 'pending')
-                """, (day, now, agent.name, activity.topic, activity.capability, activity.interest)).lastrowid
-            if activity.question_id is not None:
-                if not self.db.execute("""
-                    UPDATE shared_questions SET last_attempt = ? WHERE id = ? AND answer_id IS NULL
-                    """, (outing_id, activity.question_id)).rowcount:
-                    raise ValueError("你刚刚换了个问题，我下次再去找。")
-            if activity.goal_id is not None:
-                self.growth.reserve(activity.goal_id, outing_id)
-            return outing_id
+            used = self.calls_on(day)
+            if automatic:
+                target, low_use_days = self._afternoon_plan(day)
+                reserved = min(target, allowance // 3)
+
+            if used < allowance:
+                if automatic:
+                    self._check_afternoon_release(local_time, used, allowance, reserved)
+                if self._outing_pending(now):
+                    raise ValueError("已经在逛啦。")
+                outing_id = self._insert_outing(agent, activity, now, day, website)
+                if afternoon:
+                    self._record_afternoon(day, target, low_use_days, reserved)
+                return outing_id
+
+            if afternoon:
+                if self._outing_pending(now):
+                    raise ValueError("已经在逛啦。")
+                self._record_afternoon(day, target, low_use_days, reserved, blocked=True)
+
+        # Commit the observation before reporting the exhausted quota to the caller.
+        if automatic:
+            if local_time.hour < AFTERNOON_START:
+                retry_at = local_time.replace(hour=AFTERNOON_START, minute=0, second=0, microsecond=0)
+            else:
+                retry_at = (local_time + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            raise ExplorationQuotaWait(DAILY_LIMIT_REACHED, retry_at)
+        raise ValueError(DAILY_LIMIT_REACHED)
+
+    @staticmethod
+    def _check_afternoon_release(local_time, used, allowance, reserved):
+        if local_time.hour < AFTERNOON_START and used >= allowance - reserved:
+            hour, held = AFTERNOON_START, reserved
+        elif local_time.hour < AFTERNOON_SECOND_RELEASE and used >= allowance - reserved // 2:
+            hour, held = AFTERNOON_SECOND_RELEASE, reserved // 2
+        else:
+            return
+        retry_at = local_time.replace(hour=hour, minute=0, second=0, microsecond=0)
+        raise ExplorationQuotaWait(f"我还给下午留了 {held} 次，{hour}:00 后再去逛。", retry_at)
+
+    def _insert_outing(self, agent, activity, now, day, website):
+        if website and not self.db.execute("""
+            UPDATE exploration_websites SET last_visited = ? WHERE domain = ? AND kind != 'removed'
+            """, (now, website.domain)).rowcount:
+            raise ValueError("这个网站已移除，选一个别的网站再去逛吧。")
+        outing_id = self.db.execute("""
+            INSERT INTO outings (local_day, started, agent_name, topic, capability, interest, state)
+            VALUES (?, ?, ?, ?, ?, ?, 'pending')
+            """, (day, now, agent.name, activity.topic, activity.capability, activity.interest)).lastrowid
+        if activity.question_id is not None:
+            if not self.db.execute("""
+                UPDATE shared_questions SET last_attempt = ? WHERE id = ? AND answer_id IS NULL
+                """, (outing_id, activity.question_id)).rowcount:
+                raise ValueError("你刚刚换了个问题，我下次再去找。")
+        if activity.goal_id is not None:
+            self.growth.reserve(activity.goal_id, outing_id)
+        return outing_id
 
     def pending_question(self):
         return self.db.execute("""

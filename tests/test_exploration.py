@@ -27,8 +27,9 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton, QToolTip
 
 from pet.exploration import (
-    Activity, AgentConnection, BILIBILI_DOMAIN, DEEPSEEK_MODEL, DEEPSEEK_SEARCH_ENDPOINT, DIFY_ENDPOINT,
-    Discovery, ExplorationPicture, ExplorationSettings, ExplorationWebsite, OPENAI_ENDPOINT, choose_activity,
+    Activity, AgentConnection, BILIBILI_DOMAIN, DAILY_LIMIT_REACHED, DEEPSEEK_MODEL, DEEPSEEK_SEARCH_ENDPOINT,
+    DIFY_ENDPOINT, Discovery, ExplorationDiary, ExplorationPicture, ExplorationQuotaWait,
+    ExplorationSettings, ExplorationWebsite, OPENAI_ENDPOINT, choose_activity,
 )
 from pet.browsing_motion import HUM_START
 from pet.exploration_agents import (
@@ -310,6 +311,72 @@ class AgentHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+class ExplorationPacingTests(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.diary = ExplorationDiary(Path(folder.name) / "diary.sqlite3")
+        self.addCleanup(self.diary.close)
+        self.agent = AgentConnection("web", "Web", "http", "http://127.0.0.1/web", "model", "web",
+                                     True, True, False)
+        self.activity = Activity("海鸟", "web", "海鸟")
+        self.morning = datetime(2026, 12, 8, 9)
+
+    def reserve(self, moment, *, automatic=True, limit=30):
+        return self.diary.reserve(self.agent, self.activity, moment.timestamp(),
+                                  moment.date().isoformat(), limit, automatic=automatic)
+
+    def finish_outings(self, moment, count, *, automatic=True, limit=30):
+        for _ in range(count):
+            self.diary.finish(self.reserve(moment, automatic=automatic, limit=limit))
+
+    def test_repeated_afternoon_blocks_increase_tomorrows_reservation_once_up_to_ten(self):
+        for offset, reservation in enumerate((0, 4, 6, 8, 10, 10)):
+            with self.subTest(reservation=reservation):
+                morning = self.morning + timedelta(days=offset)
+                afternoon = morning.replace(hour=16)
+                self.finish_outings(morning, 30 - reservation)
+                if reservation:
+                    with self.assertRaisesRegex(ExplorationQuotaWait, "12:00"):
+                        self.reserve(morning)
+                self.finish_outings(afternoon, reservation)
+                for _ in range(2):
+                    with self.assertRaisesRegex(ExplorationQuotaWait, DAILY_LIMIT_REACHED):
+                        self.reserve(afternoon)
+                self.assertEqual(self.diary.calls_on(morning.date().isoformat()), 30)
+
+    def test_three_observed_underused_afternoons_reduce_the_reservation(self):
+        self.finish_outings(self.morning, 30)
+        with self.assertRaisesRegex(ExplorationQuotaWait, DAILY_LIMIT_REACHED):
+            self.reserve(self.morning.replace(hour=14))
+
+        # At least half the reserved rounds resets the low-use streak.
+        for offset, afternoon_uses in ((1, 1), (2, 2), (3, 1), (5, 1), (6, 1)):
+            morning = self.morning + timedelta(days=offset)
+            self.finish_outings(morning, 26)
+            with self.assertRaisesRegex(ExplorationQuotaWait, "12:00"):
+                self.reserve(morning)
+            self.finish_outings(morning.replace(hour=16), afternoon_uses)
+
+        morning = self.morning + timedelta(days=7)
+        self.finish_outings(morning, 28)
+        with self.assertRaisesRegex(ExplorationQuotaWait, "留了 2 次"):
+            self.reserve(morning)
+
+    def test_lower_daily_limit_caps_the_reservation_and_manual_outings_use_the_shared_total(self):
+        self.finish_outings(self.morning, 30)
+        with self.assertRaisesRegex(ExplorationQuotaWait, DAILY_LIMIT_REACHED):
+            self.reserve(self.morning.replace(hour=14))
+
+        morning = self.morning + timedelta(days=1)
+        self.finish_outings(morning, 2, limit=3)
+        with self.assertRaisesRegex(ExplorationQuotaWait, "留了 1 次"):
+            self.reserve(morning, limit=3)
+        self.finish_outings(morning, 1, automatic=False, limit=3)
+        with self.assertRaisesRegex(ValueError, DAILY_LIMIT_REACHED):
+            self.reserve(morning, automatic=False, limit=3)
 
 
 class ExplorationIntegrationTests(unittest.TestCase):
@@ -794,6 +861,69 @@ class ExplorationIntegrationTests(unittest.TestCase):
             self.assertEqual(controller.diary.calls_on(today.date().isoformat()), 1)
             self.assertEqual(panel.history.count(), 2)
 
+    def test_automatic_exploration_learns_from_a_missed_afternoon_and_releases_in_batches(self):
+        controller = self.controller
+        agent = self.connection("web", "web")
+        activity = Activity("海鸟", "web", "海鸟")
+        day_one = datetime(2026, 12, 8, 11)
+        day_two = day_one + timedelta(days=1)
+        self.assertEqual(controller.save_connection(agent, None, None), "")
+        self.assertEqual(controller.save_settings(ExplorationSettings(True, 30, False)), "")
+
+        def seed(moment, count):
+            diary = self.controller.diary
+            for _ in range(count):
+                diary.finish(diary.reserve(agent, activity, moment.timestamp(), moment.date().isoformat(), 30))
+
+        seed(day_one, 30)
+        controller.last_touch -= IDLE_BEFORE_EXPLORING + 1
+        with patch("pet.exploration_controller.datetime", wraps=datetime) as clock:
+            clock.now.return_value = day_one
+            controller._tick()
+            noon = day_one.replace(hour=12)
+            self.assertEqual(controller._automatic_quota_wait[0], noon)
+
+            clock.now.return_value = day_one.replace(hour=14)
+            controller.next_outing = 0
+            self.rig.can_show_exploration.return_value = False
+            controller._tick()
+            self.assertIsNone(controller._automatic_quota_wait)
+            self.rig.can_show_exploration.return_value = True
+            controller._tick()
+            self.assertEqual(controller._automatic_quota_wait[0], day_two.replace(hour=0))
+            self.assertEqual(self.server.received, [])
+
+            self.close_pet(controller, self.window)
+            self.make_pet()
+            controller = self.controller
+            seed(day_two, 26)
+            clock.now.return_value = day_two
+            controller.open_panel()
+            controller.last_touch -= IDLE_BEFORE_EXPLORING + 1
+            controller._tick()
+            self.assertIn("留了 4 次，12:00", controller.panel.status.text())
+            self.assertEqual(self.server.received, [])
+
+            clock.now.return_value = day_two.replace(hour=12)
+            controller.next_outing = 0
+            controller._tick()
+            self.finish_round()
+            self.assertEqual(controller.panel.quota.text(), "今日探索 27/30 轮")
+
+            seed(day_two.replace(hour=12, minute=30), 1)
+            clock.now.return_value = day_two.replace(hour=14)
+            controller.next_outing = 0
+            controller._tick()
+            self.assertIn("留了 2 次，15:00", controller.panel.status.text())
+            self.assertEqual(len(self.server.received), 1)
+
+            clock.now.return_value = day_two.replace(hour=15)
+            controller.next_outing = 0
+            controller._tick()
+            self.finish_round()
+            self.assertEqual(controller.panel.quota.text(), "今日探索 29/30 轮")
+            self.assertEqual(len(self.server.received), 2)
+
     def test_desktop_menu_omits_hook_configuration_for_both_characters(self):
         for character in ("dafeiyu", "penguin"):
             with self.subTest(character=character):
@@ -1208,7 +1338,8 @@ class ExplorationIntegrationTests(unittest.TestCase):
         self.assertIn("钥匙串", edit.key.placeholderText())
 
     def test_daily_limit_fits_the_editor_and_saves_from_agent_settings(self):
-        self.assertEqual(self.controller.save_settings(ExplorationSettings(daily_limit=20)), "")
+        self.assertIn("1 到 30", self.controller.save_settings(ExplorationSettings(daily_limit=31)))
+        self.assertEqual(self.controller.save_settings(ExplorationSettings(daily_limit=30)), "")
         settings = AgentSettingsPanel(self.controller, self.window)
         font = settings.limit.font()
         font.setPixelSize(24)
@@ -1219,13 +1350,13 @@ class ExplorationIntegrationTests(unittest.TestCase):
 
         editor = settings.limit.lineEdit()
         metrics = editor.fontMetrics()
-        self.assertEqual(editor.text(), f"{settings.limit.locale().toString(20)} 轮")
+        self.assertEqual(editor.text(), f"{settings.limit.locale().toString(30)} 轮")
         self.assertGreater(editor.width(), metrics.horizontalAdvance(editor.text()))
         self.assertGreaterEqual(editor.height(), metrics.height())
         buttons = {item.accessibleName(): item for item in settings.findChildren(QPushButton)}
         self.assertFalse(buttons["增加每日探索上限"].isEnabled())
         buttons["减少每日探索上限"].click()
-        self.assertEqual(settings.limit.value(), 19)
+        self.assertEqual(settings.limit.value(), 29)
         self.assertTrue(buttons["增加每日探索上限"].isEnabled())
 
         settings.limit.selectAll()
@@ -1238,6 +1369,37 @@ class ExplorationIntegrationTests(unittest.TestCase):
         minus = next(item for item in reopened.findChildren(QPushButton)
                      if item.accessibleName() == "减少每日探索上限")
         self.assertFalse(minus.isEnabled())
+
+    def test_previous_maximum_upgrades_once_and_keeps_todays_usage(self):
+        controller = self.controller
+        diary = controller.diary
+        old_settings = ExplorationSettings(automatic=True, daily_limit=20, invite_to_share=False)
+        diary.save_settings(old_settings)
+        diary.db.execute("PRAGMA user_version = 0")
+
+        now = datetime.now()
+        day = now.date().isoformat()
+        agent = self.connection("web", "web")
+        activity = Activity("海鸟", "web", "海鸟")
+        for _ in range(20):
+            diary.finish(diary.reserve(agent, activity, now.timestamp(), day, old_settings.daily_limit))
+
+        self.close_pet(controller, self.window)
+        self.make_pet()
+        diary = self.controller.diary
+        settings = diary.settings()
+        self.assertEqual(settings, replace(old_settings, daily_limit=30))
+        self.assertEqual(diary.calls_on(day), 20)
+        for _ in range(10):
+            diary.finish(diary.reserve(agent, activity, now.timestamp(), day, settings.daily_limit))
+        self.assertEqual(diary.calls_on(day), 30)
+        with self.assertRaisesRegex(ValueError, DAILY_LIMIT_REACHED):
+            diary.reserve(agent, activity, now.timestamp(), day, settings.daily_limit)
+
+        diary.save_settings(old_settings)
+        self.close_pet(self.controller, self.window)
+        self.make_pet()
+        self.assertEqual(self.controller.diary.settings(), old_settings)
 
     def test_deepseek_rotates_presets_and_revisits_a_learned_website_after_restart(self):
         secret = "deepseek-test-key"

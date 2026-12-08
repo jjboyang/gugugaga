@@ -19,8 +19,9 @@ from PySide6.QtGui import QDesktopServices, QImage
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
 from pet.exploration import (
-    BILIBILI_DOMAIN, DAILY_LIMIT_REACHED, Activity, AgentConnection, ExplorationDiary, ExplorationWebsite,
-    choose_activity, choose_website, exploration_source, read_url, within_website,
+    BILIBILI_DOMAIN, DAILY_LIMIT_REACHED, Activity, AgentConnection, ExplorationDiary,
+    ExplorationQuotaWait, ExplorationWebsite, choose_activity, choose_website, exploration_source,
+    read_url, within_website,
 )
 from pet.exploration_agents import (
     DEEPSEEK_ASR_ENDPOINT, DEEPSEEK_CHAT_ENDPOINT, DEEPSEEK_FETCH_ENDPOINT, build_audio_request,
@@ -136,6 +137,7 @@ class ExplorationController(QObject):
         self.status = ""
         self.last_touch = time.monotonic()
         self.next_outing = 0.0
+        self._automatic_quota_wait = None
         self.invitation = None
         self.invitation_day = None
         self.next_invitation = 0.0
@@ -361,6 +363,7 @@ class ExplorationController(QObject):
             self._cancel(TRANSCRIPTION_DISABLED)
         if not settings.invite_to_share:
             self._cancel_invitation()
+        self._automatic_quota_wait = None
         self.status = ""
         self._refresh()
         return ""
@@ -474,7 +477,12 @@ class ExplorationController(QObject):
                 self._refresh()
                 return
             outing_id = self.diary.reserve(agent, activity, now.timestamp(), now.date().isoformat(),
-                                          settings.daily_limit, website=website)
+                                          settings.daily_limit, website=website, automatic=automatic)
+        except ExplorationQuotaWait as wait:
+            self.status = str(wait)
+            self._automatic_quota_wait = (wait.retry_at, self.status)
+            self._refresh()
+            return
         except ValueError as error:
             self.status = str(error)
             self._refresh()
@@ -1035,12 +1043,21 @@ class ExplorationController(QObject):
             return
         now = time.monotonic()
         try:
-            day = datetime.now().date().isoformat()
-            if self.panel is not None and self.panel.isVisible() and day != self._displayed_quota_day:
+            local_time = datetime.now()
+            day = local_time.date().isoformat()
+            wait = self._automatic_quota_wait
+            wait_ended = wait is not None and local_time >= wait[0]
+            if wait_ended:
+                self._automatic_quota_wait = None
+                if self.status == wait[1] and self.status != DAILY_LIMIT_REACHED:
+                    self.status = ""
+            if (self.panel is not None and self.panel.isVisible()
+                    and (day != self._displayed_quota_day or wait_ended)):
                 self._refresh(day=day)
             self._check_practice()
             self._maybe_invite(now, day)
             if (now - self.last_touch >= IDLE_BEFORE_EXPLORING and now >= self.next_outing
+                    and self._automatic_quota_wait is None
                     and self.outing is None and self.invitation is None
                     and self.rig.can_show_exploration(browsing=True)):
                 self.next_outing = now + 60
