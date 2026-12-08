@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 import math
 
-from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor, QCursor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
     QRadialGradient, QTransform,
@@ -17,7 +17,6 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QApplication
 
 from pet import photo_share_motion, rice_motion
-from pet.browsing_motion import HUM_START
 from pet.rig_motion import NodePose, RigMotion
 from pet.rig_mesh import OriginalMeshRenderer
 from pet.companion import CallWalk, FaceReaction
@@ -471,8 +470,6 @@ class RigAnimator(QObject):
         self._work_elapsed = 0.0
         self._exploring = False
         self._exploration_elapsed = None
-        self._exploration_sound = None
-        self.browsing_hum_source = None
         self._exploration_gesture = None
         self._scroll_direction = 0
         self._pomodoro_elapsed = 0.0
@@ -544,46 +541,8 @@ class RigAnimator(QObject):
         self._exploring = active
         if active:
             self._exploration_elapsed = 0.0
-            if self._exploration_sound is None:
-                self._exploration_sound = self._load_exploration_sound()
-            if self.browsing_hum_source is not None:
-                self.refresh_browsing_hum()
-        else:
-            self._stop_exploration_sound()
-            if not self.can_show_exploration(browsing=True):
-                self._exploration_elapsed = None
-
-    @property
-    def is_browsing(self):
-        return self._exploring
-
-    def refresh_browsing_hum(self):
-        sound = self._exploration_sound
-        if sound is None:
-            return
-        choice = self.browsing_hum_source() if self.browsing_hum_source is not None else None
-        source = choice or self.renderer.asset_dir / "browsing_hum.wav"
-        url = QUrl.fromLocalFile(str(source.resolve()))
-        if url != sound.source():
-            self._stop_exploration_sound()
-            sound.setSource(url)
-
-    def _load_exploration_sound(self):
-        source = self.renderer.asset_dir / "browsing_hum.wav"
-        if not source.is_file():
-            return None
-        try:
-            from PySide6.QtMultimedia import QSoundEffect
-        except ImportError:
-            return None
-        sound = QSoundEffect(self)
-        sound.setVolume(0.30)
-        sound.setSource(QUrl.fromLocalFile(str(source.resolve())))
-        return sound
-
-    def _stop_exploration_sound(self):
-        if self._exploration_sound is not None and self._exploration_sound.isPlaying():
-            self._exploration_sound.stop()
+        elif not self.can_show_exploration(browsing=True):
+            self._exploration_elapsed = None
 
     def _advance_browsing(self, elapsed):
         age = self._exploration_elapsed
@@ -591,16 +550,10 @@ class RigAnimator(QObject):
             return None
         visible = elapsed <= IdleBehavior.RESUME_GAP_S and self.can_show_exploration(browsing=True)
         if not visible or (not self._exploring and age >= self.BROWSING_MIN_SECONDS):
-            self._stop_exploration_sound()
             if not self._exploring:
                 self._exploration_elapsed = None
             return None
-        # Advance visible time only. A suspended desktop or another gesture
-        # should never skip ahead and start playing the hum on a later frame.
         self._exploration_elapsed = age + min(elapsed, 0.10)
-        if self._exploring and age < HUM_START <= self._exploration_elapsed:
-            if self._exploration_sound is not None:
-                self._exploration_sound.play()
         return self._exploration_elapsed
 
     def can_show_exploration(self, *, allowed_speech=None, browsing=False):
@@ -630,7 +583,6 @@ class RigAnimator(QObject):
 
     def cancel_interaction(self):
         self._exploration_gesture = None
-        self._stop_exploration_sound()
         self.social.clear()
         self.call = None
         self.face.clear()

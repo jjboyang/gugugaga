@@ -82,7 +82,7 @@ def main():
     window.pomodoro = pomodoro
     app.aboutToQuit.connect(pomodoro.shutdown)
     work = WorkMode(window, rig)
-    music = MusicMemory(window, rig)
+    music = MusicMemory(window)
     exploration = ExplorationController(
         window, rig, is_active=lambda: selected_character[0] == "dafeiyu", music_topics=music.exploration_topics,
     )

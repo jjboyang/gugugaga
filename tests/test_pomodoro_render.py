@@ -9,7 +9,6 @@ from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QApplication
 
-from pet.browsing_motion import HUM_START
 from pet.pomodoro_renderer import PomodoroRenderer
 from pet.rig_animator import RigRenderer
 from pet.rig_motion import RigPose
@@ -158,12 +157,10 @@ class PomodoroRenderingTests(unittest.TestCase):
         self.assertEqual(fixed_corner, held_corner)
         self.assertEqual(fixed_head, head)
 
-        t = HUM_START + 0.28
+        t = 4.73
         texture = self.renderer.texture(mode, t)
-        original = texture.toImage()
-        humming = self.renderer.paint(texture, mode, t, artwork_rendered=True).toImage()
-        self.assertNotEqual(humming.copy(378, 190, 40, 50), original.copy(378, 190, 40, 50))
-        self.assertEqual(humming.copy(0, 380, 512, 132), original.copy(0, 380, 512, 132))
+        painted = self.renderer.paint(texture, mode, t, artwork_rendered=True).toImage()
+        self.assertEqual(painted, texture.toImage())
 
     def test_empty_input_is_safe(self):
         self.assertTrue(self.renderer.paint(QPixmap(), "focus", 0).isNull())

@@ -2,11 +2,7 @@
 import math
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
-
-
-HUM_START = 4.45
-HUM_LENGTH = 1.78
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPixmap
 
 _SWIPE_LOOP = 11.4
 _SWIPES = ((0.16, 14), (2.20, 16), (5.58, 12), (8.02, 14), (8.96, 16))
@@ -29,16 +25,10 @@ def _swipe(elapsed):
     return scroll, finger
 
 
-def _hum_strength(elapsed):
-    age = elapsed - HUM_START
-    return _ease(age / 0.26) * (1 - _ease((age - 1.32) / (HUM_LENGTH - 1.32)))
-
-
 def apply_pose(head, body, elapsed):
     _, finger = _swipe(elapsed)
-    hum = _hum_strength(elapsed)
     sway = math.sin(math.tau * elapsed / 5.2)
-    head.angle = head.angle * 0.35 + 1.25 * sway + 1.1 * hum * math.sin(math.tau * elapsed * 1.36)
+    head.angle = head.angle * 0.35 + 1.25 * sway
     head.dy += 1.8 - 0.07 * finger
     body.angle += 0.27 * sway
 
@@ -80,28 +70,3 @@ def tablet_texture(artwork, elapsed):
         painter.drawRoundedRect(QRectF(236, y + 11, 19, 2.5), 1.25, 1.25)
     painter.end()
     return result
-
-
-def paint_hum(painter, elapsed):
-    age = elapsed - HUM_START
-    if not 0 < age < HUM_LENGTH:
-        return
-    for beat, x, y, size in ((0, 391, 228, 1.0), (0.49, 423, 204, 0.84), (1.02, 405, 172, 0.93)):
-        phase = (age - beat) / 0.72
-        if not 0 < phase < 1:
-            continue
-        painter.save()
-        painter.setOpacity(0.84 * _ease(phase / 0.23) * (1 - _ease((phase - 0.38) / 0.62)))
-        painter.translate(x + phase * 6, y - phase * 17)
-        painter.scale(size, size)
-        note = QPainterPath(QPointF(2, 0))
-        note.lineTo(2, -17)
-        note.cubicTo(3, -12, 11, -13, 9, -7)
-        painter.setPen(QPen(QColor("#f3f7ff"), 5.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        painter.drawPath(note)
-        painter.setPen(QPen(QColor("#728bc5"), 2.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        painter.drawPath(note)
-        painter.setPen(QPen(QColor("#f3f7ff"), 1.5))
-        painter.setBrush(QColor("#728bc5"))
-        painter.drawEllipse(QRectF(-8, -3.5, 11, 7))
-        painter.restore()

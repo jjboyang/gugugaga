@@ -1,33 +1,26 @@
-"""Local listening history and a bounded background sampler."""
+"""Local listening history and background media metadata polling."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from hashlib import sha256
-import json
 import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
-import random
 import re
 import sqlite3
 import sys
-from tempfile import TemporaryDirectory
-from threading import Event, Thread
+from threading import Thread
 import time
 
 from PySide6.QtCore import QObject, QTimer, Qt
 from PySide6.QtWidgets import QComboBox, QDialog, QHBoxLayout
 
 from pet.exploration_ui import Toggle, add_card, card_list, label, themed_layout
-from pet.music_melody import PitchPhrase, extract_phrase, hum_wave
-from pet.music_sources import PlayingTrack, mac_media_control_path, read_playback, sample_playback
+from pet.music_sources import PlayingTrack, mac_media_control_path, read_playback
 
 
 _POLL_SECONDS = 4
 _MIN_LISTEN_SECONDS = 8
-_SAMPLE_RETRY_SECONDS = 18
-_SAMPLE_LIMIT = 3
 _RECENT_DAYS = 7
 _LEGACY_VIDEO_TITLE = re.compile(
     r"^(?:【弹幕】|\[弹幕\])|哔哩哔哩|(?<![a-z0-9])bilibili(?![a-z0-9])|\s-\s(?:youtube|tiktok)$",
@@ -41,6 +34,7 @@ class ListeningHistory:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.connection = sqlite3.connect(path)
         self.connection.row_factory = sqlite3.Row
+        # Keep stored melodies for compatibility with existing listening databases.
         self.connection.executescript("""
             CREATE TABLE IF NOT EXISTS music_memory (id INTEGER PRIMARY KEY CHECK (id = 1), enabled INTEGER NOT NULL);
             INSERT OR IGNORE INTO music_memory (id, enabled) VALUES (1, 0);
@@ -131,18 +125,6 @@ class ListeningHistory:
                     seconds = seconds + excluded.seconds, last_seen = excluded.last_seen
             """, (day, track.key, seconds, last_seen))
 
-    def needs_melody(self, day, track):
-        row = self.connection.execute("""
-            SELECT t.melody, d.seconds FROM music_tracks t JOIN music_days d USING (track_key)
-            WHERE d.day = ? AND t.track_key = ?
-        """, (day, track.key)).fetchone()
-        return row is not None and row["melody"] is None and row["seconds"] >= _MIN_LISTEN_SECONDS
-
-    def save_melody(self, track, phrase):
-        with self.connection:
-            self.connection.execute("UPDATE music_tracks SET melody = ? WHERE track_key = ? AND melody IS NULL",
-                                    (json.dumps(phrase), track.key))
-
     def days(self):
         return [row[0] for row in self.connection.execute(
             "SELECT DISTINCT day FROM music_days WHERE seconds >= ? ORDER BY day DESC",
@@ -151,22 +133,10 @@ class ListeningHistory:
 
     def songs(self, day):
         return self.connection.execute("""
-            SELECT t.title, t.artist, t.melody IS NOT NULL AS can_hum
+            SELECT t.title, t.artist
             FROM music_days d JOIN music_tracks t USING (track_key)
             WHERE d.day = ? AND d.seconds >= ? ORDER BY d.last_seen DESC
         """, (day, _MIN_LISTEN_SECONDS)).fetchall()
-
-    def hum_candidates(self, today):
-        oldest = (today - timedelta(days=_RECENT_DAYS - 1)).isoformat()
-        rows = self.connection.execute("""
-            SELECT t.track_key, t.melody, MAX(d.day) AS day
-            FROM music_days d JOIN music_tracks t USING (track_key)
-            WHERE d.day BETWEEN ? AND ? AND d.seconds >= ? AND t.melody IS NOT NULL
-            GROUP BY t.track_key ORDER BY day DESC, MAX(d.last_seen) DESC
-        """, (oldest, today.isoformat(), _MIN_LISTEN_SECONDS)).fetchall()
-        if rows and rows[0]["day"] == today.isoformat():
-            return [row for row in rows if row["day"] == today.isoformat()]
-        return rows
 
 
 @dataclass(frozen=True)
@@ -174,41 +144,19 @@ class Observation:
     track: PlayingTrack | None
     wall: datetime
     monotonic: float
-    melody: PitchPhrase = ()
-
-
-def _observe(expected, cancel):
-    track = read_playback()
-    wall, monotonic = datetime.now(), time.monotonic()
-    if track is None or expected != track.playback_id:
-        return Observation(track, wall, monotonic)
-    samples = sample_playback(track, cancel)
-    if samples is None or cancel.is_set():
-        return Observation(track, wall, monotonic)
-    confirmed = read_playback()
-    if (confirmed is not None and confirmed.playback_id == expected and not cancel.is_set()
-            and (track.local_file is not None or confirmed.loopback)):
-        return Observation(confirmed, datetime.now(), time.monotonic(), extract_phrase(samples))
-    return Observation(confirmed, datetime.now(), time.monotonic())
 
 
 class MusicMemory(QObject):
-    def __init__(self, window, rig, *, path=None):
+    def __init__(self, window, *, path=None):
         super().__init__(window)
-        self.rig = rig
         self.window = window
         self.panel = None
         self.error = ""
         self.previous = None
         self.next_poll = 0.0
-        self.attempts = {}
-        self.attempt_day = None
-        self.last_hum = None
-        self.temp = None
-        self.cancel = None
+        self.poll_in_progress = False
         self.replies = SimpleQueue()
         self.epoch = 0
-        self.rng = random.Random()
         self.history = None
         path = path if path is not None else os.environ.get(
             "DESKTOP_PET_MUSIC_HISTORY_PATH", Path.home() / ".desktop-pet" / "music.sqlite3",
@@ -226,7 +174,6 @@ class MusicMemory(QObject):
         if self.enabled:
             self.timer.start()
         window.music_history_requested.connect(self.open_panel)
-        rig.browsing_hum_source = self.choose_hum
 
     def set_enabled(self, enabled):
         if self.history is None or self.enabled == enabled:
@@ -247,9 +194,6 @@ class MusicMemory(QObject):
             self._tick()
         else:
             self.timer.stop()
-            if self.cancel is not None:
-                self.cancel.set()
-            self.rig.refresh_browsing_hum()
         self._refresh()
 
     def exploration_topics(self, today):
@@ -257,21 +201,6 @@ class MusicMemory(QObject):
             return self.history.exploration_topics(today) if self.enabled and self.history else []
         except sqlite3.Error:
             return []
-
-    def _sample_target(self, now):
-        day = datetime.now().date().isoformat()
-        if day != self.attempt_day:
-            self.attempt_day = day
-            self.attempts.clear()
-        track = self.previous.track if self.previous is not None else None
-        if (track is None or (not track.loopback and track.local_file is None)
-                or self.rig.is_browsing or not self.history.needs_melody(day, track)):
-            return None
-        count, retry = self.attempts.get(track.key, (0, 0.0))
-        if count >= _SAMPLE_LIMIT or now < retry:
-            return None
-        self.attempts[track.key] = count + 1, now + _SAMPLE_RETRY_SECONDS
-        return track.playback_id
 
     def _record(self, observation):
         previous, self.previous = self.previous, observation
@@ -294,8 +223,6 @@ class MusicMemory(QObject):
             elapsed = today_seconds
         if elapsed:
             self.history.add_listen(track, day, elapsed, observation.wall.timestamp())
-        if observation.melody:
-            self.history.save_melody(track, observation.melody)
 
     def _tick(self):
         try:
@@ -303,7 +230,7 @@ class MusicMemory(QObject):
         except Empty:
             pass
         else:
-            self.cancel = None
+            self.poll_in_progress = False
             if self.enabled and epoch == self.epoch:
                 try:
                     self._record(observation)
@@ -312,49 +239,21 @@ class MusicMemory(QObject):
                 if self.panel is not None and self.panel.isVisible():
                     self._refresh()
         now = time.monotonic()
-        if not self.enabled or self.cancel is not None or now < self.next_poll:
+        if not self.enabled or self.poll_in_progress or now < self.next_poll:
             return
         self.next_poll = now + _POLL_SECONDS
-        try:
-            expected = self._sample_target(now)
-        except sqlite3.Error:
-            return
-        cancel = self.cancel = Event()
+        self.poll_in_progress = True
         epoch = self.epoch
 
         def poll():
             try:
-                observation = _observe(expected, cancel)
+                track = read_playback()
             except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
-                observation = Observation(None, datetime.now(), time.monotonic())
+                track = None
+            observation = Observation(track, datetime.now(), time.monotonic())
             self.replies.put((epoch, observation))
 
         Thread(target=poll, name="music-playback", daemon=True).start()
-
-    def choose_hum(self):
-        if not self.enabled or self.history is None:
-            return None
-        # Exclude our own output from any speaker sample already in flight.
-        if self.cancel is not None:
-            self.cancel.set()
-        try:
-            rows = self.history.hum_candidates(datetime.now().date())
-            if not rows:
-                return None
-            choices = [row for row in rows if row["track_key"] != self.last_hum]
-            row = self.rng.choice(choices or rows)
-            raw = row["melody"]
-            if self.temp is None:
-                self.temp = TemporaryDirectory(prefix="dafeiyu-hum-")
-            name = sha256(raw.encode()).hexdigest()[:24]
-            target = Path(self.temp.name) / f"{name}.wav"
-            if not target.is_file():
-                phrase = tuple(tuple(note) for note in json.loads(raw))
-                target.write_bytes(hum_wave(phrase))
-            self.last_hum = row["track_key"]
-            return target
-        except (OSError, sqlite3.Error, ValueError, IndexError, TypeError):
-            return None
 
     def open_panel(self):
         if self.panel is None:
@@ -369,13 +268,7 @@ class MusicMemory(QObject):
 
     def shutdown(self):
         self.timer.stop()
-        if self.cancel is not None:
-            self.cancel.set()
         self.enabled = False
-        self.rig.refresh_browsing_hum()
-        if self.temp is not None:
-            self.temp.cleanup()
-            self.temp = None
         if self.history is not None:
             self.history.connection.close()
             self.history = None
@@ -387,10 +280,10 @@ class MusicHistoryPanel(QDialog):
         self.memory = memory
         self.setWindowTitle("听歌记忆")
         layout = themed_layout(self, 500, 430)
-        self.toggle = Toggle("记住我听过的音乐，用来哼唱")
+        self.toggle = Toggle("记住我听过的音乐")
         self.toggle.toggled.connect(memory.set_enabled)
         layout.addWidget(self.toggle)
-        layout.addWidget(label("开启后在本机记录受支持播放器的曲名和歌手，短暂分析播放输出或本地文件来提取旋律。", "muted", wrap=True))
+        layout.addWidget(label("开启后在本机记录受支持播放器的曲名、歌手和收听时长。", "muted", wrap=True))
         self.explore_music = Toggle("探索时用具体歌名和歌手搜索")
         self.explore_music.toggled.connect(self._set_explore_music)
         layout.addWidget(self.explore_music)
@@ -454,9 +347,8 @@ class MusicHistoryPanel(QDialog):
         if songs != self._rendered:
             self._rendered = songs
             self.songs.clear()
-            for title, artist, can_hum in songs:
-                detail = " · ".join(filter(None, (artist, "已记住旋律" if can_hum else "")))
-                add_card(self.songs, title, detail)
+            for title, artist in songs:
+                add_card(self.songs, title, artist)
         if day == today and memory.enabled:
             empty = "今天还没有听歌记录。播放一首能提供曲名的歌，听一会儿就会出现。"
         else:

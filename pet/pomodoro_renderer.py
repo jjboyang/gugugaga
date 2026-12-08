@@ -301,8 +301,6 @@ class PomodoroRenderer:
             self._clink(painter, t)
         elif mode == "focus_done":
             self._chime(painter, t)
-        elif mode == "browsing":
-            browsing_motion.paint_hum(painter, t)
         painter.end()
         return result
 

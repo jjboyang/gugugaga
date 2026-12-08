@@ -31,7 +31,6 @@ from pet.exploration import (
     DIFY_ENDPOINT, Discovery, ExplorationDiary, ExplorationPicture, ExplorationQuotaWait,
     ExplorationSettings, ExplorationWebsite, OPENAI_ENDPOINT, choose_activity,
 )
-from pet.browsing_motion import HUM_START
 from pet.exploration_agents import (
     DEEPSEEK_ASR_ENDPOINT, DEEPSEEK_CHAT_ENDPOINT, DEEPSEEK_FETCH_ENDPOINT, build_request, parse_result,
     parse_website_reaction, parse_website_search, website_links,
@@ -1295,10 +1294,7 @@ class ExplorationIntegrationTests(unittest.TestCase):
         controller = self.controller
         assets = Path(__file__).resolve().parents[1] / "pet" / "characters" / "dafeiyu" / "rig"
         rig = RigAnimator(SimpleNamespace(current_phase="idle"), self.window, assets, parent=self.window)
-        sound = Mock()
-        sound.isPlaying.return_value = False
-        sound.play.side_effect = lambda: setattr(sound.isPlaying, "return_value", True)
-        sound.stop.side_effect = lambda: setattr(sound.isPlaying, "return_value", False)
+        sound_effect = Mock()
         controller.rig = rig
         self.window.show()
         rig.set_enabled(True)
@@ -1306,7 +1302,7 @@ class ExplorationIntegrationTests(unittest.TestCase):
         self.assertEqual(controller.save_connection(self.connection("web", "web"), None, None), "")
         self.assertEqual(controller.save_settings(ExplorationSettings(True, 2)), "")
 
-        with patch.object(rig, "_load_exploration_sound", return_value=sound), \
+        with patch.dict("sys.modules", {"PySide6.QtMultimedia": SimpleNamespace(QSoundEffect=sound_effect)}), \
                 patch.object(rig.pomodoro_renderer, "apply_pose", wraps=rig.pomodoro_renderer.apply_pose) as pose:
             controller.last_touch -= IDLE_BEFORE_EXPLORING + 1
             rig.set_work_mode(True)
@@ -1328,15 +1324,14 @@ class ExplorationIntegrationTests(unittest.TestCase):
             self.assertFalse(controller.outing.automatic)
             rig._paint(0.05)
             self.assertEqual(pose.call_args.args[1], "browsing")
-            rig._exploration_elapsed = HUM_START - 0.02
+            rig._exploration_elapsed = 4.43
             rig._paint(0.05)
             self.assertEqual(pose.call_args.args[1], "browsing")
-            sound.play.assert_called_once()
             self.finish_round()
-            sound.stop.assert_called_once()
             pose.reset_mock()
             rig._paint(0.05)
             pose.assert_not_called()
+            sound_effect.assert_not_called()
 
     def test_invitation_limit_survives_restart_and_resets_on_a_new_local_day(self):
         day = "2026-11-23"
