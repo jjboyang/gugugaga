@@ -804,6 +804,32 @@ class ExplorationIntegrationTests(unittest.TestCase):
             panel.source.click()
         self.assertEqual(open_url.call_args.args[0].toString(), WEB_RESULT["url"])
 
+    def test_history_shows_more_entries_when_the_window_grows(self):
+        diary = self.controller.diary
+        agent = self.connection("web", "web")
+        now = datetime.now()
+        for index in range(12):
+            entry = diary.reserve(agent, Activity("海鸟", "web", "海鸟"), now.timestamp() + index,
+                                  now.date().isoformat(), 12)
+            diary.finish(entry, replace(Discovery(**WEB_RESULT), title=f"探索记录 {index + 1}"))
+        self.controller.open_panel()
+        panel = self.controller.panel
+        history = panel.history
+
+        panel.resize(736, 420)
+        self.app.processEvents()
+        small_height = history.viewport().height()
+        panel.resize(736, 680)
+        self.app.processEvents()
+        self.assertGreater(history.viewport().height(), small_height)
+        sixth_row = history.visualItemRect(history.item(5))
+        self.assertTrue(history.viewport().rect().contains(sixth_row))
+
+        history.setCurrentRow(11)
+        self.app.processEvents()
+        self.assertTrue(history.viewport().rect().contains(history.visualItemRect(history.item(11))))
+        self.assertEqual(panel.detail.title.text(), "探索记录 1")
+
     def test_history_title_tooltip_uses_its_own_background(self):
         diary = self.controller.diary
         now = datetime.now()

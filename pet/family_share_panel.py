@@ -2,16 +2,20 @@
 from __future__ import annotations
 
 from collections import deque
+from datetime import datetime
+from math import ceil
 from queue import Empty, SimpleQueue
 import sqlite3
 from threading import Event, Thread
 from time import monotonic, time
 
-from PySide6.QtCore import QObject, QTimer, Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QImage, QPixmap
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QPlainTextEdit, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtCore import QObject, QSize, QTimer, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QImage, QPixmap, QTextDocument, QTextOption
+from PySide6.QtWidgets import (
+    QDialog, QHBoxLayout, QPlainTextEdit, QScrollArea, QSizePolicy, QStackedWidget, QTextEdit, QVBoxLayout, QWidget,
+)
 
-from pet.exploration_ui import Toggle, add_card, button, card_list, header, label, surface, themed_layout
+from pet.exploration_ui import Toggle, add_card, button, card_list, character, label, surface, themed_layout
 from pet.exploration_video import VIDEO_TIMEOUT, playback_url, timestamp_text
 from pet.family_chat import FamilyChatClient, HISTORY_TURNS, build_prompt, local_recall_reply, local_reply
 from pet.family_recall import recall_query
@@ -23,6 +27,121 @@ SHARE_NAMES = {"text": "聊聊喜好", "video": "视频", "music": "音乐"}
 SHARE_ERROR = "暂时读写不了这份聊天。"
 READ_FALLBACK = "链接收好啦，这次没读到内容。"
 
+CHAT_STYLE = """
+QFrame[surface="chatSidebar"] { background: #eff4fc; border-right: 1px solid #dae4f3; }
+QFrame[surface="chatHeader"] { background: #fcfdff; border-bottom: 1px solid #dfe8f4; }
+QFrame[surface="chatComposer"] { background: #fcfdff; border-top: 1px solid #dfe8f4; }
+QWidget#chatTranscript, QWidget#chatEmpty { background: #f4f7fc; }
+QLabel[role="chatTitle"] { font-size: 16px; font-weight: 700; }
+QLabel[role="chatTime"] { color: #596d88; font-size: 11px; }
+QTextEdit#chatText { color: #203356; font-size: 14px; background: transparent; border: none; }
+QLabel[role="chatYou"] {
+    color: #315787;
+    background: #e1ebfa;
+    border-radius: 8px;
+    font-weight: 600;
+}
+QFrame[surface="chatSent"], QFrame[surface="chatReceived"] {
+    border: 1px solid #dfe8f4;
+    border-radius: 12px;
+}
+QFrame[surface="chatSent"] {
+    background: #dfebff;
+    border-color: #cfdff8;
+    border-top-right-radius: 4px;
+}
+QFrame[surface="chatReceived"] { background: #ffffff; border-top-left-radius: 4px; }
+QPlainTextEdit#chatInput {
+    background: #f6f8fc;
+    color: #203356;
+    border: 1px solid #dce6f4;
+    border-radius: 9px;
+    padding: 6px 8px;
+    selection-background-color: #cfe2fc;
+}
+QPlainTextEdit#chatInput:focus { background: #ffffff; border-color: #a4bce2; }
+"""
+
+
+class ChatText(QTextEdit):
+    """Selectable message text that wraps and grows inside the shared scroll area."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("chatText")
+        self.setReadOnly(True)
+        self.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.document().setDocumentMargin(0)
+        policy = QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+        self.measure = QTextDocument(self)
+        self.measure.setDocumentMargin(0)
+        self.measure.setDefaultTextOption(self.document().defaultTextOption())
+        self.message = ""
+
+    def setText(self, text):
+        if text != self.message:
+            self.message = text
+            self.setPlainText(text)
+            self.measure.setPlainText(text)
+            self.updateGeometry()
+
+    def text(self):
+        return self.message
+
+    def sizeHint(self):
+        width = self.fontMetrics().size(0, self.message).width()
+        return QSize(width, self.heightForWidth(width))
+
+    def minimumSizeHint(self):
+        return QSize(0, self.fontMetrics().height())
+
+    def heightForWidth(self, width):
+        self.measure.setDefaultFont(self.font())
+        self.measure.setTextWidth(max(1, width))
+        return ceil(self.measure.size().height())
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class ChatMessage(QWidget):
+    def __init__(self, text="", *, sent=False):
+        super().__init__()
+        self.bubble = surface("chatSent" if sent else "chatReceived")
+        self.bubble.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+        self.content = QVBoxLayout(self.bubble)
+        self.content.setContentsMargins(11, 8, 11, 8)
+        self.content.setSpacing(6)
+        self.text = ChatText()
+        self.text.setText(text)
+        self.content.addWidget(self.text)
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        if sent:
+            avatar = label("你", "chatYou")
+            avatar.setFixedSize(30, 30)
+            avatar.setAlignment(Qt.AlignCenter)
+            row.addStretch()
+            row.addWidget(self.bubble, 0, Qt.AlignTop)
+            row.addWidget(avatar, 0, Qt.AlignTop)
+        else:
+            avatar = character("reading", 30)
+            avatar.setAccessibleName("大肥鱼")
+            row.addWidget(avatar, 0, Qt.AlignTop)
+            row.addWidget(self.bubble, 0, Qt.AlignTop)
+            row.addStretch()
+
+    def resizeEvent(self, event):
+        self.bubble.setMaximumWidth(min(480, event.size().width() * 4 // 5))
+        super().resizeEvent(event)
+
 
 class FamilySharePanel(QDialog):
     def __init__(self, controller):
@@ -32,94 +151,136 @@ class FamilySharePanel(QDialog):
         self.draft_topic = False
         self.displayed_id = None
         self.displayed_turns = ()
+        self.follow_latest = True
         self.setWindowTitle("跟大肥鱼聊聊")
-        layout = themed_layout(self, 664, 576, minimum_width=537)
-        banner, _ = header("跟她聊聊", "reading", art_size=62)
-        layout.addWidget(banner)
+        layout = themed_layout(self, 800, 640, minimum_width=580)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.setStyleSheet(self.styleSheet() + CHAT_STYLE)
 
         content = QHBoxLayout()
-        content.setSpacing(10)
-        sidebar = QVBoxLayout()
+        content.setSpacing(0)
+        layout.addLayout(content)
+        sidebar = surface("chatSidebar")
+        sidebar.setFixedWidth(192)
+        sidebar_layout = QVBoxLayout(sidebar)
+        sidebar_layout.setContentsMargins(10, 12, 9, 10)
+        sidebar_layout.setSpacing(9)
+        topics = QHBoxLayout()
+        topics.setContentsMargins(4, 0, 3, 0)
+        topics.addWidget(label("跟她聊聊", "chatTitle"))
+        topics.addStretch()
         new_topic = button("新话题")
         new_topic.clicked.connect(self._start_topic)
-        sidebar.addWidget(new_topic)
+        topics.addWidget(new_topic)
+        sidebar_layout.addLayout(topics)
         self.history = card_list("你分享过的喜好和作品")
-        self.history.setMinimumWidth(155)
-        self.history.setMaximumWidth(207)
         self.history.currentItemChanged.connect(self._select)
-        sidebar.addWidget(self.history, 1)
-        content.addLayout(sidebar, 1)
+        sidebar_layout.addWidget(self.history, 1)
+        sidebar_layout.addStretch()
+        content.addWidget(sidebar)
 
-        detail = surface()
-        detail_layout = QVBoxLayout(detail)
-        detail_layout.setContentsMargins(12, 10, 12, 9)
+        conversation = QVBoxLayout()
+        conversation.setSpacing(0)
+        content.addLayout(conversation, 1)
+        chat_header = surface("chatHeader")
+        heading = QHBoxLayout(chat_header)
+        heading.setContentsMargins(16, 8, 14, 8)
+        heading.setSpacing(9)
+        heading.addWidget(character("reading", 36))
+        heading.addWidget(label("大肥鱼", "chatTitle"))
+        heading.addStretch()
+        self.model_status = button("")
+        self.model_status.clicked.connect(controller.open_settings)
+        heading.addWidget(self.model_status)
+        conversation.addWidget(chat_header)
+
+        self.pages = QStackedWidget()
+        conversation.addWidget(self.pages, 1)
         self.scroll = QScrollArea()
+        self.scroll.setAccessibleName("聊天记录")
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        bar = self.scroll.verticalScrollBar()
+        bar.rangeChanged.connect(self._scroll_range_changed)
+        bar.valueChanged.connect(self._scroll_value_changed)
         self.scroll_timer = QTimer(self)
         self.scroll_timer.setSingleShot(True)
         self.scroll_timer.timeout.connect(self._scroll_to_latest)
-        note = QWidget()
-        note.setObjectName("familyNote")
-        note.setStyleSheet("QWidget#familyNote { background: #fcfdff; }")
-        note_layout = QVBoxLayout(note)
-        note_layout.setContentsMargins(1, 1, 4, 2)
-        self.message = label(role="section", wrap=True)
-        self.reply = label(role="reaction", wrap=True)
-        self.caption = label(role="muted", wrap=True)
-        self.frame = label()
-        self.frame.setAlignment(Qt.AlignHCenter)
-        self.frame.setAccessibleName("她从分享的视频里截取的画面")
-        for element in (self.message, self.reply, self.caption, self.frame):
-            note_layout.addWidget(element)
-        self.turn_layout = QVBoxLayout()
-        self.turn_layout.setSpacing(10)
-        note_layout.addLayout(self.turn_layout)
-        note_layout.addStretch()
-        self.scroll.setWidget(note)
-        detail_layout.addWidget(self.scroll, 1)
-        self.keep = Toggle("用于探索")
-        self.keep.toggled.connect(self._set_use)
-        detail_layout.addWidget(self.keep)
+        transcript = QWidget()
+        transcript.setObjectName("chatTranscript")
+        messages = QVBoxLayout(transcript)
+        messages.setContentsMargins(15, 12, 15, 16)
+        messages.setSpacing(12)
+        self.opened_at = label(role="chatTime")
+        self.opened_at.setAlignment(Qt.AlignCenter)
+        messages.addWidget(self.opened_at)
+        sent = ChatMessage(sent=True)
+        self.message = sent.text
+        messages.addWidget(sent)
         controls = QHBoxLayout()
+        controls.setSpacing(6)
         self.open_source = button("打开作品")
         self.open_source.clicked.connect(self._open_link)
         self.retry = button("再试着读")
         self.retry.clicked.connect(self._retry)
-        self.retry_reply = button("再回一次")
-        self.retry_reply.clicked.connect(self._retry_reply)
         controls.addWidget(self.open_source)
         controls.addWidget(self.retry)
-        controls.addWidget(self.retry_reply)
         controls.addStretch()
-        detail_layout.addLayout(controls)
-        content.addWidget(detail, 2)
-        layout.addLayout(content, 1)
+        sent.content.addLayout(controls)
 
+        self.received = ChatMessage()
+        self.reply = self.received.text
+        self.caption = label(role="muted", wrap=True)
+        self.frame = label()
+        self.frame.setAlignment(Qt.AlignLeft)
+        self.frame.setAccessibleName("她从分享的视频里截取的画面")
+        self.received.content.addWidget(self.caption)
+        self.received.content.addWidget(self.frame)
+        messages.addWidget(self.received)
+        self.turn_layout = QVBoxLayout()
+        self.turn_layout.setSpacing(12)
+        messages.addLayout(self.turn_layout)
+        self.retry_reply = button("再回一次")
+        self.retry_reply.clicked.connect(self._retry_reply)
+        messages.addWidget(self.retry_reply, 0, Qt.AlignLeft)
+        messages.addStretch()
+        self.scroll.setWidget(transcript)
+        self.pages.addWidget(self.scroll)
+
+        self.empty = QWidget()
+        self.empty.setObjectName("chatEmpty")
+        empty_layout = QVBoxLayout(self.empty)
+        empty_layout.setAlignment(Qt.AlignCenter)
+        empty_layout.addWidget(character("thinking", 74), 0, Qt.AlignHCenter)
+        empty_layout.addWidget(label("有喜欢的东西，就发给她吧。", "muted"), 0, Qt.AlignHCenter)
+        self.pages.addWidget(self.empty)
+
+        composer = surface("chatComposer")
+        composer_layout = QVBoxLayout(composer)
+        composer_layout.setContentsMargins(13, 10, 13, 10)
+        composer_layout.setSpacing(6)
+        conversation.addWidget(composer)
         self.input = QPlainTextEdit()
+        self.input.setObjectName("chatInput")
         self.input.setAccessibleName("想对大肥鱼说的话")
-        self.input.setFixedHeight(76)
-        self.input.setStyleSheet(
-            "QPlainTextEdit {background:#fcfdff; color:#203356; border:1px solid #d1def3;"
-            "border-radius:10px; padding:8px; selection-background-color:#cfe2fc;}"
-        )
-        layout.addWidget(self.input)
+        self.input.setFixedHeight(68)
+        composer_layout.addWidget(self.input)
         self.error = label(role="error", wrap=True)
         self.error.hide()
-        layout.addWidget(self.error)
+        composer_layout.addWidget(self.error)
         actions = QHBoxLayout()
+        self.keep = Toggle("用于探索")
+        self.keep.toggled.connect(self._set_use)
+        actions.addWidget(self.keep)
         self.use_new = Toggle("给她当探索线索")
         self.use_new.setChecked(True)
         self.use_new.setToolTip("选中后，她可能用你写的喜好或作品名称作为搜索词。")
         actions.addWidget(self.use_new)
         actions.addStretch()
-        self.model_status = button("")
-        self.model_status.clicked.connect(controller.open_settings)
-        actions.addWidget(self.model_status)
         send = button("发给她", "primary")
         send.clicked.connect(self._send)
         actions.addWidget(send)
-        layout.addLayout(actions)
+        composer_layout.addLayout(actions)
         self.input.textChanged.connect(self._update_composer)
 
     def refresh(self, rows, selected_id=None):
@@ -180,7 +341,13 @@ class FamilySharePanel(QDialog):
         row_id = row["id"] if row else None
         follow_latest = row_id != self.displayed_id or bar.maximum() - bar.value() <= 8
         self.displayed_id = row_id
-        message = "有喜欢的东西，就发给她吧。"
+        self.pages.setCurrentWidget(self.scroll if row else self.empty)
+        message = ""
+        if row:
+            opened = datetime.fromtimestamp(row["created"])
+            clock = opened.strftime("%H:%M")
+            self.opened_at.setText(clock if opened.date() == datetime.now().date() else
+                                   f"{opened.month}月{opened.day}日  {clock}")
         if row and row["url"]:
             title = row["title"] or f"你分享的{SHARE_NAMES[row['kind']]}"
             if row["artist"]:
@@ -196,24 +363,25 @@ class FamilySharePanel(QDialog):
         else:
             reply = root_reply or (row["reply"] if row else "")
         self.reply.setText(reply)
+        self.reply.setVisible(bool(reply))
         evidence = row["evidence"] if row else ""
-        if evidence and evidence not in reply:
+        show_caption = bool(evidence and evidence not in reply)
+        if show_caption:
             time_label = f" · {timestamp_text(row['evidence_ms'])}" if row["evidence_ms"] is not None else ""
             self.caption.setText(f"字幕{time_label}　{evidence}")
-            self.caption.show()
-        else:
-            self.caption.hide()
+        self.caption.setVisible(show_caption)
         self.open_source.setVisible(bool(row and row["url"]))
         self.retry.setVisible(bool(row and row["url"] and not reading and not row["evidence"]
                                    and not row["jpeg"] and (row["kind"] == "video" or not row["title"])))
         image = QImage.fromData(row["jpeg"], "JPEG") if row and row["jpeg"] else QImage()
         self.frame.setVisible(not image.isNull())
         if not image.isNull():
-            self.frame.setPixmap(QPixmap.fromImage(image.scaled(300, 135, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
+            self.frame.setPixmap(QPixmap.fromImage(image.scaled(224, 135, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
         else:
             self.frame.clear()
-        if row and row["frame_ms"] is not None:
-            self.frame.setToolTip(f"视频画面 · {timestamp_text(row['frame_ms'])}")
+        frame_ms = row["frame_ms"] if row else None
+        self.frame.setToolTip(f"视频画面 · {timestamp_text(frame_ms)}" if frame_ms is not None else "")
+        self.received.setVisible(bool(reply or show_caption or not image.isNull()))
         self.keep.setVisible(row is not None)
         self.keep.blockSignals(True)
         self.keep.setChecked(bool(row and row["use_for_exploration"]))
@@ -221,26 +389,33 @@ class FamilySharePanel(QDialog):
         display = tuple((turn["text"], turn["reply"] or (
             "鲸鲸在想…" if turn["position"] in waiting else "这句还没回上。")) for turn in turns)
         if display != self.displayed_turns:
+            for index, (text, answer) in enumerate(display):
+                if index < len(self.displayed_turns):
+                    self.turn_layout.itemAt(index * 2).widget().text.setText(text)
+                    self.turn_layout.itemAt(index * 2 + 1).widget().text.setText(answer)
+                else:
+                    self.turn_layout.addWidget(ChatMessage(text, sent=True))
+                    self.turn_layout.addWidget(ChatMessage(answer))
+            while self.turn_layout.count() > len(display) * 2:
+                old = self.turn_layout.takeAt(self.turn_layout.count() - 1).widget()
+                old.hide()
+                old.deleteLater()
             self.displayed_turns = display
-            while self.turn_layout.count():
-                old = self.turn_layout.takeAt(0)
-                old.widget().hide()
-                old.widget().deleteLater()
-            for text, answer in display:
-                pair = surface()
-                pair_layout = QVBoxLayout(pair)
-                pair_layout.setContentsMargins(9, 7, 9, 7)
-                pair_layout.setSpacing(5)
-                pair_layout.addWidget(label("你　" + text, "section", wrap=True))
-                pair_layout.addWidget(label("鲸鲸　" + answer, "reaction", wrap=True))
-                self.turn_layout.addWidget(pair)
         self.retry_reply.setVisible(any(not turn["reply"] and turn["position"] not in waiting for turn in turns))
         if follow_latest:
             self.scroll_timer.start(0)
 
     def _scroll_to_latest(self):
+        self.follow_latest = True
         bar = self.scroll.verticalScrollBar()
         bar.setValue(bar.maximum())
+
+    def _scroll_range_changed(self, _minimum, maximum):
+        if self.follow_latest:
+            self.scroll.verticalScrollBar().setValue(maximum)
+
+    def _scroll_value_changed(self, value):
+        self.follow_latest = self.scroll.verticalScrollBar().maximum() - value <= 8
 
     def _set_use(self, enabled):
         if self.selected_id is not None:

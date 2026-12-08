@@ -297,7 +297,7 @@ class ExplorationPanel(QDialog):
         self.history.currentRowChanged.connect(self._select_entry)
         self.history.itemClicked.connect(lambda _item: self.begin_reading())
         timeline_layout.addWidget(self.history, 1)
-        content.addWidget(timeline, 0, Qt.AlignTop)
+        content.addWidget(timeline)
 
         sheet = surface()
         sheet_layout = QVBoxLayout(sheet)
@@ -362,7 +362,6 @@ class ExplorationPanel(QDialog):
             self.history.blockSignals(False)
         self.history_count.setText(f"{len(entries)} 条" if entries else "")
         self.history.setVisible(bool(entries))
-        self.history.setMaximumHeight(max(56, min(len(entries), 5) * 56))
         self._show_entry(self.history.currentRow())
         self.status.setText(status)
         self.status.setVisible(bool(status))

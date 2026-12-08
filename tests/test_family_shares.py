@@ -398,6 +398,29 @@ class FamilyShareAppTests(unittest.TestCase):
         self.send("之前说过章鱼")
         self.assertIn("没对上", panel.displayed_turns[-1][1])
 
+    def test_chat_aligns_each_speaker_and_wraps_long_messages_at_minimum_width(self):
+        self.window.family_share_requested.emit()
+        panel = self.send("想去海洋馆")
+        panel.resize(panel.minimumWidth(), 420)
+        text = "W" * 380
+        self.send(text)
+        sent = panel.turn_layout.itemAt(0).widget()
+        scroll = panel.scroll.verticalScrollBar()
+        for _ in range(20):
+            QTest.qWait(10)
+            if scroll.maximum() > 0 and sent.text.verticalScrollBar().maximum() == 0:
+                break
+        viewer = panel.scroll.viewport()
+        self.assertGreater(panel.message.mapTo(viewer, panel.message.rect().topLeft()).x(),
+                           panel.reply.mapTo(viewer, panel.reply.rect().topLeft()).x())
+
+        self.assertEqual(sent.text.text(), text)
+        self.assertGreater(sent.text.height(), sent.text.fontMetrics().height())
+        self.assertEqual(sent.text.horizontalScrollBar().maximum(), 0)
+        self.assertEqual(sent.text.verticalScrollBar().maximum(), 0)
+        self.assertGreater(scroll.maximum(), 0)
+        self.assertEqual(scroll.value(), scroll.maximum())
+
     def test_old_shares_can_be_continued_after_restart_or_replaced_by_a_new_topic(self):
         self.window.family_share_requested.emit()
         panel = self.send("我喜欢海边黄昏")
