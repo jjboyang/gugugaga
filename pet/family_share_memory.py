@@ -157,6 +157,13 @@ class FamilyShares:
                 topics.append((word, row["kind"], 4))
         return topics
 
+    def share_for_outing(self, outing_id):
+        return self.db.execute("""
+            SELECT s.topic, s.title FROM outings_family_shares o
+            JOIN family_shares s ON s.id=o.share_id
+            WHERE o.outing_id=? AND s.use_for_exploration=1
+        """, (outing_id,)).fetchone()
+
     def relate(self, outing_id, discovery, source):
         subject = goal_key(discovery.subject)
         evidence = tuple(goal_key(value) for value in (discovery.title, discovery.observation, discovery.subject))

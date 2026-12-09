@@ -740,7 +740,6 @@ class ExplorationDiary:
             SELECT o.*, q.question, q.answer, g.question AS goal_question, g.answer AS goal_answer,
                    (h.id IS NOT NULL) AS held_for_later,
                    CASE WHEN g.id IS NOT NULL AND p.started_from <= o.id THEN p.title END AS project_title,
-                   fs.id IS NOT NULL AS related_family_share,
                    EXISTS (
                 SELECT 1 FROM exploration_impressions past JOIN outings prev ON prev.id = past.outing_id
                 WHERE i.liked_detail != '' AND past.liked_detail = i.liked_detail AND past.source != i.source
@@ -752,8 +751,6 @@ class ExplorationDiary:
             LEFT JOIN exploration_sharing_feedback h ON h.outing_id=o.id
             LEFT JOIN exploration_project_evidence e ON e.outing_id=o.id
             LEFT JOIN exploration_projects p ON p.subject_key=e.subject_key
-            LEFT JOIN outings_family_shares ofs ON ofs.outing_id=o.id
-            LEFT JOIN family_shares fs ON fs.id=ofs.share_id AND fs.use_for_exploration=1
             WHERE o.state = 'done' AND o.shared = 0 AND (h.hold_until IS NULL OR h.hold_until <= ?)
             AND NOT EXISTS (SELECT 1 FROM exploration_trials t WHERE t.outing_id=o.id AND t.state IN ('running','waiting','ready')
                 AND EXISTS (SELECT 1 FROM agents a WHERE a.id=t.agent_id AND a.enabled AND a.provider='deepseek'

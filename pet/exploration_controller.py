@@ -34,6 +34,7 @@ from pet.exploration_panel import AgentSettingsPanel, ExplorationPanel, GrowthPa
 from pet.exploration_pictures import PICTURE_TIMEOUT, PictureCandidate, collect_pictures
 from pet.exploration_video import AudioSample, TimedText, VIDEO_TIMEOUT, VideoMaterial, collect_video, video_page
 from pet.family_share_panel import FamilyShareController
+from pet.family_shares import compact
 
 
 IDLE_BEFORE_EXPLORING = 10 * 60
@@ -935,8 +936,6 @@ class ExplorationController(QObject):
             intro.append("你说先留着，我就收好啦。")
         if entry["project_title"]:
             intro.append(f"「{entry['project_title']}」又多了一页。")
-        if entry["related_family_share"]:
-            intro.append("这让我想起你之前分享给我的。")
         if not image.isNull():
             def reveal():
                 caption = answer or (artifact["purpose"] if artifact else picture.reason)
@@ -961,6 +960,12 @@ class ExplorationController(QObject):
         try:
             pending = self.diary.pending_question()
             previous_id = pending["id"] if pending else None
+            # A clue can be switched off while an invitation or photo animation is open.
+            share = self.diary.family_shares.share_for_outing(entry_id)
+            if share:
+                topic = compact(share["title"] or share["topic"], 40)
+                reminder = f"你之前提过「{topic}」，我这回也逛到相关的了。" if topic else "这让我想起你之前分享的东西。"
+                text = f"{reminder}\n{text}"
             if self.diary.mark_shared(entry_id):
                 self.window.share_exploration_note(
                     text, image, on_question=lambda question: self._remember_question(entry_id, question, previous_id),

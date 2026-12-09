@@ -291,15 +291,28 @@ class FamilyShareAppTests(unittest.TestCase):
         preview = diary.reserve(agent, Activity("简介", "web", "海边"), now.timestamp(), now.date().isoformat(), 10)
         diary.finish(preview, Discovery(discovery.title, discovery.url, "metadata", discovery.observation,
                                        discovery.reaction, subject=discovery.subject))
-        self.assertFalse(diary.latest_unshared()["related_family_share"])
+        self.assertIsNone(diary.family_shares.share_for_outing(preview))
         outing = diary.reserve(agent, Activity("新发现", "web", "海边"), now.timestamp(), now.date().isoformat(), 10)
         diary.finish(outing, discovery)
         self.assertFalse(diary.personal_tastes(now.date()))
+        self.close_pet(self.exploration, self.window)
+        self.make_pet()
+        diary = self.exploration.diary
         self.exploration._accept_invitation(diary.latest_unshared())
-        self.assertIn("想起你之前分享", self.window._speech_popup.reply.text)
+        self.assertIn("你之前提过「海边黄昏」", self.window._speech_popup.reply.text)
+        self.assertIn(discovery.observation, self.window._speech_popup.reply.text)
+
+        next_outing = diary.reserve(agent, Activity("再逛逛", "web", "海边"), now.timestamp(), now.date().isoformat(), 10)
+        diary.finish(next_outing, Discovery("夕阳下的海浪", "https://example.com/waves", "article",
+                                           "夕阳照着浪尖。", "我喜欢亮闪闪的浪花。", subject="海边黄昏"))
+        entry = diary.latest_unshared()
         self.window.family_share_requested.emit()
         QTest.mouseClick(self.exploration.family_share.panel.keep, Qt.LeftButton)
         self.assertEqual(diary.family_shares.topics(), [])
+        self.exploration.family_share.panel.hide()
+        self.exploration._accept_invitation(entry)
+        self.assertNotIn("你之前提过", self.window._speech_popup.reply.text)
+        self.assertIn("夕阳照着浪尖", self.window._speech_popup.reply.text)
 
     def test_local_chat_answers_the_capability_question_and_accepts_explicit_memory_requests(self):
         self.window.family_share_requested.emit()
@@ -322,7 +335,10 @@ class FamilyShareAppTests(unittest.TestCase):
         self.wait_for_reply()
         self.assertIn("鲸鲸是我的昵称", panel.displayed_turns[-1][1])
         self.assertIn("「喂，鲸鲸你在吗？」", panel.displayed_turns[-1][1])
-        self.assertIn("「鲸鲸」是大肥鱼自己的昵称", requests[0]["messages"][0]["content"])
+        instructions = requests[0]["messages"][0]["content"]
+        self.assertIn("「鲸鲸」是大肥鱼自己的昵称", instructions)
+        self.assertIn("先说好，我就想尝一口", instructions)
+        self.assertIn("我光读字幕还真说不准", instructions)
 
     def test_model_receipt_is_not_shown_as_an_answer_and_an_unanswered_opening_can_retry(self):
         requests = self.configure_model([
