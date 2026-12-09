@@ -691,8 +691,8 @@ class ExplorationDiary:
                    ON impression.outing_id = outings.id WHERE state = 'done' ORDER BY outings.id DESC LIMIT ?""", (limit,)
         ).fetchall()
 
-    def chat_experience(self, message):
-        return experience_context(self.db, message, datetime.now().date())
+    def chat_experience(self, message, *, work_url=""):
+        return experience_context(self.db, message, datetime.now().date(), work_source=exploration_source(work_url))
 
     def personal_tastes(self, today):
         # Per detail, count a source once, even if it was opened again on another day.

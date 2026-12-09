@@ -24,13 +24,19 @@ BROAD_QUESTION = re.compile(
     rf"[吗嘛么呀呢啊了？?。！!\s]*"
 )
 TRAILING_KIND = re.compile(rf"(?:的)?(?P<kind>{VIDEO}|{ARTICLE})[吗嘛么呀呢啊了？?。！!\s]*$")
+OPINION = re.compile(r"(?:你|大肥鱼|鲸鲸)(?:自己)?(?:觉得|怎么看待|怎么看|会怎么评价|看(?=[这那]))|"
+                     r"好不好看|好看[吗嘛么]|值不值得(?:看|读)|值得(?:看|读)[吗嘛么]|(?:怎么样|如何)[？?。！!\s]*$")
+CURRENT_WORK_REFERENCE = re.compile(
+    rf"\s*(?:那\s*)?(?:[这那](?:个|部|段|首|篇|条)|刚才发的|我发的|上面那个|刚发给你的)"
+    rf"(?:{VIDEO}|{ARTICLE}|歌|音乐|作品|片段)?[的 ]*(?:画面|镜头|构图|色调|剪辑|节奏|内容)?[吗嘛么呢呀啊？?。！!\s]*"
+)
 EVIDENCE_LABELS = {
     "article": "网页正文", "transcript": "字幕或转写", "subtitle": "字幕",
     "audio_transcript": "音频转写", "video_frame": "视频画面",
 }
 
 
-def experience_context(db, message, today):
+def experience_context(db, message, today, *, work_source=""):
     """Return at most two recent, distinct sources and a bounded taste summary."""
     message = normalized(plain(message))
     own_question = ABOUT_DAFEIYU.search(message) if QUESTION.search(message) else None
@@ -42,13 +48,21 @@ def experience_context(db, message, today):
     if own_question and not (broad or tail) and own_question["intent"] in {"看", "读"}:
         own_question = None
         subject = message
+    opinion = bool(not own_question and OPINION.search(message))
+    if opinion:
+        subject = OPINION.sub(" ", message).strip(" ，,。？！?!")
+    about_current_work = bool(work_source and opinion and (not subject or CURRENT_WORK_REFERENCE.fullmatch(subject)))
     kind = broad["kind"] if broad else tail["kind"] if tail else ""
     is_video = 1 if kind and re.fullmatch(VIDEO, kind) else 0 if kind and re.fullmatch(ARTICLE, kind) else None
-    query = related_query(subject[:tail.start()] if tail else subject) if not broad else None
+    query = related_query(subject[:tail.start()] if tail else subject) if not (broad or about_current_work) else None
     asks_about_notes = own_question and (broad or tail or not preference and query)
     context = {"question": "preference" if preference else "experience", "episodes": []} if asks_about_notes else {}
-    if not broad and query is None:
+    if not (broad or query or about_current_work):
         return context
+    if opinion:
+        context = {"question": "opinion", "episodes": []}
+        if about_current_work:
+            context["about_current_work"] = True
     first_day, last_day = today - timedelta(days=59), today
     modifiers = own_question["modifiers"] if own_question else ""
     if not preference:
@@ -65,20 +79,24 @@ def experience_context(db, message, today):
         AND length(trim(o.observation)) > 0 AND i.source != ''
         AND o.evidence_kind IN ('article','transcript','subtitle','audio_transcript','video_frame')
         AND (? IS NULL OR i.is_video = ?)
+        AND (? IS NULL OR i.source = ?)
         ORDER BY o.local_day DESC, o.started DESC, o.id DESC LIMIT 360
-    """, (first_day.isoformat(), last_day.isoformat(), is_video, is_video))
+    """, (first_day.isoformat(), last_day.isoformat(), is_video, is_video,
+          work_source if about_current_work else None, work_source))
 
     matches = []
     for row in rows:
-        if broad or any(phrase in normalized(plain(row[field] or "")) for phrase in query.phrases
-                        for field in ("title", "subject", "liked_detail", "observation")):
+        if broad or about_current_work or any(
+            phrase in normalized(plain(row[field] or "")) for phrase in query.phrases
+            for field in ("title", "subject", "liked_detail", "observation")
+        ):
             matches.append(row)
     if not matches:
         return context
 
     if own_question:
         context["question"] = "preference" if preference else "experience"
-    if preference:
+    if preference or opinion:
         liked = defaultdict(list)
         for row in matches:
             if detail := normalized(plain(row["liked_detail"])):
@@ -111,6 +129,8 @@ def experience_context(db, message, today):
         episode = {"date": row["local_day"], "title": plain(row["title"] or "")[:80],
                    "evidence": EVIDENCE_LABELS[row["evidence_kind"]], "evidence_kind": row["evidence_kind"],
                    "observation": plain(row["observation"])[:130]}
+        if about_current_work:
+            episode["same_work"] = True
         for field in ("reaction", "liked_detail"):
             if value := plain(row[field] or "")[:85]:
                 episode[field] = value

@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -26,6 +27,7 @@ from pet.exploration_video import TimedText, VideoMaterial, _windows
 from pet.family_recall import recall_query, related_query
 from pet.family_share_memory import ShareReading, SharedMessage
 from pet.family_shares import parse_shared_message, public_landing, read_shared_media, read_track
+from pet.pomodoro import PomodoroTimer
 from pet.window import PetWindow
 
 
@@ -525,6 +527,70 @@ class FamilyShareAppTests(unittest.TestCase):
         self.assertIn("没翻到", panel.displayed_turns[-1][1])
         self.send("你看这手牌怎么样？")
         self.assertEqual(panel.displayed_turns[-1][1], "这句还没回上。")
+
+    def test_chat_uses_live_work_and_timer_modes_in_the_same_reply_request(self):
+        requests = self.configure_model([(200, {"reply": "嗯，我在。", "basis": "message"})] * 4)
+        self.window.family_share_requested.emit()
+        panel = self.exploration.family_share.panel
+        timer = PomodoroTimer()
+        self.window.pomodoro = SimpleNamespace(model=timer)
+        self.window.work_mode_active = True
+        timer.start_focus()
+        self.send("这手牌怎么出？")
+        self.wait_for_reply()
+        timer.pause()
+        self.send("这手输了真憋屈。")
+        self.wait_for_reply()
+        timer.start_break()
+        self.send("你来打一把？")
+        self.wait_for_reply()
+        timer.reset()
+        self.window.work_mode_active = False
+        self.send("我说的是癞子场。")
+        self.wait_for_reply()
+        payloads = [json.loads(request["messages"][-1]["content"]) for request in requests]
+        self.assertEqual([body.get("desktop_activity") for body in payloads], ["focus", "work", "break", None])
+        self.assertEqual(payloads[-1]["recent_turns"][-1]["user"], "你来打一把？")
+        self.assertEqual(panel.displayed_turns[-1][0], "我说的是癞子场。")
+        for body in payloads:
+            self.assertNotIn("remaining_seconds", body)
+            self.assertNotIn("operations", body)
+
+    def test_opinion_keeps_same_work_notes_and_refuses_a_subtitle_only_camera_verdict(self):
+        diary = self.exploration.diary
+        agent = AgentConnection("video", "DeepSeek", "deepseek", DEEPSEEK_SEARCH_ENDPOINT,
+                                DEEPSEEK_MODEL, "video", True, False, True)
+        now = datetime.now()
+        url = "https://www.bilibili.com/video/BV1FishSunset/"
+        for source, kind, title in ((url, "subtitle", "雨天的海边"),
+                                    ("https://www.bilibili.com/video/BV1FishElse/", "video_frame", "另一部海边短片")):
+            outing = diary.reserve(agent, Activity(title, "video", title),
+                                   now.timestamp(), now.date().isoformat(), 10)
+            diary.finish(outing, Discovery(title, source, kind, "海边的风越来越大。", "挺安静的。"), video_agent=True)
+        requests = self.configure_model([
+            (200, {"reply": "我只读到字幕，但这段镜头很漂亮。", "basis": "message"}),
+            (200, {"reply": "这段镜头很漂亮，剪辑也特别流畅。", "basis": "message"}),
+            (200, {"reply": "字幕读起来挺安静的。镜头好不好看我还判断不了。", "basis": "subtitle"}),
+        ])
+        self.window.family_share_requested.emit()
+        with patch("pet.family_share_panel.read_shared_media", return_value=ShareReading(
+            "读到了字幕。", "雨天的海边", url=url, evidence="海边的风越来越大。",
+        )):
+            panel = self.send(f"你觉得这部短片好看吗？ {url}")
+            self.wait_for_reply()
+        self.assertIn("只读到字幕", panel.reply.text())
+        self.assertNotIn("很漂亮", panel.reply.text())
+        self.send("你觉得这部短片好看吗？")
+        self.wait_for_reply()
+        self.assertIn("只读到字幕", panel.displayed_turns[-1][1])
+        self.send("那这段镜头怎么样？")
+        self.wait_for_reply()
+        self.assertIn("还判断不了", panel.displayed_turns[-1][1])
+        notes = json.loads(requests[1]["messages"][-1]["content"])["own_experience"]
+        self.assertTrue(notes["about_current_work"])
+        self.assertEqual([(item["title"], item["same_work"]) for item in notes["episodes"]], [("雨天的海边", True)])
+        followup = json.loads(requests[2]["messages"][-1]["content"])
+        self.assertEqual(followup["own_experience"], notes)
 
     def test_recall_can_answer_locally_and_asks_for_a_clue_on_a_miss(self):
         memory = self.exploration.diary.family_shares

@@ -620,9 +620,13 @@ class FamilyShareController(QObject):
                         related_memory = hits[0]
                 fallback = local_reply(row, latest, position) if memories is None else local_recall_reply(memories)
                 experience = {}
-                if not explicit and self.chat_experience and (position or row["kind"] == "text"):
-                    experience = self.chat_experience(latest)
-                    fallback = fallback or local_experience_reply(experience)
+                if not explicit and self.chat_experience and (position or row["kind"] == "text" or row["note"]):
+                    experience = self.chat_experience(latest, work_url=row["url"])
+                    experience_reply = local_experience_reply(experience, row)
+                    if experience.get("about_current_work") and experience_reply:
+                        fallback = experience_reply
+                    else:
+                        fallback = fallback or experience_reply
                 if not secret:
                     if fallback:
                         self.memory.finish_turn(share_id, position, fallback)
@@ -643,13 +647,15 @@ class FamilyShareController(QObject):
     def _request_reply(self, ticket, row, latest, history, opening, agent, secret, fallback, memories, related_memory,
                        experience, *, with_frame=True):
         context, frame = build_prompt(row, latest, history, opening, with_frame=with_frame, memories=memories,
-                                      related_memory=related_memory, experience=experience)
+                                      related_memory=related_memory, experience=experience,
+                                      desktop_activity=self._desktop_activity())
 
         def finished(output, retry_without_frame):
             if self.memory is None or self.replying != ticket:
                 return
             if retry_without_frame and frame:
-                self._request_reply(ticket, row, latest, history, opening, agent, secret, fallback, memories,
+                retry_fallback = fallback or local_experience_reply(experience, row, with_frame=False)
+                self._request_reply(ticket, row, latest, history, opening, agent, secret, retry_fallback, memories,
                                     related_memory, experience, with_frame=False)
                 return
             self.replying = None
@@ -662,6 +668,15 @@ class FamilyShareController(QObject):
             self._refresh()
 
         self.chat.respond(agent, secret, context, frame, finished)
+
+    def _desktop_activity(self):
+        controller = getattr(self.window, "pomodoro", None)
+        model = controller.model if controller is not None else None
+        if model is not None and model.running:
+            return model.phase
+        if self.window.work_mode_active:
+            return "work"
+        return None
 
     def _start_read(self):
         while self.job is None and self.pending:
