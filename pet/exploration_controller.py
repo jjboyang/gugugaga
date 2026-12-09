@@ -153,6 +153,7 @@ class ExplorationController(QObject):
         self.family_share = FamilyShareController(
             window, self.diary.family_shares if self.diary else None, is_active,
             chat_agent=self._family_chat_agent, read_key=self._read_key, open_settings=self.open_settings,
+            chat_experience=self.diary.chat_experience if self.diary else None,
         )
 
         self.network = QNetworkAccessManager(self)

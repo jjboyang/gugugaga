@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 from pet.exploration_growth import ExplorationGrowth, curiosity_key, goal_key
 from pet.exploration_methods import MethodNotebook, ShareNeed
+from pet.family_experience import experience_context
 from pet.family_share_memory import FamilyShares
 
 
@@ -689,6 +690,9 @@ class ExplorationDiary:
                    ON video.outing_id = outings.id LEFT JOIN exploration_impressions AS impression
                    ON impression.outing_id = outings.id WHERE state = 'done' ORDER BY outings.id DESC LIMIT ?""", (limit,)
         ).fetchall()
+
+    def chat_experience(self, message):
+        return experience_context(self.db, message, datetime.now().date())
 
     def personal_tastes(self, today):
         # Per detail, count a source once, even if it was opened again on another day.

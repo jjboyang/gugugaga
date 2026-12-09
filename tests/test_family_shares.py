@@ -1,5 +1,5 @@
 """Exercise explicit shares, timestamped media, and reuse in exploration."""
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -462,6 +462,69 @@ class FamilyShareAppTests(unittest.TestCase):
         instructions = requests[1]["messages"][0]["content"]
         self.assertIn("能回复文字", instructions)
         self.assertIn("不能加入斗地主牌桌", instructions)
+
+    def test_exploration_notes_shape_her_own_reply_and_recent_independent_tastes(self):
+        diary = self.exploration.diary
+        agent = AgentConnection("video", "DeepSeek", "deepseek", DEEPSEEK_SEARCH_ENDPOINT,
+                                DEEPSEEK_MODEL, "video", True, False, True)
+        now = datetime.now()
+
+        def explore(days, video_id, title, detail, *, evidence="subtitle", video=True, query=""):
+            moment = now - timedelta(days=days)
+            url = f"https://www.bilibili.com/video/{video_id}/{query}" if video else "https://example.org/article"
+            outing = diary.reserve(agent, Activity(title, "video" if video else "web", title),
+                                   moment.timestamp(), moment.date().isoformat(), 10)
+            diary.finish(outing, Discovery(title, url, evidence, "字幕里说海风带来潮湿的气息。",
+                                           "想再找同类的片段。", liked_detail=detail, subject="海边短片"),
+                         video_agent=video)
+
+        for days, video_id in ((37, "BV1soft1"), (32, "BV1soft2"), (29, "BV1soft3")):
+            explore(days, video_id, "黄昏的海岸", "海边的暖光")
+        explore(4, "BV1storm1", "海边的雨", "雨点打在礁石上")
+        explore(3, "BV1storm1", "海边的雨重看", "雨点打在礁石上", query="?t=18")
+        explore(2, "BV1cover", "只读到标题", "封面上的流星", evidence="metadata")
+        explore(2, "", "老街小店的文章", "老街上的灯", evidence="article", video=False)
+
+        requests = self.configure_model([
+            (200, {"reply": "有次读到那段海边短片的字幕，我挺喜欢雨点打在礁石上的感觉。", "basis": "experience"}),
+            (200, {"reply": "我已经看完了整部片子，还听见了海风。", "basis": "experience"}),
+            (200, {"reply": "我在呢！", "basis": "message"}),
+        ])
+        self.window.family_share_requested.emit()
+        panel = self.send("你最近喜欢什么样的短片？")
+        self.wait_for_reply()
+        self.assertIn("雨点打在礁石上", panel.reply.text())
+
+        explore(1, "BV1storm2", "雨打海滩", "雨点打在礁石上")
+        self.send("你最近喜欢什么样的短片？")
+        self.wait_for_reply()
+        self.assertIn("有好几次", panel.displayed_turns[-1][1])
+        self.assertNotIn("听见", panel.displayed_turns[-1][1])
+        self.send("你好")
+        self.wait_for_reply()
+
+        first, second, third = [json.loads(request["messages"][-1]["content"]) for request in requests]
+        notes = first["own_experience"]
+        self.assertFalse(notes["preference"]["repeated_across_works_and_days"])
+        self.assertTrue(second["own_experience"]["preference"]["repeated_across_works_and_days"])
+        self.assertEqual(second["own_experience"]["previous_preference"], "海边的暖光")
+        self.assertEqual([entry["title"] for entry in second["own_experience"]["episodes"]],
+                         ["雨打海滩", "海边的雨重看"])
+        self.assertEqual(notes["episodes"][0]["evidence_kind"], "subtitle")
+        self.assertNotIn("own_experience", third)
+        payload = json.dumps([first, second], ensure_ascii=False)
+        for excluded in ("bilibili.com", "只读到标题", "老街小店的文章"):
+            self.assertNotIn(excluded, payload)
+
+    def test_own_experience_question_with_no_notes_gets_a_honest_offline_answer(self):
+        self.window.family_share_requested.emit()
+        panel = self.send("你最近有没有看到什么有趣的短片？")
+        self.assertIn("没翻到", panel.reply.text())
+        self.assertFalse(panel.retry_reply.isVisible())
+        self.send("你之前看过海鸥的视频吗？")
+        self.assertIn("没翻到", panel.displayed_turns[-1][1])
+        self.send("你看这手牌怎么样？")
+        self.assertEqual(panel.displayed_turns[-1][1], "这句还没回上。")
 
     def test_recall_can_answer_locally_and_asks_for_a_clue_on_a_miss(self):
         memory = self.exploration.diary.family_shares

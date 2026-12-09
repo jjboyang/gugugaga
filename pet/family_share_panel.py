@@ -17,7 +17,9 @@ from PySide6.QtWidgets import (
 
 from pet.exploration_ui import Toggle, add_card, button, card_list, character, label, surface, themed_layout
 from pet.exploration_video import VIDEO_TIMEOUT, playback_url, timestamp_text
-from pet.family_chat import FamilyChatClient, HISTORY_TURNS, build_prompt, local_recall_reply, local_reply
+from pet.family_chat import (
+    FamilyChatClient, HISTORY_TURNS, build_prompt, local_experience_reply, local_recall_reply, local_reply,
+)
 from pet.family_recall import recall_query, related_query
 from pet.family_share_memory import ShareReading
 from pet.family_shares import LINK, classify_link, parse_shared_message, read_shared_media
@@ -436,13 +438,14 @@ class FamilySharePanel(QDialog):
 
 
 class FamilyShareController(QObject):
-    def __init__(self, window, memory, is_active, *, chat_agent, read_key, open_settings):
+    def __init__(self, window, memory, is_active, *, chat_agent, read_key, open_settings, chat_experience=None):
         super().__init__(window)
         self.window = window
         self.memory = memory
         self.is_active = is_active
         self.panel = None
         self.chat_agent = chat_agent
+        self.chat_experience = chat_experience
         self.read_key = read_key
         self._open_agent_settings = open_settings
         self.chat = FamilyChatClient(self)
@@ -616,6 +619,10 @@ class FamilyShareController(QObject):
                     elif hits:
                         related_memory = hits[0]
                 fallback = local_reply(row, latest, position) if memories is None else local_recall_reply(memories)
+                experience = {}
+                if not explicit and self.chat_experience and (position or row["kind"] == "text"):
+                    experience = self.chat_experience(latest)
+                    fallback = fallback or local_experience_reply(experience)
                 if not secret:
                     if fallback:
                         self.memory.finish_turn(share_id, position, fallback)
@@ -623,7 +630,8 @@ class FamilyShareController(QObject):
                 opening = (self.memory.root_reply(share_id) or row["reply"]) if position else ""
                 history = turns[:-1]
                 self.replying = ticket
-                self._request_reply(ticket, row, latest, history, opening, agent, secret, fallback, memories, related_memory)
+                self._request_reply(ticket, row, latest, history, opening, agent, secret, fallback,
+                                    memories, related_memory, experience)
             except sqlite3.Error:
                 self.panel.show_error(SHARE_ERROR)
 
@@ -633,16 +641,16 @@ class FamilyShareController(QObject):
             self._refresh()
 
     def _request_reply(self, ticket, row, latest, history, opening, agent, secret, fallback, memories, related_memory,
-                       *, with_frame=True):
+                       experience, *, with_frame=True):
         context, frame = build_prompt(row, latest, history, opening, with_frame=with_frame, memories=memories,
-                                      related_memory=related_memory)
+                                      related_memory=related_memory, experience=experience)
 
         def finished(output, retry_without_frame):
             if self.memory is None or self.replying != ticket:
                 return
             if retry_without_frame and frame:
                 self._request_reply(ticket, row, latest, history, opening, agent, secret, fallback, memories,
-                                    related_memory, with_frame=False)
+                                    related_memory, experience, with_frame=False)
                 return
             self.replying = None
             try:
