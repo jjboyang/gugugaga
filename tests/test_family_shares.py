@@ -309,6 +309,21 @@ class FamilyShareAppTests(unittest.TestCase):
         self.send("记住，我爱吃白米饭")
         self.assertIn("记下", panel.displayed_turns[-1][1])
 
+    def test_chat_keeps_the_pet_nickname_with_the_pet(self):
+        requests = self.configure_model([
+            (200, {"reply": "我现在想跟你聊一会儿！鲸鲸你呢，你想干嘛呀？", "basis": "message"}),
+            (200, {"reply": "鲸鲸是我的昵称呀。你可以说‘你好’，也可以说「喂，鲸鲸你在吗？」。", "basis": "message"}),
+        ])
+        self.window.family_share_requested.emit()
+        panel = self.send("你现在最想做什么")
+        self.wait_for_reply()
+        self.assertEqual(panel.reply.text(), "我现在想跟你聊一会儿！你呢，你想干嘛呀？")
+        self.send("鲸鲸是谁？")
+        self.wait_for_reply()
+        self.assertIn("鲸鲸是我的昵称", panel.displayed_turns[-1][1])
+        self.assertIn("「喂，鲸鲸你在吗？」", panel.displayed_turns[-1][1])
+        self.assertIn("「鲸鲸」是大肥鱼自己的昵称", requests[0]["messages"][0]["content"])
+
     def test_model_receipt_is_not_shown_as_an_answer_and_an_unanswered_opening_can_retry(self):
         requests = self.configure_model([
             (200, {"reply": "你说的「你会玩斗地主吗」呀，我记下来啦。", "basis": "message"}),
