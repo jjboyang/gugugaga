@@ -252,7 +252,7 @@ class FamilySharePanel(QDialog):
         empty_layout = QVBoxLayout(self.empty)
         empty_layout.setAlignment(Qt.AlignCenter)
         empty_layout.addWidget(character("thinking", 74), 0, Qt.AlignHCenter)
-        empty_layout.addWidget(label("有喜欢的东西，就发给她吧。", "muted"), 0, Qt.AlignHCenter)
+        empty_layout.addWidget(label("有想说的话，就来找她聊聊。", "muted"), 0, Qt.AlignHCenter)
         self.pages.addWidget(self.empty)
 
         composer = surface("chatComposer")
@@ -326,7 +326,7 @@ class FamilySharePanel(QDialog):
 
     def _update_composer(self):
         self.use_new.setVisible(self.selected_id is None or bool(LINK.search(self.input.toPlainText())))
-        placeholder = ("说说你喜欢什么，或贴一个视频、音乐的分享链接…" if self.selected_id is None
+        placeholder = ("和她聊几句，或分享一段视频、一首歌…" if self.selected_id is None
                        else "接着聊这一件事，也可以贴个新作品链接…")
         self.input.setPlaceholderText(placeholder)
 
@@ -356,10 +356,13 @@ class FamilySharePanel(QDialog):
         elif row:
             message = row["text"]
         self.message.setText(message)
+        missing_opening = bool(row and row["kind"] == "text" and not (root_reply or row["reply"]) and 0 not in waiting)
         if reading:
             reply = "我在读你发的链接…"
         elif 0 in waiting:
             reply = "鲸鲸在想…"
+        elif missing_opening:
+            reply = "这句还没回上。"
         else:
             reply = root_reply or (row["reply"] if row else "")
         self.reply.setText(reply)
@@ -401,7 +404,8 @@ class FamilySharePanel(QDialog):
                 old.hide()
                 old.deleteLater()
             self.displayed_turns = display
-        self.retry_reply.setVisible(any(not turn["reply"] and turn["position"] not in waiting for turn in turns))
+        self.retry_reply.setVisible(missing_opening or any(not turn["reply"] and turn["position"] not in waiting
+                                                         for turn in turns))
         if follow_latest:
             self.scroll_timer.start(0)
 
@@ -564,11 +568,16 @@ class FamilyShareController(QObject):
         if share_id is None or self.memory is None:
             return
         try:
-            turn = next((turn for turn in self.memory.turns(share_id) if not turn["reply"]
-                         and (share_id, turn["position"]) not in self.reply_queue
-                         and (share_id, turn["position"]) != self.replying), None)
-            if turn:
-                self._queue_reply(share_id, turn["position"])
+            row = self.memory.get(share_id)
+            if row is None:
+                return
+            positions = [turn["position"] for turn in self.memory.turns(share_id) if not turn["reply"]]
+            if row["kind"] == "text" and not (self.memory.root_reply(share_id) or row["reply"]):
+                positions.insert(0, 0)
+            position = next((p for p in positions if (share_id, p) not in self.reply_queue
+                             and (share_id, p) != self.replying), None)
+            if position is not None:
+                self._queue_reply(share_id, position)
                 self.show_message(share_id)
         except sqlite3.Error:
             self.panel.show_error(SHARE_ERROR)
@@ -600,7 +609,8 @@ class FamilyShareController(QObject):
                 agent = self.chat_agent()
                 secret = self.read_key(agent) if agent else None
                 if not secret:
-                    self.memory.finish_turn(share_id, position, fallback)
+                    if fallback:
+                        self.memory.finish_turn(share_id, position, fallback)
                     continue
                 opening = (self.memory.root_reply(share_id) or row["reply"]) if position else ""
                 history = turns[:-1]
@@ -625,7 +635,8 @@ class FamilyShareController(QObject):
                 return
             self.replying = None
             try:
-                self.memory.finish_turn(*ticket, output or fallback)
+                if reply := output or fallback:
+                    self.memory.finish_turn(*ticket, reply)
             except sqlite3.Error:
                 self.panel.show_error(SHARE_ERROR)
             self._start_reply()

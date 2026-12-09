@@ -61,7 +61,7 @@ class FamilyShares:
         self.recall = FamilyRecall(db)
 
     def save(self, message, use_for_exploration, now):
-        reply = "鲸鲸，记下来啦。" if message.kind == "text" else "链接收下啦。"
+        reply = "" if message.kind == "text" else "链接收下啦。"
         with self.db:
             share_id = self.db.execute("""
                 INSERT INTO family_shares(created,text,kind,url,note,topic,title,artist,start_ms,use_for_exploration,reply)

@@ -250,7 +250,8 @@ class FamilyShareAppTests(unittest.TestCase):
         entry = next(control for control in self.window.findChildren(QPushButton) if control.text() == "跟她聊聊")
         QTest.mouseClick(entry, Qt.LeftButton)
         panel = self.send("我喜欢海边黄昏")
-        self.assertIn("记下来", panel.reply.text())
+        self.assertIn("海边黄昏", panel.reply.text())
+        self.assertNotIn("记下", panel.reply.text())
         self.assertEqual(panel.input.toPlainText(), "")
 
         self.close_pet(self.exploration, self.window)
@@ -279,6 +280,37 @@ class FamilyShareAppTests(unittest.TestCase):
         self.window.family_share_requested.emit()
         QTest.mouseClick(self.exploration.family_share.panel.keep, Qt.LeftButton)
         self.assertEqual(diary.family_shares.topics(), [])
+
+    def test_local_chat_answers_the_capability_question_and_accepts_explicit_memory_requests(self):
+        self.window.family_share_requested.emit()
+        panel = self.send("你会玩斗地主吗")
+        self.assertIn("规则我懂", panel.reply.text())
+        self.assertIn("怎么出", panel.reply.text())
+        self.send("记住，我爱吃白米饭")
+        self.assertIn("记下", panel.displayed_turns[-1][1])
+
+    def test_model_receipt_is_not_shown_as_an_answer_and_an_unanswered_opening_can_retry(self):
+        requests = self.configure_model([
+            (200, {"reply": "你说的「你会玩斗地主吗」呀，我记下来啦。", "basis": "message"}),
+            (503, {}),
+            (200, {"reply": "我想去呀！想先去看企鹅。", "basis": "message"}),
+        ])
+        self.window.family_share_requested.emit()
+        panel = self.send("你会玩斗地主吗")
+        self.wait_for_reply()
+        self.assertIn("规则我懂", panel.reply.text())
+
+        panel._start_topic()
+        self.send("你想去海洋馆吗")
+        self.wait_for_reply()
+        self.assertEqual(panel.reply.text(), "这句还没回上。")
+        self.assertTrue(panel.retry_reply.isVisible())
+        QTest.mouseClick(panel.retry_reply, Qt.LeftButton)
+        self.wait_for_reply()
+        self.assertEqual(panel.reply.text(), "我想去呀！想先去看企鹅。")
+        self.assertFalse(panel.retry_reply.isVisible())
+        self.assertEqual([json.loads(body["messages"][-1]["content"])["latest_message"] for body in requests],
+                         ["你会玩斗地主吗", "你想去海洋馆吗", "你想去海洋馆吗"])
 
     def test_music_link_is_kept_while_its_details_are_read_in_the_background(self):
         self.window.family_share_requested.emit()
