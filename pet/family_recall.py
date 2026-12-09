@@ -1,4 +1,4 @@
-"""Find earlier family conversations using the words the user remembers."""
+"""Find earlier family conversations relevant to the current message."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -30,6 +30,14 @@ FILLER = re.compile(
     r"那(?:一)?[个段首部条张件只]|这(?:一)?[个段首部条张件只]|关于|是不是|有没有|什么|喜欢|对了|吗|呀|呢|么"
 )
 EDGE_WORDS = " 你我他她它的了也还嘛吧有是说叫"
+RELATED_FILLER = re.compile(
+    r"今天|刚才|刚刚|最近|这几天|又|还想|想问|想聊|看到|看见|拍到|看了|听到|听了|"
+    r"玩了|遇到|一只|一下|怎么办|怎么样|怎么|觉得|想|要不要|能不能|会不会|可以|能|会|吗|嘛|么|呀|呢|啦"
+)
+COMMON_TOPICS = {"你好", "谢谢", "晚安", "早安", "早上好", "晚上好", "好啊", "好的", "为什么", "不知道",
+                 "吃饭", "睡觉", "工作", "休息", "出去玩", "喜欢", "东西", "视频", "音乐", "这个", "那个"}
+QUESTION_END = re.compile(r"[吗嘛么？?]\s*$")
+MEMORY_CLAUSE = re.compile(r"[^，,。！？!?；;\n]+[？?]?")
 
 
 @dataclass(frozen=True)
@@ -97,6 +105,38 @@ def recall_query(message, *, today=None):
         phrases = tuple(dict.fromkeys(word for word in (*names, *words) if len(word) >= 2))
         return RecallQuery(phrases, media.lastgroup if media else "", date_range(when[0], today or date.today()) if when else None)
     return None
+
+
+def related_query(message):
+    """Find anchors in what was just said, without inheriting the previous topic."""
+    message = normalized(plain(message))
+    named = [next(group for group in match.groups() if group) for match in QUOTED.finditer(message)]
+    unquoted = QUOTED.sub(" ", message)
+    clean = RELATED_FILLER.sub(" ", FILLER.sub(" ", unquoted))
+    words = [*named, *(word.strip(EDGE_WORDS) for word in WORDS.findall(clean))]
+    phrases = tuple(dict.fromkeys(
+        word for word in words if 2 <= len(word) <= 32 and word not in COMMON_TOPICS
+    ))[:12]
+    return RecallQuery(phrases) if phrases else None
+
+
+def related_excerpt(row, message, phrases):
+    """An incidental memory needs a direct match, not just overlapping bigrams."""
+    title = normalized(plain(row["title"]))
+    named = len(title) >= 2 and title not in COMMON_TOPICS and title in phrases
+    clauses = MEMORY_CLAUSE.findall(plain(message))
+    statements = [(clause, normalized(clause)) for clause in clauses if not QUESTION_END.search(clause)]
+    matches = [(len(phrase), clause, phrase) for clause, folded in statements for phrase in phrases if phrase in folded]
+    if not (named or matches):
+        return None
+    strength, clause, phrase = max(matches, key=lambda match: match[0], default=(0, "", ""))
+    memory = {"kind": row["kind"]}
+    if row["title"]:
+        memory["title"] = excerpt(row["title"], (title,), limit=80)
+    if clause:
+        memory["user_message"] = excerpt(clause.strip(), (phrase,), limit=110)
+    # A bare title can identify a shared work, but does not support recounting a scene.
+    return (int(named), strength), memory
 
 
 def excerpt(text, words, limit=150):
@@ -169,7 +209,7 @@ class FamilyRecall:
             self.db.execute("UPDATE family_recall_progress SET done_through=MAX(done_through,?)", (through,))
         return through == last
 
-    def search(self, query, current_id):
+    def search(self, query, current_id, *, related=False):
         keywords = tuple(dict.fromkeys(token for phrase in query.phrases for token in terms(phrase)))[:32]
         filters = ["s.id<>?"]
         params = [current_id]
@@ -208,6 +248,14 @@ class FamilyRecall:
         ranked = []
         for row in rows:
             message = row["message"] if recall_query(row["message"]) is None else ""
+            stamp = row["turn_created"] if row["turn_created"] is not None else row["created"]
+            date_key = "thread_date" if row["position"] and row["turn_created"] is None else "date"
+            if related:
+                if match := related_excerpt(row, message, query.phrases):
+                    score, memory = match
+                    memory[date_key] = datetime.fromtimestamp(stamp).date().isoformat()
+                    ranked.append((score, row["id"], memory))
+                continue
             subtitle = row["evidence"] if row["position"] == 0 else ""
             fields = (row["title"], row["artist"], message, subtitle)
             folded = tuple(normalized(plain(field)) for field in fields)
@@ -218,8 +266,6 @@ class FamilyRecall:
             # A question alone is not evidence of an earlier share.
             if not any(fields):
                 continue
-            stamp = row["turn_created"] if row["turn_created"] is not None else row["created"]
-            date_key = "thread_date" if row["position"] and row["turn_created"] is None else "date"
             memory = {"kind": row["kind"], date_key: datetime.fromtimestamp(stamp).date().isoformat()}
             wanted = (*exact, *keywords)
             for name, source in zip(("title", "artist", "user_message", "subtitle"), fields):
@@ -228,6 +274,15 @@ class FamilyRecall:
             title_match = sum(phrase == field for phrase in exact for field in folded[:2])
             score = (title_match, sum(len(phrase) for phrase in exact), row["matches"], stamp)
             ranked.append((score, row["id"], memory))
+
+        if related:
+            if not ranked:
+                return []
+            best = max(score for score, _, _ in ranked)
+            # If the same mention points equally well to different topics, stay with the current turn.
+            if len({share_id for score, share_id, _ in ranked if score == best}) > 1:
+                return []
+            return [next(memory for score, _, memory in ranked if score == best)]
 
         hits = {}
         for _, share_id, memory in sorted(ranked, key=lambda hit: hit[0], reverse=True):

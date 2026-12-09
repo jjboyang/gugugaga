@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 from pet.exploration_ui import Toggle, add_card, button, card_list, character, label, surface, themed_layout
 from pet.exploration_video import VIDEO_TIMEOUT, playback_url, timestamp_text
 from pet.family_chat import FamilyChatClient, HISTORY_TURNS, build_prompt, local_recall_reply, local_reply
-from pet.family_recall import recall_query
+from pet.family_recall import recall_query, related_query
 from pet.family_share_memory import ShareReading
 from pet.family_shares import LINK, classify_link, parse_shared_message, read_shared_media
 
@@ -598,16 +598,24 @@ class FamilyShareController(QObject):
                     continue
                 latest = turns[-1]["text"] if position else (
                     row["text"] if row["kind"] == "text" else row["note"] or "（分享了这个作品）")
+                agent = self.chat_agent()
+                secret = self.read_key(agent) if agent else None
+                explicit = recall_query(latest)
+                related = related_query(latest) if not explicit and secret and (position or row["kind"] == "text") else None
+                query = explicit or related
                 memories = None
-                if query := recall_query(latest):
+                related_memory = None
+                if query:
                     if (query.phrases or query.days) and not self.memory.recall.backfill():
                         self.reply_queue.appendleft(ticket)
                         self.recall_timer.start()
                         return
-                    memories = self.memory.recall.search(query, share_id)
+                    hits = self.memory.recall.search(query, share_id, related=related is not None)
+                    if explicit:
+                        memories = hits
+                    elif hits:
+                        related_memory = hits[0]
                 fallback = local_reply(row, latest, position) if memories is None else local_recall_reply(memories)
-                agent = self.chat_agent()
-                secret = self.read_key(agent) if agent else None
                 if not secret:
                     if fallback:
                         self.memory.finish_turn(share_id, position, fallback)
@@ -615,7 +623,7 @@ class FamilyShareController(QObject):
                 opening = (self.memory.root_reply(share_id) or row["reply"]) if position else ""
                 history = turns[:-1]
                 self.replying = ticket
-                self._request_reply(ticket, row, latest, history, opening, agent, secret, fallback, memories)
+                self._request_reply(ticket, row, latest, history, opening, agent, secret, fallback, memories, related_memory)
             except sqlite3.Error:
                 self.panel.show_error(SHARE_ERROR)
 
@@ -624,14 +632,17 @@ class FamilyShareController(QObject):
         if not self.recall_timer.isActive():
             self._refresh()
 
-    def _request_reply(self, ticket, row, latest, history, opening, agent, secret, fallback, memories, *, with_frame=True):
-        context, frame = build_prompt(row, latest, history, opening, with_frame=with_frame, memories=memories)
+    def _request_reply(self, ticket, row, latest, history, opening, agent, secret, fallback, memories, related_memory,
+                       *, with_frame=True):
+        context, frame = build_prompt(row, latest, history, opening, with_frame=with_frame, memories=memories,
+                                      related_memory=related_memory)
 
         def finished(output, retry_without_frame):
             if self.memory is None or self.replying != ticket:
                 return
             if retry_without_frame and frame:
-                self._request_reply(ticket, row, latest, history, opening, agent, secret, fallback, memories, with_frame=False)
+                self._request_reply(ticket, row, latest, history, opening, agent, secret, fallback, memories,
+                                    related_memory, with_frame=False)
                 return
             self.replying = None
             try:
