@@ -5,6 +5,7 @@ from collections import deque
 from dataclasses import dataclass
 from io import BytesIO
 import json
+import re
 from typing import Callable
 
 from PIL import Image, ImageChops, ImageStat
@@ -73,6 +74,36 @@ def method_description(encoded_steps):
 def available_results():
     intermediate_types = {tool.input for tool in TOOLS.values()}
     return {tool.output: tool.label for tool in TOOLS.values() if tool.output not in intermediate_types}
+
+
+EFFECT_ALIASES = {
+    "gif": "motion",
+    "动图": "motion",
+    "短动图": "motion",
+    "动态片段": "motion",
+    "连续动作": "motion",
+    "动作过程": "motion",
+    "先后顺序": "motion",
+    "先后变化": "motion",
+    "前后对照": "comparison",
+    "前后对比": "comparison",
+    "并排对比": "comparison",
+    "对照图": "comparison",
+}
+STILL_IMAGE = re.compile(r"(?:单张|一张|静态)(?:的)?(?:图(?:片)?|截图|画面)|单帧")
+ACTION_ORDER = re.compile(r"先后|动作顺序|连续动作|连贯动作|动作过程")
+
+
+def resolve_effect(effect, gap):
+    """Map a described viewing need to an existing output when the match is clear."""
+    code = effect.strip(" 。.!！`").casefold()
+    if code in available_results():
+        return code
+    if code in EFFECT_ALIASES:
+        return EFFECT_ALIASES[code]
+    if STILL_IMAGE.search(gap) and ACTION_ORDER.search(gap):
+        return "motion"
+    return effect
 
 
 def plan(effect, saved=(), *, source="video_moment"):
@@ -155,18 +186,27 @@ class MethodNotebook:
             CREATE INDEX IF NOT EXISTS trials_by_state ON exploration_trials(state, outing_id);
         ''')
 
-        with db:
-            for effect in available_results():
-                if plan(effect):
-                    db.execute("""UPDATE exploration_trials SET state='ready' WHERE state='unsupported'
-                        AND anchor_ms IS NOT NULL AND effect=?""", (effect,))
+        self._match_pending_needs()
+
+    def _match_pending_needs(self):
+        pending = self.db.execute("""SELECT outing_id, gap, effect, anchor_ms FROM exploration_trials
+            WHERE state='unsupported'""").fetchall()
+        with self.db:
+            for row in pending:
+                effect = resolve_effect(row["effect"], row["gap"])
+                ready = row["anchor_ms"] is not None and bool(plan(effect))
+                if ready or effect != row["effect"]:
+                    self.db.execute("""UPDATE exploration_trials SET effect=?, state=?
+                        WHERE outing_id=? AND state='unsupported'""",
+                        (effect, 'ready' if ready else 'unsupported', row["outing_id"]))
 
     def remember_need(self, outing_id, need, agent_id, domain, automatic):
-        can_attempt = need.anchor_ms is not None and need.effect in available_results()
+        effect = resolve_effect(need.effect, need.gap)
+        can_attempt = need.anchor_ms is not None and bool(plan(effect))
         state = 'ready' if can_attempt else 'unsupported'
         self.db.execute('''INSERT OR IGNORE INTO exploration_trials
             (outing_id, purpose, gap, effect, anchor_ms, state, agent_id, domain, automatic) VALUES (?,?,?,?,?,?,?,?,?)''',
-            (outing_id, need.purpose, need.gap, need.effect, need.anchor_ms, state, agent_id, domain, automatic))
+            (outing_id, need.purpose, need.gap, effect, need.anchor_ms, state, agent_id, domain, automatic))
 
     def claim(self, now, ffmpeg):
         if not self.db.execute("""SELECT 1 FROM exploration_trials
@@ -223,7 +263,8 @@ class MethodNotebook:
             JOIN exploration_trials t ON t.outing_id=m.learned_on ORDER BY learned_on''').fetchall()
 
     def recent_needs(self):
-        return self.db.execute("SELECT purpose, gap, state FROM exploration_trials WHERE state!='done' ORDER BY outing_id DESC LIMIT 3").fetchall()
+        return self.db.execute("""SELECT purpose, gap, state, effect, anchor_ms FROM exploration_trials
+            WHERE state!='done' ORDER BY outing_id DESC LIMIT 3""").fetchall()
 
     def waiting(self, *, unprompted=False):
         return self.db.execute('''SELECT t.outing_id, t.purpose FROM exploration_trials t

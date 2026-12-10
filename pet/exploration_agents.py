@@ -281,8 +281,8 @@ def build_website_reaction(connection, activity, results, links, pictures=(), ti
         instructions += """
 可选 share_need：只有你特别想让家人看到某个具体细节，但现有材料或表达方式讲不清时才填写。
 先用自己的话写 purpose（你想让家人看到什么）和 gap（现有表达具体缺什么）。
-effect 写需要达到的效果：一定要看见随时间发生的动作变化用 motion，必须同时对照前后状态用 comparison，
-其他效果用你自己的短语描述。无论你会不会做，都可以记下这个需要。不要推荐软件或编造已经会的能力。
+effect 是程序读取的值：单张图讲不清动作的先后顺序，填 "motion"；想把两个时刻放在一起对照，填 "comparison"。
+需要这两类效果时直接填英文值，具体想法写在 purpose 和 gap。其他效果用你自己的短语描述。无论你会不会做，都可以记下这个需要。不要推荐软件或编造已经会的能力。
 视频的 anchor 填直接支持这个需要的 video_choice 编号，文章则在 passage 引用支撑它的原文。
 普通分享、单张图就够、依据不足时留空。不要为了学本领硬找理由。"""
     if evidence:

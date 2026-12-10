@@ -293,8 +293,9 @@ class AgentHandler(BaseHTTPRequestHandler):
                                             "title": "第二段观察", "snippet": "另一段真实画面。"}]},
             "/motion-need": {"choices": [{"message": {"content": json.dumps({
                 "choice": 1, "reaction": "我想把这个变化给你看。", "video_choice": 1,
-                "share_need": {"purpose": "想给你看看这几秒怎么变的", "gap": "一张图看不出变化",
-                               "effect": "motion", "anchor": 1},
+                "share_need": {"purpose": "想让家人看看小鸟叼苔藓压实窝的样子",
+                               "gap": "单张图看不出它叼回来和压实之间的先后变化",
+                               "effect": "让动作按实际发生的顺序呈现", "anchor": 1},
             })}}]},
             "/deepseek-linked-page": LINKED_DOCUMENT,
             "/deepseek-chat": BILIBILI_REACTION,

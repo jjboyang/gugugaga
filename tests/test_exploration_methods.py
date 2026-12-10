@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
+from contextlib import closing
 from unittest.mock import patch
 
 from PIL import Image
@@ -78,6 +79,38 @@ class ExplorationMethodTests(unittest.TestCase):
             self.assertIsNone(reopened.methods.claim(now.timestamp() + 60, True))
             self.assertIsNone(reopened.methods.waiting())
             self.assertEqual(reopened.latest_unshared()["id"], i)
+
+    def test_reopening_recovers_old_motion_need_only_when_video_evidence_exists(self):
+        purpose = "想让家人看看小鸟叼苔藓压实窝的样子"
+        gap = "单张图看不出它叼回来和压实之间的先后变化"
+        old_effect = "让动作按实际发生的顺序呈现"
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "diary.sqlite"
+            now = datetime.now()
+            with closing(ExplorationDiary(path)) as diary:
+                diary.save_connection(AGENT)
+                for anchor in (1200, None):
+                    outing = diary.reserve(AGENT, Activity("小鸟", "video", "小鸟"),
+                                           now.timestamp(), now.date().isoformat(), 3)
+                    video = anchor is not None
+                    discovery = Discovery("小鸟", VIDEO if video else "https://example.org/birds",
+                                          "subtitle" if video else "article", gap, purpose,
+                                          share_need=ShareNeed(purpose, gap, old_effect, anchor))
+                    diary.finish(outing, discovery, method_agent=AGENT.id, method_domain="bilibili.com")
+                # Reproduce how the previous version stored the two discoveries.
+                with diary.db:
+                    diary.db.execute("UPDATE exploration_trials SET effect=?, state='unsupported'", (old_effect,))
+
+            with closing(ExplorationDiary(path)) as diary:
+                missing_video, ready = diary.methods.recent_needs()
+                self.assertIsNone(missing_video["anchor_ms"])
+                self.assertEqual((missing_video["state"], missing_video["effect"]), ("unsupported", "motion"))
+                self.assertEqual((ready["state"], ready["effect"], ready["anchor_ms"]), ("ready", "motion", 1200))
+                trial, steps, _ = diary.methods.claim(now.timestamp(), True)
+                self.assertEqual(trial["url"], VIDEO)
+                self.assertEqual(steps, ("sample_frames", "loop_frames"))
+                self.assertIsNone(diary.methods.claim(now.timestamp(), True))
+                self.assertFalse(diary.methods.learned())
 
     def test_retry_cannot_promote_a_stale_trial_or_use_a_removed_site(self):
         with TemporaryDirectory() as folder:

@@ -18,7 +18,7 @@ from pet.exploration import (
     ExplorationSettings, MAX_DAILY_EXPLORATIONS, OPENAI_ENDPOINT, public_url, read_url, website_domain,
 )
 from pet.exploration_growth import INSTALL_FFMPEG, PUBLIC_SOURCES, PUBLIC_TRANSCRIPTION, SHARE_LEARN_DAYS
-from pet.exploration_methods import method_description
+from pet.exploration_methods import available_results, method_description
 from pet.memory_movie import MemoryMovie
 from pet.exploration_ui import (
     ConnectorPicker, Toggle, add_card, button, card_list, character, header, label, surface, themed_layout,
@@ -608,7 +608,14 @@ class GrowthPanel(QDialog):
         self.learned_methods.setVisible(bool(methods))
         states = {"ready": "准备试做", "running": "正在试做", "waiting": "缺少 FFmpeg",
                   "unsupported": "暂时没有合适的工具", "failed": "试做未通过", "paused": "先放下"}
-        self.practice_status.setText("\n".join(f"{states[row['state']]} · {row['purpose']}" for row in needs))
+        supported = available_results()
+        lines = []
+        for row in needs:
+            status = states[row["state"]]
+            if row["state"] == "unsupported" and row["anchor_ms"] is None and row["effect"] in supported:
+                status = "还没找到对应的视频片段"
+            lines.append(f"{status} · {row['purpose']}")
+        self.practice_status.setText("\n".join(lines))
         self.practice_status.setToolTip("\n".join(row["gap"] for row in needs))
         self.practice_status.setVisible(bool(needs))
         self.trial_id = waiting_trial["outing_id"] if waiting_trial else None
