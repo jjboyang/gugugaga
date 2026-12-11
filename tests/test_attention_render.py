@@ -136,6 +136,27 @@ class AttentionRenderingTests(unittest.TestCase):
                     if (point.y() == 384 and point.x() == other) or point.y() <= 320:
                         self.assertEqual(moved[index], resting[index])
 
+    def test_dance_shows_both_fists_above_the_headband_without_waist_duplicates(self):
+        pose = RigPose(idle_action="dance", dance_blend=1, dance_arms=(1, 1))
+        resting = self.renderer.render(pose).toImage()
+        raised = self.renderer.render(replace(pose, dance_reach=1)).toImage()
+
+        def skin_pixels(image, left, top, right, bottom):
+            count = 0
+            for y in range(top, bottom):
+                for x in range(left, right):
+                    color = image.pixelColor(x, y)
+                    if (color.alpha() > 220 and color.red() > 190
+                            and color.red() - color.green() > 12 and color.green() - color.blue() > 8):
+                        count += 1
+            return count
+
+        for bounds in ((80, 64, 135, 99), (375, 59, 430, 98)):
+            self.assertEqual(skin_pixels(resting, *bounds), 0)
+            self.assertGreater(skin_pixels(raised, *bounds), 180)
+        for bounds in ((180, 362, 222, 402), (296, 362, 340, 405)):
+            self.assertLess(skin_pixels(raised, *bounds), skin_pixels(resting, *bounds) * 0.15)
+
     def test_dance_side_steps_keep_the_shoe_mesh_from_folding(self):
         motion = RigMotion(seed=137)
         duration = IdleBehavior.DANCE_SECONDS

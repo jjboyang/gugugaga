@@ -22,6 +22,7 @@ from pet.rig_mesh import OriginalMeshRenderer
 from pet.companion import CallWalk, FaceReaction
 from pet.idle_behavior import IdleBehavior, IdleCue
 from pet.attention_renderer import AttentionRenderer
+from pet.dance_arms import DanceArms
 from pet.pomodoro_renderer import PomodoroRenderer
 from pet.social_gestures import SocialGestures
 
@@ -120,6 +121,7 @@ class RigRenderer(OriginalMeshRenderer):
         self._load_angry_expression()
         self.attention = AttentionRenderer(self._frame, asset_dir, self.manifest)
         self._prepare_walk_artwork()
+        self._dance_arms = DanceArms(self._standing_walk, self.attention.hop_frame)
         self._prepare_cover_artwork()
 
     def _fit_pickup(self, source):
@@ -381,8 +383,9 @@ class RigRenderer(OriginalMeshRenderer):
         awake = self.base_pixmap
         if standing > 0:
             awake = self._standing_walk if standing >= 1 else self._walk_texture(standing, standing_opacity=standing_opacity)
+        reaching = dance > 0 and pose.dance_reach > 0
         if blink < 0.0001 and book < 0.0001 and angry < 0.0001 and not (pose.cover_hands or pose.cheer_lift):
-            return awake
+            return self._dance_arms.texture(awake, pose) if reaching else awake
         result = QPixmap(awake)
         painter = QPainter(result)
         if angry >= 0.0001:
@@ -418,7 +421,7 @@ class RigRenderer(OriginalMeshRenderer):
         if pose.cover_hands:
             self._draw_cover(painter, pose)
         painter.end()
-        return result
+        return self._dance_arms.texture(result, pose) if reaching else result
 
     def _texture_for_pose(self, pose):
         sleeping = max(0.0, min(1.0, getattr(pose, "sleep_blend", 0.0)))

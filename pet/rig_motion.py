@@ -49,6 +49,7 @@ class RigPose:
     walk_blend: float = 0.0
     dance_blend: float = 0.0
     dance_arms: tuple[float, float] = (0.0, 0.0)
+    dance_reach: float = 0.0
     knock_blend: float = 0.0
     hop_blend: float = 0.0
     knock_impact: float = 0.0
@@ -57,6 +58,10 @@ class RigPose:
     @property
     def standing_blend(self):
         return max(self.walk_blend, self.dance_blend)
+
+    @property
+    def dance_reach_blend(self):
+        return _smoothstep(self.dance_reach / 0.08)
 
 
 _BONES = (
@@ -104,7 +109,7 @@ def _smoothstep(value):
 
 
 def _dance_pose(pose, motion):
-    """Stand, mark four small steps, swing the arms, then settle into idle."""
+    """Step sideways, reach overhead on the accent, then settle into idle."""
     progress = pose.action_progress
     pose.dance_blend = _smoothstep(progress / 0.13) * _smoothstep((1 - progress) / 0.15)
     beat_count = len(_DANCE_BEATS) - 1
@@ -124,6 +129,8 @@ def _dance_pose(pose, motion):
         (a + (b - a) * transfer) * motion for a, b in zip(start[2:], finish[2:])
     )
     pose.dance_arms = left_arm, right_arm
+    reach = _smoothstep((progress - 0.47) / 0.145) * _smoothstep((0.83 - progress) / 0.15)
+    pose.dance_reach = reach * (0.60 if motion < 1 else 1.0)
     body, head = pose.nodes["body"], pose.nodes["head"]
     body.dx += hip
     body.angle += lean

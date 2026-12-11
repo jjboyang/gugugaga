@@ -82,6 +82,13 @@ class IdleActionMotionTests(unittest.TestCase):
                 self.assertGreater(max(arm_leads), 0.4 * strength)
                 self.assertLess(min(arm_leads), -0.45 * strength)
                 self.assertEqual(poses[-1].dance_arms, (0, 0))
+                reach = [pose.dance_reach for pose in poses]
+                self.assertEqual((reach[0], reach[-1]), (0, 0))
+                peak = 0.60 if reduced else 1.0
+                self.assertAlmostEqual(max(reach), peak)
+                accents = runs_above(reach, peak * 0.96)
+                self.assertEqual(len(accents), 1)
+                self.assertGreater(len(accents[0]), 30)
 
     def test_work_sleep_and_drag_immediately_suppress_idle_gestures(self):
         for phase in ("reading", "writing", "thinking", "executing", "question", "done", "angry", "dragged", "sleep"):
