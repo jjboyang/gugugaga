@@ -47,10 +47,16 @@ class RigPose:
     action_progress: float = field(default=0.0, compare=False)
     walk_heading: float = field(default=0.0, compare=False)
     walk_blend: float = 0.0
+    dance_blend: float = 0.0
+    dance_arms: tuple[float, float] = (0.0, 0.0)
     knock_blend: float = 0.0
     hop_blend: float = 0.0
     knock_impact: float = 0.0
     anger_action: float = 0.0
+
+    @property
+    def standing_blend(self):
+        return max(self.walk_blend, self.dance_blend)
 
 
 _BONES = (
@@ -70,7 +76,22 @@ _FACE_DEFAULTS = {
     "knock_blend": 0.0, "hop_blend": 0.0,
     "knock_impact": 0.0, "anger_action": 0.0,
 }
-_IDLE_ACTIONS = frozenset(("walk", "knock", "hop", "wave"))
+_IDLE_ACTIONS = frozenset(("walk", "knock", "hop", "wave", "dance"))
+
+# End of each beat on the standing rig. Each beat moves at most one shoe,
+# letting the other carry her weight while the shoulders and arms respond.
+# Left shoe X, right shoe X, hip X, lean degrees, turn, left arm, right arm.
+_DANCE_BEATS = (
+    (  0,   0,   0,  0,  0.0, 0.0, 0.0),
+    (-23,   0, -17, -4, -0.3, 0.25, 0.05),
+    (-23, -13, -24,  2, -0.4, 0.05, 0.32),
+    (-23,  22,  16,  5,  0.5, 0.36, 0.10),
+    (  7,  22,  26, -3,  1.0, 0.25, 0.48),
+    (-25,  22, -20, -9, -0.5, 1.00, 0.55),
+    (-25,  26,  21,  9,  0.5, 0.48, 1.00),
+    (  0,  26, -11, -6, -0.3, 0.85, 0.45),
+    (  0,   0,   0,  0,  0.0, 0.0, 0.0),
+)
 
 
 def _clamp(value, low, high):
@@ -80,6 +101,40 @@ def _clamp(value, low, high):
 def _smoothstep(value):
     value = _clamp(value, 0.0, 1.0)
     return value * value * (3.0 - 2.0 * value)
+
+
+def _dance_pose(pose, motion):
+    """Stand, mark four small steps, swing the arms, then settle into idle."""
+    progress = pose.action_progress
+    pose.dance_blend = _smoothstep(progress / 0.13) * _smoothstep((1 - progress) / 0.15)
+    beat_count = len(_DANCE_BEATS) - 1
+    beats = _clamp((progress - 0.13) / 0.72, 0, 1) * beat_count
+    index = min(int(beats), beat_count - 1)
+    fraction = beats - index
+    start, finish = _DANCE_BEATS[index:index + 2]
+    transfer = _smoothstep(fraction)
+    step = _smoothstep((fraction - 0.03) / 0.78)
+    lift = math.sin(math.pi * step) * (12 if index < 4 else 17) * motion
+    for offset, side in enumerate(("left", "right")):
+        leg = pose.nodes[f"leg_{side}"]
+        leg.dx = (start[offset] + (finish[offset] - start[offset]) * step) * motion
+        if start[offset] != finish[offset]:
+            leg.dy -= lift
+    hip, lean, turn, left_arm, right_arm = (
+        (a + (b - a) * transfer) * motion for a, b in zip(start[2:], finish[2:])
+    )
+    pose.dance_arms = left_arm, right_arm
+    body, head = pose.nodes["body"], pose.nodes["head"]
+    body.dx += hip
+    body.angle += lean
+    body.dy += 0.22 * lift
+    head.dx += 12 * turn
+    head.angle -= 0.43 * lean
+    pose.gaze_x = 0.32 * turn
+    for side in ("left", "right"):
+        pose.nodes[f"hair_{side}"].angle -= (finish[3] - start[3]) * transfer * (1 - transfer) * 0.85 * motion
+    smile = _smoothstep((progress - 0.80) / 0.06) * _smoothstep((0.96 - progress) / 0.07)
+    pose.eye_open = min(pose.eye_open, 1.0 - smile)
 
 
 def seated_cheer(pose, progress, motion=1.0):
@@ -566,4 +621,6 @@ class RigMotion:
             seated_cheer(result, progress, 0.2 if self.reduced_motion else 1.0)
         if action == "walk":
             self._apply_walk(result, walk_cue, duration)
+        elif action == "dance":
+            _dance_pose(result, 0.35 if self.reduced_motion else 1.0)
         return result

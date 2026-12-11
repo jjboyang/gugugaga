@@ -256,8 +256,8 @@ class OriginalMeshRenderer:
                 y += mapped_y * weight
             vertices.append(QPointF(x, y))
         idle_action = pose.idle_action if pose is not None and pose.phase == "idle" else ""
-        if idle_action == "walk" and pose.walk_blend:
-            self._skin_walk(vertices, pose)
+        if idle_action in {"walk", "dance"} and pose.standing_blend:
+            self._skin_standing(vertices, pose)
         if idle_action == "wave":
             # The atlas's raised hand lies above the standing shoulder weights.
             swing = pose.nodes.get("arm_right", NodePose()).angle * pose.hop_blend
@@ -294,18 +294,25 @@ class OriginalMeshRenderer:
             vertices = [QPointF(point.x() + dx, point.y() + dy) for point in vertices]
         return vertices
 
-    def _skin_walk(self, vertices, pose):
+    def _skin_standing(self, vertices, pose):
         # Weight the standing shoes around their soles. Here the legs supply
         # their own position so that the torso's bob cannot lift a planted foot.
         left_foot = pose.nodes.get("leg_left", NodePose())
         right_foot = pose.nodes.get("leg_right", NodePose())
         left_arm = pose.nodes.get("arm_left", NodePose())
         right_arm = pose.nodes.get("arm_right", NodePose())
+        standing = pose.standing_blend
+        dancing = pose.dance_blend > 0
+        # Side steps need the full width of each shoe to follow the foot.
+        # Spread the weight up the leg so the knee can bend during the lift.
+        ground_top, outer_edge, shoe_edge = (416, 80, 170) if dancing else (439, 155, 194)
+        right_shoe_edge, right_outer_edge = (342, 432) if dancing else (317, 356)
         for source, point in zip(self.vertices, vertices):
             x, y = source.x(), source.y()
-            ground = _smooth(439, 471, y) * pose.walk_blend
-            left = ground * (1 - _smooth(234, 274, x)) * _smooth(155, 194, x)
-            right = ground * _smooth(234, 274, x) * (1 - _smooth(317, 356, x))
+            ground = _smooth(ground_top, 471, y) * standing
+            right_share = _smooth(234, 274, x)
+            left = ground * (1 - right_share) * _smooth(outer_edge, shoe_edge, x)
+            right = ground * right_share * (1 - _smooth(right_shoe_edge, right_outer_edge, x))
             arm_left = _gaussian(x, y, 202, 381, 20, 16) * pose.walk_blend
             arm_right = _gaussian(x, y, 321, 382, 20, 16) * pose.walk_blend
             gaze = _gaussian(x, y, 256, 295, 89, 41) * (1 - _smooth(324, 346, y))

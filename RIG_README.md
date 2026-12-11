@@ -39,6 +39,7 @@ Windows 也可沿用 `scripts/windows/start-pet.cmd`。默认启动大肥鱼，�
 - 敲敲屏幕：朝前轻敲几下，配合短暂的接触涟漪。
 - 坐着乐：先眯眼、耸肩举手，再轻晃两下脚尖。接上暗号或完成任务时也会这样笑。
 - 偷吃白米饭：偶尔会左右张望、端碗扒饭、藏碗嚼两下。端着碗时点击，她会愣一下把碗收起来。
+- 跳舞：原地起身踩几拍小碎步，小幅侧转后左右抬手摆肩，再笑着坐回去。每次约 5.2 秒。
 
 点击、拖拽、切换角色、打开菜单或收到工作状态时会打断小动作。走动被打断后停在当前位置，避免点击时突然跳回旧起点。睡觉、提问、阅读、书写、执行或生气时不随机播放待机动作。
 
@@ -50,7 +51,7 @@ Windows 也可沿用 `scripts/windows/start-pet.cmd`。默认启动大肥鱼，�
 python scripts/preview-rig.py
 ```
 
-预览窗口可切换 11 种状态和走动、敲屏幕、坐着乐 3 种待机动作，可暂停、重置、减小动作幅度，并点击角色查看回弹。拖动状态会模拟摇摆，待机动作以 4.8 秒循环；重置会回到本轮动作的开头。预览器不连接 IPC，不更改真实桌宠位置，也不读写用户桌宠配置。
+预览窗口可切换 11 种状态和走动、敲屏幕、坐着乐、跳舞 4 种待机动作，可暂停、重置、减小动作幅度，并点击角色查看回弹。拖动状态会模拟摇摆，待机动作循环播放，重置会回到本轮动作的开头。预览器不连接 IPC，不更改真实桌宠位置，也不读写用户桌宠配置。
 
 预览窗口与 PNG 导出仅展示走路步态；实际运行桌宠时才会在附近左右移动。`--action` 仅可与 `--phase idle` 搭配，省略 `--phase` 时默认即为 `idle`。
 
@@ -64,10 +65,11 @@ python scripts/preview-rig.py --export-dir preview/done --phase done --seconds 4
 python scripts/preview-rig.py --export-dir preview/walk --action walk --seconds 5 --fps 30
 python scripts/preview-rig.py --export-dir preview/knock --action knock --seconds 5 --fps 30
 python scripts/preview-rig.py --export-dir preview/hop --action hop --seconds 5 --fps 30
+python scripts/preview-rig.py --export-dir preview/dance --action dance --fps 30
 python scripts/preview-rig.py --export-dir preview/angry --phase angry --seconds 4 --fps 30
 ```
 
-每次导出所选状态或动作的 `frame_0000.png` 等文件和包含全部 14 种预览项目的 `contact-sheet.png`，默认 120 帧，自动使用 Qt 无窗口模式。动作会在 `--seconds` 指定的时长内播放一轮。重复使用同一输出目录会替换其中旧的 `frame_XXXX.png`，建议每个状态或动作使用独立目录。
+每次导出所选状态或动作的 `frame_0000.png` 等文件和包含全部 15 个预览项目的 `contact-sheet.png`，自动使用 Qt 无窗口模式。动作会在 `--seconds` 指定的时长内播放一轮，默认 4 秒，跳舞默认 5.2 秒。重复使用同一输出目录会替换其中旧的 `frame_XXXX.png`，建议每个状态或动作使用独立目录。
 
 ## 调整动画
 

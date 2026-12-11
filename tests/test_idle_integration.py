@@ -146,6 +146,32 @@ class IdleIntegrationTests(unittest.TestCase):
             self.assertLessEqual(abs(self.window.x() - origin.x()), 80)
         self.assertEqual(self.window.pos(), origin)
 
+    def test_idle_dance_stays_in_place_and_yields_to_desktop_interactions(self):
+        origin = self.window.pos()
+        cue = self.rig.idle_behavior.force_action("dance")
+        self.paint(3.1)
+        self.assertEqual(self.last_pose.idle_action, "dance")
+        self.assertEqual(self.last_pose.dance_blend, 1.0)
+        self.assertGreater(max(self.last_pose.dance_arms), 0.8)
+        self.assertEqual(self.window.pos(), origin)
+        self.paint(cue.duration - 3.1)
+        self.assertEqual(self.last_pose.dance_blend, 0.0)
+        self.paint(0.1)
+        self.assertEqual(self.last_pose.idle_action, "")
+        self.assertEqual(self.window.pos(), origin)
+
+        self.rig.idle_behavior.force_action("dance")
+        self.paint(3.1)
+        point = self.window.mapToGlobal(self.window.rect().center())
+        self.mouse(QEvent.MouseButtonPress, point)
+        self.paint(0.0)
+        self.assertEqual(self.last_pose.idle_action, "")
+        self.assertEqual(self.last_pose.dance_blend, 0.0)
+        self.mouse(QEvent.MouseMove, point + QPoint(35, -15))
+        self.paint(0.1)
+        self.assertEqual(self.last_pose.phase, "dragged")
+        self.mouse(QEvent.MouseButtonRelease, point + QPoint(35, -15))
+
     def test_mouse_press_stops_walking_without_snapping_back(self):
         old_origin = self.start_walk()
         caught = self.window.pos()

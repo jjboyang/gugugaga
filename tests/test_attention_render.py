@@ -27,7 +27,7 @@ class AttentionRenderingTests(unittest.TestCase):
     def test_gesture_artwork_is_visible_without_replacing_normal_idle(self):
         renderer = self.renderer
         self.assertEqual(renderer.render(RigPose()).toImage(), renderer.base_pixmap.toImage())
-        for action in ("walk", "knock", "hop", "wave"):
+        for action in ("walk", "knock", "hop", "wave", "dance"):
             pose = RigPose(idle_action=action, action_elapsed=1)
             field = {"wave": "hop_blend", "hop": "cheer_lift"}.get(action, action + "_blend")
             setattr(pose, field, 1)
@@ -119,6 +119,18 @@ class AttentionRenderingTests(unittest.TestCase):
             # Includes the hair tuft, headdress, eyes, mouth and chin.
             self.assertEqual(texture.copy(0, 0, 512, 374 - rise), base.copy(0, rise, 512, 374 - rise))
         self.assertEqual(texture.copy(0, 360, 512, 152), standing.copy(0, 360, 512, 152))
+
+    def test_dance_side_steps_keep_the_shoe_mesh_from_folding(self):
+        motion = RigMotion(seed=137)
+        duration = IdleBehavior.DANCE_SECONDS
+        for frame in range(round(duration * 30) + 1):
+            elapsed = frame / 30
+            pose = motion.step(1 / 30, "idle", idle_action="dance", action_elapsed=elapsed, action_duration=duration)
+            vertices = self.renderer.deformed_vertices(pose)
+            for triangle in self.renderer.triangles:
+                a, b, c = (vertices[index] for index in triangle)
+                cross = (b.x() - a.x()) * (c.y() - a.y()) - (b.y() - a.y()) * (c.x() - a.x())
+                self.assertGreater(cross, 0, (elapsed, triangle))
 
 
 if __name__ == "__main__":

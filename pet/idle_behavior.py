@@ -39,7 +39,9 @@ class IdleBehavior:
     is treated as application suspension and starts a fresh quiet interval.
     """
 
-    ACTIONS = ("walk", "knock", "hop", "rice")
+    ACTION_WEIGHTS = {"walk": 6, "knock": 6, "hop": 6, "rice": 1, "dance": 4}
+    ACTIONS = tuple(ACTION_WEIGHTS)
+    DANCE_SECONDS = 5.2
     WALK_RADIUS_PX = 80.0
     WALK_STEP_PX = 13.0
     TURN_SECONDS = 0.52
@@ -97,7 +99,10 @@ class IdleBehavior:
         self._last_action = action
         self._elapsed = 0.0
         self._walk_legs = []
-        self._duration = self._random.uniform(10.4, 11.6) if action == "walk" else self._random.uniform(4.0, 6.0)
+        if action == "dance":
+            self._duration = self.DANCE_SECONDS
+        else:
+            self._duration = self._random.uniform(10.4, 11.6) if action == "walk" else self._random.uniform(4.0, 6.0)
         self._direction = self._random.choice((-1.0, 1.0))
         return self._cue()
 
@@ -200,5 +205,5 @@ class IdleBehavior:
             return IdleCue()
         choices = [action for action in self.ACTIONS if action != self._last_action]
         # Start one gesture, never a catch-up loop of missed attention events.
-        weights = [1 if action == "rice" else 6 for action in choices]
+        weights = [self.ACTION_WEIGHTS[action] for action in choices]
         return self.force_action(self._random.choices(choices, weights=weights, k=1)[0])
