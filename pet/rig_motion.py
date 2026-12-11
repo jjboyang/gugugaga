@@ -109,7 +109,7 @@ def _smoothstep(value):
 
 
 def _dance_pose(pose, motion):
-    """Step sideways, reach overhead on the accent, then settle into idle."""
+    """Step sideways, raise both arms on the accent, then settle into idle."""
     progress = pose.action_progress
     pose.dance_blend = _smoothstep(progress / 0.13) * _smoothstep((1 - progress) / 0.15)
     beat_count = len(_DANCE_BEATS) - 1
