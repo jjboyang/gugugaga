@@ -3,6 +3,7 @@ import os
 import pathlib
 import sys
 import signal
+import logging
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 from pet.window import PetWindow
@@ -52,6 +53,14 @@ def main():
     )
     rig.frame_changed.connect(window.set_pixmap)
     window._rig_handles_sway = True
+    model_path = os.environ.get("DAFEIYU_LIVE2D_MODEL")
+    if model_path:
+        try:
+            from pet.live2d_view import CubismView
+
+            rig.live2d_view = CubismView(window, model_path)
+        except (ImportError, OSError, KeyError, TypeError, ValueError) as exc:
+            logging.getLogger(__name__).warning("Live2D preview unavailable: %s", exc)
 
     def show_sprite_frame(pixmap):
         # The state machine still advances its logical animation timers for

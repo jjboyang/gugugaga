@@ -71,6 +71,35 @@ python scripts/preview-rig.py --export-dir preview/angry --phase angry --seconds
 
 每次导出所选状态或动作的 `frame_0000.png` 等文件和包含全部 15 个预览项目的 `contact-sheet.png`，自动使用 Qt 无窗口模式。动作会在 `--seconds` 指定的时长内播放一轮，默认 4 秒，跳舞默认 5.2 秒。重复使用同一输出目录会替换其中旧的 `frame_XXXX.png`，建议每个状态或动作使用独立目录。
 
+## Live2D 待机和舞蹈预览
+
+预览使用可选的 `live2d-py` Native Cubism 封装。使用与桌宠相同的 Python 安装依赖，再把 `DAFEIYU_LIVE2D_MODEL` 指向导出的 `.model3.json`。模型的 `.moc3` 和纹理保存在该 JSON 所声明的相对路径下。当前测试的 `1.1.1` 预编译包适用于 Windows x64 和 macOS 26 及以上，要求 CPython 3.11 或以上。
+
+```powershell
+python -m pip install live2d-py==1.1.1
+$env:DAFEIYU_LIVE2D_MODEL = 'C:\models\Dafeiyu\Dafeiyu.model3.json'
+python pet_app.py
+```
+
+```sh
+python -m pip install live2d-py==1.1.1
+DAFEIYU_LIVE2D_MODEL="$HOME/models/Dafeiyu/Dafeiyu.model3.json" python pet_app.py
+```
+
+普通待机使用模型的 `Idle` 动作和自动眨眼。随机抽到跳舞后，播放模型的 `Dance` 动作。拖动、工作、专注、其他待机动作和企鹅走现有的 PNG 绘制。模型文件缺失或 OpenGL 初始化失败时也使用现有绘制。
+
+工程里的 `pet/characters/dafeiyu/live2d/dance.motion3.json` 是 5.2 秒舞蹈曲线。模型具备下表参数且没有自带 `Dance` 动作时，程序自动加载这条曲线。抬手参数的 `1` 对应原有短手能到达的脸颊两侧，肩、肘、袖口与拳头由同一个抬手参数绑定。
+
+| 参数 | 绑定范围 |
+| --- | --- |
+| `ParamWeightShift` | `-1` 左侧重心，`0` 中立，`1` 右侧重心 |
+| `ParamBodyAngleZ` | 身体摆角，建议 `-10°` 至 `10°` |
+| `ParamAngleZ` | 头部摆角，建议 `-10°` 至 `10°` |
+| `ParamArmRaiseL`、`ParamArmRaiseR` | `0` 腰边到 `1` 抬到脸颊旁 |
+| `ParamFootLiftL`、`ParamFootLiftR` | `0` 落地到 `1` 抬脚 |
+
+长发和裙摆可以在 Cubism 中绑到身体角度的物理输入。角色分层 PSD 供 Cubism Editor 建模，完成绑定后导出模型供桌宠加载。
+
 ## 调整动画
 
 `pet/characters/dafeiyu/rig/manifest.json` 的 `mesh_columns` 和 `mesh_rows` 控制网格密度，范围 4～32；数值越大，渲染成本越高。原图裁切、对齐比例和锚点保存在上一级 `atlas.json`，不要随意改变，以免角色尺寸或位置偏移。

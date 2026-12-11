@@ -470,6 +470,7 @@ class RigAnimator(QObject):
         self.engine = engine
         self.window = window
         self.renderer = RigRenderer(asset_dir)
+        self.live2d_view = None
         self.motion = RigMotion()
         self.pomodoro_renderer = PomodoroRenderer()
         self.pomodoro_mode = "idle"
@@ -514,9 +515,13 @@ class RigAnimator(QObject):
         else:
             self.timer.stop()
             self._last_tick = None
+            if self.live2d_view:
+                self.live2d_view.show_pose(None)
 
     def stop(self):
         self.set_enabled(False)
+        if self.live2d_view:
+            self.live2d_view.release_model()
 
     def set_pomodoro(self, mode, paused=False):
         """Temporarily own the visual pose; IPC state continues independently."""
@@ -690,6 +695,8 @@ class RigAnimator(QObject):
         pomodoro = self.pomodoro_mode != "idle" and not (work or dragging or interacting or exploring)
         paused = pomodoro and self.pomodoro_paused
         if paused and self._pomodoro_frame is not None:
+            if self.live2d_view:
+                self.live2d_view.show_pose(None)
             self._set_frame_interval(self.QUIET_FRAME_MS)
             self._present(self._pomodoro_frame)
             return
@@ -740,6 +747,15 @@ class RigAnimator(QObject):
         self._set_frame_interval(interval)
 
         self.window.face_rise_ratio = pose.standing_blend * self.renderer._WALK_RISE / self.renderer.size[1]
+        if self.live2d_view:
+            live_action = None
+            if (phase == "idle" and cue.action in {"", "dance"} and not cue.finished
+                    and not (interacting or exploring or self.motion.reacting_to_tap or self._idle_blocked())):
+                live_action = cue.action
+            if self.live2d_view.show_pose(live_action, elapsed, cue.duration):
+                self.window.face_rise_ratio = 0.0
+                self._set_frame_interval(self.ACTIVE_FRAME_MS)
+                return
         if self.face.kind:
             self.face.apply(pose, elapsed)
         illustrated = {"bell": "focus_done", "cup": "toast", "clink": "clink", "stretch": "work_stretch"}.get(self.social.kind)
