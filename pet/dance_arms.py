@@ -18,32 +18,33 @@ _FIST_OUTLINES = (
 )
 # Each arm's bind shoulder, elbow, wrist and palm in the standing atlas.
 _ARMS = (
-    (QPointF(216, 354), QPointF(191, 374), QPointF(207, 367), QPointF(200, 381), -1),
-    (QPointF(302, 355), QPointF(328, 375), QPointF(313, 368), QPointF(319, 382), 1),
+    (QPointF(220, 346), QPointF(212, 354), QPointF(205, 366), QPointF(200, 381), -1),
+    (QPointF(300, 347), QPointF(308, 356), QPointF(315, 367), QPointF(319, 382), 1),
 )
 
 
-def _segment(rest, raised_angle, lift, side):
-    # Rotate the segment at its length in the original standing artwork.
-    length = math.hypot(rest.x(), rest.y())
-    bend = math.atan2(rest.y(), side * rest.x())
-    angle = bend + (math.radians(raised_angle) - bend) * lift
-    return QPointF(side * length * math.cos(angle), length * math.sin(angle))
+def _rotate(segment, angle):
+    cosine, sine = math.cos(angle), math.sin(angle)
+    return QPointF(segment.x() * cosine - segment.y() * sine,
+                   segment.x() * sine + segment.y() * cosine)
 
 
 def _arm_joints(arm, reach, accent):
-    shoulder, rest_elbow, rest_wrist, palm, side = arm
+    shoulder, rest_elbow, rest_wrist, _, side = arm
+    upper, forearm = rest_elbow - shoulder, rest_wrist - rest_elbow
+    upper_angle = math.atan2(upper.y(), side * upper.x())
+    bend_angle = math.atan2(forearm.y(), side * forearm.x()) - upper_angle
     reach *= 0.84 + 0.16 * accent
     shoulder_lift = min(1.0, reach / 0.87)
     elbow_lift = max(0.0, (reach - 0.12) / 0.88)
-    # The elbow opens outward first. The wrist follows the forearm as the
-    # elbow unfolds, with a small left/right difference on the held beat.
-    elbow = shoulder + _segment(rest_elbow - shoulder, -27 - 8 * accent, shoulder_lift, side)
-    wrist = elbow + _segment(rest_wrist - rest_elbow, -50 - 12 * accent, elbow_lift, side)
-    rest_facing = math.atan2(palm.y() - rest_wrist.y(), palm.x() - rest_wrist.x())
-    forearm_facing = math.atan2(wrist.y() - elbow.y(), wrist.x() - elbow.x())
-    turn = forearm_facing - rest_facing + (math.tau if side < 0 else 0)
-    return shoulder, elbow, wrist, math.degrees(turn) * min(1.0, elbow_lift * 2.4)
+    # The elbow bends relative to the upper arm. The hand inherits the same
+    # turn as the forearm, preserving its original angle at the cuff.
+    shoulder_turn = side * (math.radians(-53 - 8 * accent) - upper_angle) * shoulder_lift
+    elbow_turn = side * (math.radians(26 - 7 * accent) - bend_angle) * elbow_lift
+    forearm_turn = shoulder_turn + elbow_turn
+    elbow = shoulder + _rotate(upper, shoulder_turn)
+    wrist = elbow + _rotate(forearm, forearm_turn)
+    return shoulder, elbow, wrist, math.degrees(forearm_turn)
 
 
 def _normal(segment, width):

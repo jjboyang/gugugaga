@@ -1,5 +1,6 @@
 """Attention actions must change visible artwork and move the knocking hand."""
 from dataclasses import replace
+import math
 import os
 from pathlib import Path
 import unittest
@@ -144,36 +145,44 @@ class AttentionRenderingTests(unittest.TestCase):
         raised = self.renderer.render(replace(pose, dance_reach=1)).toImage()
 
         def skin_pixels(image, left, top, right, bottom):
-            count = 0
+            pixels = set()
             for y in range(top, bottom):
                 for x in range(left, right):
                     color = image.pixelColor(x, y)
                     if (color.alpha() > 220 and color.red() > 190
                             and color.red() - color.green() > 12 and color.green() - color.blue() > 8):
-                        count += 1
-            return count
+                        pixels.add((x, y))
+            return pixels
 
-        for bounds in ((151, 289, 189, 333), (329, 288, 369, 331)):
-            self.assertGreater(skin_pixels(raised, *bounds) - skin_pixels(resting, *bounds), 120)
+        for bounds in ((166, 303, 190, 342), (330, 298, 352, 340)):
+            self.assertGreater(len(skin_pixels(raised, *bounds) - skin_pixels(resting, *bounds)), 100)
         self.assertEqual(skin_pixels(raised, 75, 55, 440, 250), skin_pixels(resting, 75, 55, 440, 250))
         for bounds in ((180, 362, 222, 402), (296, 362, 340, 405)):
-            self.assertLess(skin_pixels(raised, *bounds), skin_pixels(resting, *bounds) * 0.15)
+            self.assertLess(len(skin_pixels(raised, *bounds)), len(skin_pixels(resting, *bounds)) * 0.15)
 
-    def test_dance_keeps_the_standing_arm_lengths_on_all_frames(self):
+    def test_dance_keeps_standing_arm_lengths_and_wrist_alignment(self):
         for arm in _ARMS:
             shoulder, _, wrist, turn = _arm_joints(arm, 0, 1)
-            upper_length = QLineF(arm[0], arm[1]).length()
-            forearm_length = QLineF(arm[1], arm[2]).length()
+            rest_upper = QLineF(arm[0], arm[1])
+            rest_forearm = QLineF(arm[1], arm[2])
+            rest_palm = QLineF(arm[2], arm[3])
+            self.assertLess(abs(math.remainder(rest_forearm.angle() - rest_palm.angle(), 360)), 20)
             self.assertLess(QLineF(wrist, arm[2]).length(), 0.01)
             self.assertEqual(turn, 0)
             for frame in range(1, 61):
-                root, next_elbow, next_wrist, _ = _arm_joints(arm, frame / 60, 1)
+                root, next_elbow, next_wrist, turn = _arm_joints(arm, frame / 60, 1)
+                upper = QLineF(root, next_elbow)
+                forearm = QLineF(next_elbow, next_wrist)
                 self.assertEqual(root, shoulder)
-                self.assertAlmostEqual(QLineF(root, next_elbow).length(), upper_length)
-                self.assertAlmostEqual(QLineF(next_elbow, next_wrist).length(), forearm_length)
+                self.assertAlmostEqual(upper.length(), rest_upper.length())
+                self.assertAlmostEqual(forearm.length(), rest_forearm.length())
+                bend = arm[-1] * math.remainder(upper.angle() - forearm.angle(), 360)
+                self.assertGreaterEqual(bend, 0)
+                self.assertLess(bend, 30)
+                self.assertAlmostEqual(turn, math.remainder(rest_forearm.angle() - forearm.angle(), 360))
                 self.assertLess(QLineF(wrist, next_wrist).length(), 6)
                 wrist = next_wrist
-            self.assertLess(wrist.y(), shoulder.y() - 30)
+            self.assertLess(wrist.y(), shoulder.y() - 15)
 
     def test_dance_side_steps_keep_the_shoe_mesh_from_folding(self):
         motion = RigMotion(seed=137)
