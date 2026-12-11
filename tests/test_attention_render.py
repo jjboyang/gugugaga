@@ -120,6 +120,22 @@ class AttentionRenderingTests(unittest.TestCase):
             self.assertEqual(texture.copy(0, 0, 512, 374 - rise), base.copy(0, rise, 512, 374 - rise))
         self.assertEqual(texture.copy(0, 360, 512, 152), standing.copy(0, 360, 512, 152))
 
+    def test_dance_moves_the_original_standing_fists(self):
+        renderer = self.renderer
+        standing = renderer._awake_texture(RigPose(idle_action="walk", walk_blend=1)).toImage()
+        pose = RigPose(idle_action="dance", dance_blend=1)
+        resting = renderer.deformed_vertices(pose)
+        for side, lifts, fist, other in (("left", (1, 0), 192, 320), ("right", (0, 1), 320, 192)):
+            with self.subTest(side=side):
+                lifted = replace(pose, dance_arms=lifts)
+                self.assertEqual(renderer._awake_texture(lifted).toImage(), standing)
+                moved = renderer.deformed_vertices(lifted)
+                for index, point in enumerate(renderer.vertices):
+                    if point.y() == 384 and point.x() == fist:
+                        self.assertGreater(resting[index].y() - moved[index].y(), 10)
+                    if (point.y() == 384 and point.x() == other) or point.y() <= 320:
+                        self.assertEqual(moved[index], resting[index])
+
     def test_dance_side_steps_keep_the_shoe_mesh_from_folding(self):
         motion = RigMotion(seed=137)
         duration = IdleBehavior.DANCE_SECONDS

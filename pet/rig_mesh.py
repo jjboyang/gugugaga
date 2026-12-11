@@ -258,6 +258,8 @@ class OriginalMeshRenderer:
         idle_action = pose.idle_action if pose is not None and pose.phase == "idle" else ""
         if idle_action in {"walk", "dance"} and pose.standing_blend:
             self._skin_standing(vertices, pose)
+        if idle_action == "dance" and pose.dance_blend:
+            self._skin_dance_arms(vertices, transforms["body"][0], pose.dance_arms)
         if idle_action == "wave":
             # The atlas's raised hand lies above the standing shoulder weights.
             swing = pose.nodes.get("arm_right", NodePose()).angle * pose.hop_blend
@@ -322,6 +324,30 @@ class OriginalMeshRenderer:
             point.setY(point.y() * (1 - left - right) + (y + left_foot.dy) * left
                        + (y + right_foot.dy) * right
                        + 0.65 * (arm_left * left_arm.dy + arm_right * right_arm.dy))
+
+    def _skin_dance_arms(self, vertices, body_transform, lifts):
+        # Keep the atlas's standing fists and sleeves together. Rotate around
+        # each shoulder on the moving torso, with the weight fading into the
+        # bodice and hair. The center of each fist gets the full rotation.
+        arms = ((219, 352, 201, 1), (299, 353, 319, -1))
+        body_x, body_y = self.pivots["body"]
+        for (shoulder_x, shoulder_y, fist_x, side), lift in zip(arms, lifts):
+            if lift <= 0:
+                continue
+            pivot = body_transform.map(QPointF(shoulder_x - body_x, shoulder_y - body_y))
+            rotation = QTransform()
+            rotation.translate(pivot.x(), pivot.y())
+            rotation.rotate(side * 29 * lift)
+            rotation.translate(-pivot.x(), -pivot.y())
+            for source, point in zip(self.vertices, vertices):
+                y = source.y()
+                if not 340 < y < 439:
+                    continue
+                sleeve = _smooth(340, 372, y) * (1 - _smooth(403, 439, y))
+                weight = sleeve * (1 - _smooth(24, 58, abs(source.x() - fist_x)))
+                if weight:
+                    rotated = rotation.map(point)
+                    point += (rotated - point) * weight
 
     def _grip_triangle(self):
         cached = getattr(self, "_grip_triangle_cache", None)

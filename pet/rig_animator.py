@@ -121,7 +121,6 @@ class RigRenderer(OriginalMeshRenderer):
         self.attention = AttentionRenderer(self._frame, asset_dir, self.manifest)
         self._prepare_walk_artwork()
         self._prepare_cover_artwork()
-        self._prepare_dance_artwork()
 
     def _fit_pickup(self, source):
         # Match the seated eye spacing (~85 px vs ~69) and the width at the
@@ -370,44 +369,6 @@ class RigRenderer(OriginalMeshRenderer):
         painter.end()
         return texture
 
-    def _prepare_dance_artwork(self):
-        # The standing atlas has fists on hips. Patch those two small areas
-        # with the raised-arm pose's dress so each hand can be drawn only once.
-        self._dance_bodice = QPixmap(*self.size)
-        self._dance_bodice.fill(Qt.transparent)
-        mask = QPixmap(*self.size)
-        mask.fill(Qt.transparent)
-        painter = QPainter(mask)
-        for x, y in ((201, 381), (318, 382)):
-            painter.save()
-            painter.translate(x, y)
-            painter.scale(30, 28)
-            fade = QRadialGradient(0, 0, 1)
-            fade.setColorAt(0.86, Qt.white)
-            fade.setColorAt(1.0, Qt.transparent)
-            painter.fillRect(QRectF(-1, -1, 2, 2), fade)
-            painter.restore()
-        painter.end()
-        painter = QPainter(self._dance_bodice)
-        painter.setRenderHint(QPainter.SmoothPixmapTransform)
-        painter.drawPixmap(QRectF(170, 350, 174, 60), self.attention.hop_frame, QRectF(163, 365, 184, 65))
-        painter.setCompositionMode(QPainter.CompositionMode_DestinationIn)
-        painter.drawPixmap(0, 0, mask)
-        painter.end()
-
-    def _draw_dance_arms(self, painter, pose):
-        # Move the patch and shoulders vertically with the standing transition.
-        lower = self._WALK_RISE * (1.0 - pose.dance_blend)
-        painter.drawPixmap(QPointF(0, lower), self._dance_bodice)
-        painter.setRenderHint(QPainter.SmoothPixmapTransform)
-        for (arm, side, pivot_x, pivot_y), lift in zip(self._cover_arms, pose.dance_arms):
-            painter.save()
-            painter.translate(256 + side * 36, 356 + lower)
-            painter.rotate(side * (75 - 91 * lift))
-            painter.scale(0.65, 0.65)
-            painter.drawPixmap(-pivot_x, -pivot_y, arm)
-            painter.restore()
-
     def _awake_texture(self, pose):
         angry = max(0.0, min(1.0, pose.angry))
         blink = max(0.0, min(1.0, 1.0 - pose.eye_open)) * (1.0 - angry)
@@ -420,7 +381,7 @@ class RigRenderer(OriginalMeshRenderer):
         awake = self.base_pixmap
         if standing > 0:
             awake = self._standing_walk if standing >= 1 else self._walk_texture(standing, standing_opacity=standing_opacity)
-        if blink < 0.0001 and book < 0.0001 and angry < 0.0001 and not (pose.cover_hands or pose.cheer_lift or dance):
+        if blink < 0.0001 and book < 0.0001 and angry < 0.0001 and not (pose.cover_hands or pose.cheer_lift):
             return awake
         result = QPixmap(awake)
         painter = QPainter(result)
@@ -434,9 +395,6 @@ class RigRenderer(OriginalMeshRenderer):
         if book >= 0.0001:
             painter.setOpacity(max(0.0, min(1.0, book)))
             painter.drawPixmap(0, 0, self._book)
-        if dance and standing_opacity > 0:
-            painter.setOpacity(standing_opacity)
-            self._draw_dance_arms(painter, pose)
         if pose.cheer_lift:
             lift = pose.cheer_lift
             painter.setRenderHint(QPainter.SmoothPixmapTransform)
