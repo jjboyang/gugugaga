@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QLineF
 from PySide6.QtWidgets import QApplication
 
-from pet.dance_arms import _ARMS, _FOREARM_LENGTH, _UPPER_ARM_LENGTH, _arm_joints
+from pet.dance_arms import _ARMS, _arm_joints
 from pet.rig_animator import RigRenderer
 from pet.idle_behavior import IdleBehavior
 from pet.rig_motion import RigMotion, RigPose
@@ -138,7 +138,7 @@ class AttentionRenderingTests(unittest.TestCase):
                     if (point.y() == 384 and point.x() == other) or point.y() <= 320:
                         self.assertEqual(moved[index], resting[index])
 
-    def test_dance_shows_both_fists_beside_the_head_without_waist_duplicates(self):
+    def test_dance_shows_both_fists_beside_the_cheeks_without_waist_duplicates(self):
         pose = RigPose(idle_action="dance", dance_blend=1, dance_arms=(1, 1))
         resting = self.renderer.render(pose).toImage()
         raised = self.renderer.render(replace(pose, dance_reach=1)).toImage()
@@ -153,26 +153,27 @@ class AttentionRenderingTests(unittest.TestCase):
                         count += 1
             return count
 
-        for bounds in ((95, 174, 163, 225), (355, 174, 429, 225)):
-            self.assertEqual(skin_pixels(resting, *bounds), 0)
-            self.assertGreater(skin_pixels(raised, *bounds), 180)
-        self.assertEqual(skin_pixels(raised, 75, 55, 440, 140), 0)
+        for bounds in ((151, 289, 189, 333), (329, 288, 369, 331)):
+            self.assertGreater(skin_pixels(raised, *bounds) - skin_pixels(resting, *bounds), 120)
+        self.assertEqual(skin_pixels(raised, 75, 55, 440, 250), skin_pixels(resting, 75, 55, 440, 250))
         for bounds in ((180, 362, 222, 402), (296, 362, 340, 405)):
             self.assertLess(skin_pixels(raised, *bounds), skin_pixels(resting, *bounds) * 0.15)
 
-    def test_dance_wrist_reach_follows_the_elbow_within_arm_length(self):
+    def test_dance_keeps_the_standing_arm_lengths_on_all_frames(self):
         for arm in _ARMS:
-            shoulder, elbow, wrist, turn = _arm_joints(arm, 0, 1)
+            shoulder, _, wrist, turn = _arm_joints(arm, 0, 1)
+            upper_length = QLineF(arm[0], arm[1]).length()
+            forearm_length = QLineF(arm[1], arm[2]).length()
             self.assertLess(QLineF(wrist, arm[2]).length(), 0.01)
             self.assertEqual(turn, 0)
             for frame in range(1, 61):
                 root, next_elbow, next_wrist, _ = _arm_joints(arm, frame / 60, 1)
                 self.assertEqual(root, shoulder)
-                self.assertLessEqual(QLineF(root, next_elbow).length(), _UPPER_ARM_LENGTH + 0.01)
-                self.assertLessEqual(QLineF(next_elbow, next_wrist).length(), _FOREARM_LENGTH + 0.01)
+                self.assertAlmostEqual(QLineF(root, next_elbow).length(), upper_length)
+                self.assertAlmostEqual(QLineF(next_elbow, next_wrist).length(), forearm_length)
                 self.assertLess(QLineF(wrist, next_wrist).length(), 6)
-                elbow, wrist = next_elbow, next_wrist
-            self.assertLess(wrist.y(), elbow.y() - 65)
+                wrist = next_wrist
+            self.assertLess(wrist.y(), shoulder.y() - 30)
 
     def test_dance_side_steps_keep_the_shoe_mesh_from_folding(self):
         motion = RigMotion(seed=137)

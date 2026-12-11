@@ -21,18 +21,14 @@ _ARMS = (
     (QPointF(216, 354), QPointF(191, 374), QPointF(207, 367), QPointF(200, 381), -1),
     (QPointF(302, 355), QPointF(328, 375), QPointF(313, 368), QPointF(319, 382), 1),
 )
-_UPPER_ARM_LENGTH = 88
-_FOREARM_LENGTH = 84
 
 
-def _segment(rest, length, raised_angle, lift, side):
-    # Foreshorten the bent arm near the waist. Bringing it into the plane of
-    # the image reveals the sleeve without changing the bone's length.
+def _segment(rest, raised_angle, lift, side):
+    # Rotate the segment at its length in the original standing artwork.
+    length = math.hypot(rest.x(), rest.y())
     bend = math.atan2(rest.y(), side * rest.x())
     angle = bend + (math.radians(raised_angle) - bend) * lift
-    depth_angle = math.acos(math.hypot(rest.x(), rest.y()) / length) * (1 - lift)
-    projected = length * math.cos(depth_angle)
-    return QPointF(side * projected * math.cos(angle), projected * math.sin(angle))
+    return QPointF(side * length * math.cos(angle), length * math.sin(angle))
 
 
 def _arm_joints(arm, reach, accent):
@@ -42,8 +38,8 @@ def _arm_joints(arm, reach, accent):
     elbow_lift = max(0.0, (reach - 0.12) / 0.88)
     # The elbow opens outward first. The wrist follows the forearm as the
     # elbow unfolds, with a small left/right difference on the held beat.
-    elbow = shoulder + _segment(rest_elbow - shoulder, _UPPER_ARM_LENGTH, -37 - 9 * accent, shoulder_lift, side)
-    wrist = elbow + _segment(rest_wrist - rest_elbow, _FOREARM_LENGTH, -78 - 6 * accent, elbow_lift, side)
+    elbow = shoulder + _segment(rest_elbow - shoulder, -27 - 8 * accent, shoulder_lift, side)
+    wrist = elbow + _segment(rest_wrist - rest_elbow, -50 - 12 * accent, elbow_lift, side)
     rest_facing = math.atan2(palm.y() - rest_wrist.y(), palm.x() - rest_wrist.x())
     forearm_facing = math.atan2(wrist.y() - elbow.y(), wrist.x() - elbow.x())
     turn = forearm_facing - rest_facing + (math.tau if side < 0 else 0)
@@ -79,7 +75,7 @@ class DanceArms:
         mask = QPixmap(standing.size())
         mask.fill(Qt.transparent)
         painter = QPainter(mask)
-        for _, palm, _, _, _ in _ARMS:
+        for _, _, _, palm, _ in _ARMS:
             painter.save()
             painter.translate(palm)
             painter.scale(32, 28)
@@ -152,6 +148,7 @@ class DanceArms:
         painter.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         painter.setOpacity(blend)
         painter.drawPixmap(0, 0, self.waist)
+        hands = []
         for arm, (fist, origin), accent in zip(_ARMS, self.fists, pose.dance_arms):
             shoulder, elbow, wrist, turn = _arm_joints(arm, reach, accent)
             painter.setOpacity(blend * min(1.0, reach / 0.16))
@@ -161,11 +158,16 @@ class DanceArms:
             hand.translate(wrist.x(), wrist.y())
             hand.rotate(turn)
             hand.translate(-rest_wrist.x(), -rest_wrist.y())
-            painter.setOpacity(blend)
-            painter.setTransform(hand)
-            painter.drawPixmap(origin, fist)
-            painter.resetTransform()
+            hands.append((hand, fist, origin))
+
+        painter.setOpacity(blend)
+        painter.save()
         painter.setClipPath(self.front_hair)
         painter.drawPixmap(0, 0, awake)
+        painter.drawPixmap(0, 0, self.waist)
+        painter.restore()
+        for hand, fist, origin in hands:
+            painter.setTransform(hand)
+            painter.drawPixmap(origin, fist)
         painter.end()
         return result
