@@ -68,28 +68,6 @@ class IdleActionMotionTests(unittest.TestCase):
         self.assertGreater(poses[taps[0][0]].cheer_lift, 0.95)
         self.assertEqual(poses[-1].cheer_lift, 0)
 
-    def test_dance_alternates_planted_feet_and_raised_arms(self):
-        for reduced in (False, True):
-            _, poses = action_frames("dance", duration=5.2, reduced=reduced)
-            with self.subTest(reduced_motion=reduced):
-                self.assertEqual((poses[0].dance_blend, poses[-1].dance_blend), (0, 0))
-                left = [-pose.nodes["leg_left"].dy for pose in poses]
-                right = [-pose.nodes["leg_right"].dy for pose in poses]
-                self.assertTrue(all(min(a, b) == 0 for a, b in zip(left, right)))
-                strength = 0.35 if reduced else 1.0
-                self.assertGreater(min(max(left), max(right)), 16 * strength)
-                arm_leads = [a - b for a, b in (pose.dance_arms for pose in poses)]
-                self.assertGreater(max(arm_leads), 0.4 * strength)
-                self.assertLess(min(arm_leads), -0.45 * strength)
-                self.assertEqual(poses[-1].dance_arms, (0, 0))
-                reach = [pose.dance_reach for pose in poses]
-                self.assertEqual((reach[0], reach[-1]), (0, 0))
-                peak = 0.60 if reduced else 1.0
-                self.assertAlmostEqual(max(reach), peak)
-                accents = runs_above(reach, peak * 0.96)
-                self.assertEqual(len(accents), 1)
-                self.assertGreater(len(accents[0]), 30)
-
     def test_work_sleep_and_drag_immediately_suppress_idle_gestures(self):
         for phase in ("reading", "writing", "thinking", "executing", "question", "done", "angry", "dragged", "sleep"):
             motion = RigMotion()

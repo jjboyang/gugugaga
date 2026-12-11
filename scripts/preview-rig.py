@@ -12,15 +12,13 @@ import time
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
-from pet.idle_behavior import IdleBehavior
-
 PHASES = (
     ("idle", "待机"), ("question", "提问"), ("reading", "阅读"),
     ("thinking", "思考"), ("writing", "书写"), ("executing", "执行"),
     ("done", "完成"), ("sleep", "睡觉"), ("angry", "生气"),
     ("dragged", "拖动"), ("waddle", "原地行走姿势"),
 )
-ACTIONS = (("walk", "待机走动"), ("knock", "敲敲屏幕"), ("hop", "坐着乐"), ("dance", "待机跳舞"))
+ACTIONS = (("walk", "待机走动"), ("knock", "敲敲屏幕"), ("hop", "坐着乐"))
 
 
 def parse_args():
@@ -29,12 +27,10 @@ def parse_args():
     parser.add_argument("--phase", choices=[name for name, _ in PHASES], default="idle")
     parser.add_argument("--action", choices=[name for name, _ in ACTIONS],
                         help="Preview an idle gesture; requires --phase idle (the default)")
-    parser.add_argument("--seconds", type=float, help="Export length, default: 4 seconds (dance: 5.2)")
+    parser.add_argument("--seconds", type=float, default=4.0, help="Animation length, default: 4 seconds")
     parser.add_argument("--fps", type=int, default=30, help="Export frame rate, default: 30")
     parser.add_argument("--reduced-motion", action="store_true", help="Use gentler motion")
     args = parser.parse_args()
-    if args.seconds is None:
-        args.seconds = IdleBehavior.DANCE_SECONDS if args.action == "dance" else 4.0
     if not math.isfinite(args.seconds) or not 0.1 <= args.seconds <= 30:
         parser.error("--seconds must be between 0.1 and 30")
     if not 1 <= args.fps <= 120:
@@ -62,9 +58,7 @@ def main():
     app = QApplication(sys.argv[:1])
     renderer = RigRenderer(PROJECT_ROOT / "pet" / "characters" / "dafeiyu" / "rig")
 
-    def advance(motion, dt, phase, elapsed, action="", action_duration=None):
-        if action_duration is None:
-            action_duration = IdleBehavior.DANCE_SECONDS if action == "dance" else 4.8
+    def advance(motion, dt, phase, elapsed, action="", action_duration=4.8):
         drag_angle = 19.0 * math.sin(elapsed * 4.8) if phase == "dragged" else 0.0
         pointer = (0.35 * math.sin(elapsed * 0.65), 0.18 * math.cos(elapsed * 0.5))
         action_elapsed = elapsed % action_duration if action else 0.0
@@ -105,7 +99,7 @@ def main():
         for index, (phase, action, label) in enumerate(samples):
             sample = RigMotion(seed=137, reduced_motion=args.reduced_motion)
             sample.reset(phase)
-            seconds = {"walk": 1.2, "knock": 2.064, "hop": 1.2, "dance": 3.05}.get(
+            seconds = {"walk": 1.2, "knock": 2.064, "hop": 1.2}.get(
                 action, 0.75 if phase == "done" else 1.8,
             )
             for step in range(round(seconds * 60)):
@@ -182,7 +176,7 @@ def main():
             tap_button.clicked.connect(self.on_tap)
             options.addWidget(tap_button)
             layout.addLayout(options)
-            hint = QLabel("点击角色可预览回弹。待机动作在此窗口循环播放。\n走动只预览步态，实际桌宠会在附近移动。此窗口不修改配置。")
+            hint = QLabel("点击角色可预览回弹；拖动状态会模拟摇摆；待机动作每 4.8 秒循环。\n走动只预览步态；真实桌宠才会在附近移动。此窗口不连接 IPC 或修改配置。")
             hint.setStyleSheet("color: #59677a; padding: 5px;")
             layout.addWidget(hint)
 

@@ -27,7 +27,6 @@ class IdleIntegrationTests(unittest.TestCase):
         self.environment.start()
         self.addCleanup(self.environment.stop)
         os.environ.pop("DESKTOP_PET_IDLE_SLEEP_MS", None)
-        os.environ.pop("DAFEIYU_LIVE2D_MODEL", None)
         self.pressed = False
         self.last_pose = None
         self.make_pet()
@@ -146,51 +145,6 @@ class IdleIntegrationTests(unittest.TestCase):
             self.assertTrue(geometry.contains(self.window.geometry()))
             self.assertLessEqual(abs(self.window.x() - origin.x()), 80)
         self.assertEqual(self.window.pos(), origin)
-
-    def test_idle_dance_stays_in_place_and_yields_to_desktop_interactions(self):
-        origin = self.window.pos()
-        cue = self.rig.idle_behavior.force_action("dance")
-        self.paint(3.1)
-        self.assertEqual(self.last_pose.idle_action, "dance")
-        self.assertEqual(self.last_pose.dance_blend, 1.0)
-        self.assertGreater(max(self.last_pose.dance_arms), 0.8)
-        self.assertGreater(self.last_pose.dance_reach, 0.9)
-        self.assertEqual(self.window.pos(), origin)
-        self.paint(cue.duration - 3.1)
-        self.assertEqual(self.last_pose.dance_blend, 0.0)
-        self.paint(0.1)
-        self.assertEqual(self.last_pose.idle_action, "")
-        self.assertEqual(self.window.pos(), origin)
-
-        self.rig.idle_behavior.force_action("dance")
-        self.paint(3.1)
-        point = self.window.mapToGlobal(self.window.rect().center())
-        self.mouse(QEvent.MouseButtonPress, point)
-        self.paint(0.0)
-        self.assertEqual(self.last_pose.idle_action, "")
-        self.assertEqual(self.last_pose.dance_blend, 0.0)
-        self.assertEqual(self.last_pose.dance_reach, 0.0)
-        self.mouse(QEvent.MouseMove, point + QPoint(35, -15))
-        self.paint(0.1)
-        self.assertEqual(self.last_pose.phase, "dragged")
-        self.mouse(QEvent.MouseButtonRelease, point + QPoint(35, -15))
-
-    def test_optional_live2d_view_takes_idle_and_dance_and_yields_to_other_states(self):
-        with patch.object(self.rig, "live2d_view") as view, \
-                patch.object(self.rig.renderer, "render", wraps=self.rig.renderer.render) as draw_png:
-            view.show_pose.side_effect = lambda action, elapsed, duration: action in {"", "dance"}
-            self.paint()
-            view.show_pose.assert_called_with("", 0.1, 0.0)
-
-            cue = self.rig.idle_behavior.force_action("dance")
-            self.paint(0.5)
-            view.show_pose.assert_called_with("dance", 0.5, cue.duration)
-            draw_png.assert_not_called()
-
-            self.engine.set_state("sleep")
-            self.paint()
-            self.assertIsNone(view.show_pose.call_args.args[0])
-            draw_png.assert_called_once()
 
     def test_mouse_press_stops_walking_without_snapping_back(self):
         old_origin = self.start_walk()

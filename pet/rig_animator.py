@@ -22,7 +22,6 @@ from pet.rig_mesh import OriginalMeshRenderer
 from pet.companion import CallWalk, FaceReaction
 from pet.idle_behavior import IdleBehavior, IdleCue
 from pet.attention_renderer import AttentionRenderer
-from pet.dance_arms import DanceArms
 from pet.pomodoro_renderer import PomodoroRenderer
 from pet.social_gestures import SocialGestures
 
@@ -121,7 +120,6 @@ class RigRenderer(OriginalMeshRenderer):
         self._load_angry_expression()
         self.attention = AttentionRenderer(self._frame, asset_dir, self.manifest)
         self._prepare_walk_artwork()
-        self._dance_arms = DanceArms(self._standing_walk, self.attention.hop_frame)
         self._prepare_cover_artwork()
 
     def _fit_pickup(self, source):
@@ -344,7 +342,7 @@ class RigRenderer(OriginalMeshRenderer):
         painter.end()
         self._standing_walk = self._walk_texture(1.0)
 
-    def _walk_texture(self, strength, *, standing_opacity=None):
+    def _walk_texture(self, strength):
         texture = QPixmap(*self.size)
         texture.fill(Qt.transparent)
         painter = QPainter(texture)
@@ -353,11 +351,9 @@ class RigRenderer(OriginalMeshRenderer):
         rise = self._WALK_RISE * strength
         neck = self._WALK_NECK_Y - rise
         sole = self._WALK_SOLE_Y
-        if standing_opacity is None:
-            standing_opacity = strength
         for lower, source_neck, opacity in (
-            (self._seated_body, self._WALK_NECK_Y, 1.0 - standing_opacity),
-            (self._standing_body, self._WALK_NECK_Y - self._WALK_RISE, standing_opacity),
+            (self._seated_body, self._WALK_NECK_Y, 1.0 - strength),
+            (self._standing_body, self._WALK_NECK_Y - self._WALK_RISE, strength),
         ):
             if opacity > 0:
                 # Move both necklines with the same head while keeping the
@@ -375,17 +371,12 @@ class RigRenderer(OriginalMeshRenderer):
         angry = max(0.0, min(1.0, pose.angry))
         blink = max(0.0, min(1.0, 1.0 - pose.eye_open)) * (1.0 - angry)
         book = pose.nodes.get("book", NodePose(opacity=0)).opacity * (1.0 - angry)
-        standing = pose.standing_blend if pose.phase == "idle" else 0.0
-        dance = pose.dance_blend if pose.phase == "idle" and pose.idle_action == "dance" else 0.0
-        # Close the seated/standing crossfade around the middle of the rise.
-        # The head still moves continuously for the entire rise without scaling.
-        standing_opacity = max(0.0, min(1.0, (dance - 0.35) / 0.3)) if dance else None
+        walk = pose.walk_blend if pose.phase == "idle" and pose.idle_action == "walk" else 0.0
         awake = self.base_pixmap
-        if standing > 0:
-            awake = self._standing_walk if standing >= 1 else self._walk_texture(standing, standing_opacity=standing_opacity)
-        reaching = dance > 0 and pose.dance_reach > 0
+        if walk > 0:
+            awake = self._standing_walk if walk >= 1 else self._walk_texture(walk)
         if blink < 0.0001 and book < 0.0001 and angry < 0.0001 and not (pose.cover_hands or pose.cheer_lift):
-            return self._dance_arms.texture(awake, pose) if reaching else awake
+            return awake
         result = QPixmap(awake)
         painter = QPainter(result)
         if angry >= 0.0001:
@@ -394,7 +385,7 @@ class RigRenderer(OriginalMeshRenderer):
             painter.drawPixmap(0, 0, self._anger_mark)
         if blink >= 0.0001:
             painter.setOpacity(blink)
-            painter.drawPixmap(QPointF(0, -self._WALK_RISE * standing), self._closed_eyes)
+            painter.drawPixmap(QPointF(0, -self._WALK_RISE * walk), self._closed_eyes)
         if book >= 0.0001:
             painter.setOpacity(max(0.0, min(1.0, book)))
             painter.drawPixmap(0, 0, self._book)
@@ -421,7 +412,7 @@ class RigRenderer(OriginalMeshRenderer):
         if pose.cover_hands:
             self._draw_cover(painter, pose)
         painter.end()
-        return self._dance_arms.texture(result, pose) if reaching else result
+        return result
 
     def _texture_for_pose(self, pose):
         sleeping = max(0.0, min(1.0, getattr(pose, "sleep_blend", 0.0)))
@@ -470,7 +461,6 @@ class RigAnimator(QObject):
         self.engine = engine
         self.window = window
         self.renderer = RigRenderer(asset_dir)
-        self.live2d_view = None
         self.motion = RigMotion()
         self.pomodoro_renderer = PomodoroRenderer()
         self.pomodoro_mode = "idle"
@@ -515,13 +505,9 @@ class RigAnimator(QObject):
         else:
             self.timer.stop()
             self._last_tick = None
-            if self.live2d_view:
-                self.live2d_view.show_pose(None)
 
     def stop(self):
         self.set_enabled(False)
-        if self.live2d_view:
-            self.live2d_view.release_model()
 
     def set_pomodoro(self, mode, paused=False):
         """Temporarily own the visual pose; IPC state continues independently."""
@@ -695,8 +681,6 @@ class RigAnimator(QObject):
         pomodoro = self.pomodoro_mode != "idle" and not (work or dragging or interacting or exploring)
         paused = pomodoro and self.pomodoro_paused
         if paused and self._pomodoro_frame is not None:
-            if self.live2d_view:
-                self.live2d_view.show_pose(None)
             self._set_frame_interval(self.QUIET_FRAME_MS)
             self._present(self._pomodoro_frame)
             return
@@ -746,16 +730,7 @@ class RigAnimator(QObject):
             interval = self.IDLE_FRAME_MS
         self._set_frame_interval(interval)
 
-        self.window.face_rise_ratio = pose.standing_blend * self.renderer._WALK_RISE / self.renderer.size[1]
-        if self.live2d_view:
-            live_action = None
-            if (phase == "idle" and cue.action in {"", "dance"} and not cue.finished
-                    and not (interacting or exploring or self.motion.reacting_to_tap or self._idle_blocked())):
-                live_action = cue.action
-            if self.live2d_view.show_pose(live_action, elapsed, cue.duration):
-                self.window.face_rise_ratio = 0.0
-                self._set_frame_interval(self.ACTIVE_FRAME_MS)
-                return
+        self.window.face_rise_ratio = pose.walk_blend * self.renderer._WALK_RISE / self.renderer.size[1]
         if self.face.kind:
             self.face.apply(pose, elapsed)
         illustrated = {"bell": "focus_done", "cup": "toast", "clink": "clink", "stretch": "work_stretch"}.get(self.social.kind)

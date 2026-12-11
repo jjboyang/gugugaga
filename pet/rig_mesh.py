@@ -256,10 +256,8 @@ class OriginalMeshRenderer:
                 y += mapped_y * weight
             vertices.append(QPointF(x, y))
         idle_action = pose.idle_action if pose is not None and pose.phase == "idle" else ""
-        if idle_action in {"walk", "dance"} and pose.standing_blend:
-            self._skin_standing(vertices, pose)
-        if idle_action == "dance" and pose.dance_blend:
-            self._skin_dance_arms(vertices, transforms["body"][0], pose)
+        if idle_action == "walk" and pose.walk_blend:
+            self._skin_walk(vertices, pose)
         if idle_action == "wave":
             # The atlas's raised hand lies above the standing shoulder weights.
             swing = pose.nodes.get("arm_right", NodePose()).angle * pose.hop_blend
@@ -296,25 +294,18 @@ class OriginalMeshRenderer:
             vertices = [QPointF(point.x() + dx, point.y() + dy) for point in vertices]
         return vertices
 
-    def _skin_standing(self, vertices, pose):
+    def _skin_walk(self, vertices, pose):
         # Weight the standing shoes around their soles. Here the legs supply
         # their own position so that the torso's bob cannot lift a planted foot.
         left_foot = pose.nodes.get("leg_left", NodePose())
         right_foot = pose.nodes.get("leg_right", NodePose())
         left_arm = pose.nodes.get("arm_left", NodePose())
         right_arm = pose.nodes.get("arm_right", NodePose())
-        standing = pose.standing_blend
-        dancing = pose.dance_blend > 0
-        # Side steps need the full width of each shoe to follow the foot.
-        # Spread the weight up the leg so the knee can bend during the lift.
-        ground_top, outer_edge, shoe_edge = (416, 80, 170) if dancing else (439, 155, 194)
-        right_shoe_edge, right_outer_edge = (342, 432) if dancing else (317, 356)
         for source, point in zip(self.vertices, vertices):
             x, y = source.x(), source.y()
-            ground = _smooth(ground_top, 471, y) * standing
-            right_share = _smooth(234, 274, x)
-            left = ground * (1 - right_share) * _smooth(outer_edge, shoe_edge, x)
-            right = ground * right_share * (1 - _smooth(right_shoe_edge, right_outer_edge, x))
+            ground = _smooth(439, 471, y) * pose.walk_blend
+            left = ground * (1 - _smooth(234, 274, x)) * _smooth(155, 194, x)
+            right = ground * _smooth(234, 274, x) * (1 - _smooth(317, 356, x))
             arm_left = _gaussian(x, y, 202, 381, 20, 16) * pose.walk_blend
             arm_right = _gaussian(x, y, 321, 382, 20, 16) * pose.walk_blend
             gaze = _gaussian(x, y, 256, 295, 89, 41) * (1 - _smooth(324, 346, y))
@@ -324,32 +315,6 @@ class OriginalMeshRenderer:
             point.setY(point.y() * (1 - left - right) + (y + left_foot.dy) * left
                        + (y + right_foot.dy) * right
                        + 0.65 * (arm_left * left_arm.dy + arm_right * right_arm.dy))
-
-    def _skin_dance_arms(self, vertices, body_transform, pose):
-        # Keep the atlas's standing fists and sleeves together. Rotate around
-        # each shoulder on the moving torso, with the weight fading into the
-        # bodice and hair. The center of each fist gets the full rotation.
-        arms = ((219, 352, 201, 1), (299, 353, 319, -1))
-        body_x, body_y = self.pivots["body"]
-        grounded = 1 - pose.dance_reach_blend
-        for (shoulder_x, shoulder_y, fist_x, side), lift in zip(arms, pose.dance_arms):
-            lift *= grounded
-            if lift <= 0:
-                continue
-            pivot = body_transform.map(QPointF(shoulder_x - body_x, shoulder_y - body_y))
-            rotation = QTransform()
-            rotation.translate(pivot.x(), pivot.y())
-            rotation.rotate(side * 29 * lift)
-            rotation.translate(-pivot.x(), -pivot.y())
-            for source, point in zip(self.vertices, vertices):
-                y = source.y()
-                if not 340 < y < 439:
-                    continue
-                sleeve = _smooth(340, 372, y) * (1 - _smooth(403, 439, y))
-                weight = sleeve * (1 - _smooth(24, 58, abs(source.x() - fist_x)))
-                if weight:
-                    rotated = rotation.map(point)
-                    point += (rotated - point) * weight
 
     def _grip_triangle(self):
         cached = getattr(self, "_grip_triangle_cache", None)

@@ -1,16 +1,13 @@
 """Attention actions must change visible artwork and move the knocking hand."""
 from dataclasses import replace
-import math
 import os
 from pathlib import Path
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QLineF
 from PySide6.QtWidgets import QApplication
 
-from pet.dance_arms import _ARMS, _arm_joints
 from pet.rig_animator import RigRenderer
 from pet.idle_behavior import IdleBehavior
 from pet.rig_motion import RigMotion, RigPose
@@ -30,7 +27,7 @@ class AttentionRenderingTests(unittest.TestCase):
     def test_gesture_artwork_is_visible_without_replacing_normal_idle(self):
         renderer = self.renderer
         self.assertEqual(renderer.render(RigPose()).toImage(), renderer.base_pixmap.toImage())
-        for action in ("walk", "knock", "hop", "wave", "dance"):
+        for action in ("walk", "knock", "hop", "wave"):
             pose = RigPose(idle_action=action, action_elapsed=1)
             field = {"wave": "hop_blend", "hop": "cheer_lift"}.get(action, action + "_blend")
             setattr(pose, field, 1)
@@ -122,79 +119,6 @@ class AttentionRenderingTests(unittest.TestCase):
             # Includes the hair tuft, headdress, eyes, mouth and chin.
             self.assertEqual(texture.copy(0, 0, 512, 374 - rise), base.copy(0, rise, 512, 374 - rise))
         self.assertEqual(texture.copy(0, 360, 512, 152), standing.copy(0, 360, 512, 152))
-
-    def test_dance_moves_the_original_standing_fists(self):
-        renderer = self.renderer
-        standing = renderer._awake_texture(RigPose(idle_action="walk", walk_blend=1)).toImage()
-        pose = RigPose(idle_action="dance", dance_blend=1)
-        resting = renderer.deformed_vertices(pose)
-        for side, lifts, fist, other in (("left", (1, 0), 192, 320), ("right", (0, 1), 320, 192)):
-            with self.subTest(side=side):
-                lifted = replace(pose, dance_arms=lifts)
-                self.assertEqual(renderer._awake_texture(lifted).toImage(), standing)
-                moved = renderer.deformed_vertices(lifted)
-                for index, point in enumerate(renderer.vertices):
-                    if point.y() == 384 and point.x() == fist:
-                        self.assertGreater(resting[index].y() - moved[index].y(), 10)
-                    if (point.y() == 384 and point.x() == other) or point.y() <= 320:
-                        self.assertEqual(moved[index], resting[index])
-
-    def test_dance_shows_both_fists_beside_the_cheeks_without_waist_duplicates(self):
-        pose = RigPose(idle_action="dance", dance_blend=1, dance_arms=(1, 1))
-        resting = self.renderer.render(pose).toImage()
-        raised = self.renderer.render(replace(pose, dance_reach=1)).toImage()
-
-        def skin_pixels(image, left, top, right, bottom):
-            pixels = set()
-            for y in range(top, bottom):
-                for x in range(left, right):
-                    color = image.pixelColor(x, y)
-                    if (color.alpha() > 220 and color.red() > 190
-                            and color.red() - color.green() > 12 and color.green() - color.blue() > 8):
-                        pixels.add((x, y))
-            return pixels
-
-        for bounds in ((166, 303, 190, 342), (330, 298, 352, 340)):
-            self.assertGreater(len(skin_pixels(raised, *bounds) - skin_pixels(resting, *bounds)), 100)
-        self.assertEqual(skin_pixels(raised, 75, 55, 440, 250), skin_pixels(resting, 75, 55, 440, 250))
-        for bounds in ((180, 362, 222, 402), (296, 362, 340, 405)):
-            self.assertLess(len(skin_pixels(raised, *bounds)), len(skin_pixels(resting, *bounds)) * 0.15)
-
-    def test_dance_keeps_standing_arm_lengths_and_wrist_alignment(self):
-        for arm in _ARMS:
-            shoulder, _, wrist, turn = _arm_joints(arm, 0, 1)
-            rest_upper = QLineF(arm[0], arm[1])
-            rest_forearm = QLineF(arm[1], arm[2])
-            rest_palm = QLineF(arm[2], arm[3])
-            self.assertLess(abs(math.remainder(rest_forearm.angle() - rest_palm.angle(), 360)), 20)
-            self.assertLess(QLineF(wrist, arm[2]).length(), 0.01)
-            self.assertEqual(turn, 0)
-            for frame in range(1, 61):
-                root, next_elbow, next_wrist, turn = _arm_joints(arm, frame / 60, 1)
-                upper = QLineF(root, next_elbow)
-                forearm = QLineF(next_elbow, next_wrist)
-                self.assertEqual(root, shoulder)
-                self.assertAlmostEqual(upper.length(), rest_upper.length())
-                self.assertAlmostEqual(forearm.length(), rest_forearm.length())
-                bend = arm[-1] * math.remainder(upper.angle() - forearm.angle(), 360)
-                self.assertGreaterEqual(bend, 0)
-                self.assertLess(bend, 30)
-                self.assertAlmostEqual(turn, math.remainder(rest_forearm.angle() - forearm.angle(), 360))
-                self.assertLess(QLineF(wrist, next_wrist).length(), 6)
-                wrist = next_wrist
-            self.assertLess(wrist.y(), shoulder.y() - 15)
-
-    def test_dance_side_steps_keep_the_shoe_mesh_from_folding(self):
-        motion = RigMotion(seed=137)
-        duration = IdleBehavior.DANCE_SECONDS
-        for frame in range(round(duration * 30) + 1):
-            elapsed = frame / 30
-            pose = motion.step(1 / 30, "idle", idle_action="dance", action_elapsed=elapsed, action_duration=duration)
-            vertices = self.renderer.deformed_vertices(pose)
-            for triangle in self.renderer.triangles:
-                a, b, c = (vertices[index] for index in triangle)
-                cross = (b.x() - a.x()) * (c.y() - a.y()) - (b.y() - a.y()) * (c.x() - a.x())
-                self.assertGreater(cross, 0, (elapsed, triangle))
 
 
 if __name__ == "__main__":

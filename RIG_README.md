@@ -39,7 +39,6 @@ Windows 也可沿用 `scripts/windows/start-pet.cmd`。默认启动大肥鱼，�
 - 敲敲屏幕：朝前轻敲几下，配合短暂的接触涟漪。
 - 坐着乐：先眯眼、耸肩举手，再轻晃两下脚尖。接上暗号或完成任务时也会这样笑。
 - 偷吃白米饭：偶尔会左右张望、端碗扒饭、藏碗嚼两下。端着碗时点击，她会愣一下把碗收起来。
-- 跳舞：原地起身踩几拍小碎步，小幅侧转后先抬肘，再按站姿原有的手臂长度把小拳头举到脸颊两侧，最后放下手笑着坐回去。每次约 5.2 秒。
 
 点击、拖拽、切换角色、打开菜单或收到工作状态时会打断小动作。走动被打断后停在当前位置，避免点击时突然跳回旧起点。睡觉、提问、阅读、书写、执行或生气时不随机播放待机动作。
 
@@ -51,7 +50,7 @@ Windows 也可沿用 `scripts/windows/start-pet.cmd`。默认启动大肥鱼，�
 python scripts/preview-rig.py
 ```
 
-预览窗口可切换 11 种状态和走动、敲屏幕、坐着乐、跳舞 4 种待机动作，可暂停、重置、减小动作幅度，并点击角色查看回弹。拖动状态会模拟摇摆，待机动作循环播放，重置会回到本轮动作的开头。预览器不连接 IPC，不更改真实桌宠位置，也不读写用户桌宠配置。
+预览窗口可切换 11 种状态和走动、敲屏幕、坐着乐 3 种待机动作，可暂停、重置、减小动作幅度，并点击角色查看回弹。拖动状态会模拟摇摆，待机动作以 4.8 秒循环；重置会回到本轮动作的开头。预览器不连接 IPC，不更改真实桌宠位置，也不读写用户桌宠配置。
 
 预览窗口与 PNG 导出仅展示走路步态；实际运行桌宠时才会在附近左右移动。`--action` 仅可与 `--phase idle` 搭配，省略 `--phase` 时默认即为 `idle`。
 
@@ -65,40 +64,10 @@ python scripts/preview-rig.py --export-dir preview/done --phase done --seconds 4
 python scripts/preview-rig.py --export-dir preview/walk --action walk --seconds 5 --fps 30
 python scripts/preview-rig.py --export-dir preview/knock --action knock --seconds 5 --fps 30
 python scripts/preview-rig.py --export-dir preview/hop --action hop --seconds 5 --fps 30
-python scripts/preview-rig.py --export-dir preview/dance --action dance --fps 30
 python scripts/preview-rig.py --export-dir preview/angry --phase angry --seconds 4 --fps 30
 ```
 
-每次导出所选状态或动作的 `frame_0000.png` 等文件和包含全部 15 个预览项目的 `contact-sheet.png`，自动使用 Qt 无窗口模式。动作会在 `--seconds` 指定的时长内播放一轮，默认 4 秒，跳舞默认 5.2 秒。重复使用同一输出目录会替换其中旧的 `frame_XXXX.png`，建议每个状态或动作使用独立目录。
-
-## Live2D 待机和舞蹈预览
-
-预览使用可选的 `live2d-py` Native Cubism 封装。使用与桌宠相同的 Python 安装依赖，再把 `DAFEIYU_LIVE2D_MODEL` 指向导出的 `.model3.json`。模型的 `.moc3` 和纹理保存在该 JSON 所声明的相对路径下。当前测试的 `1.1.1` 预编译包适用于 Windows x64 和 macOS 26 及以上，要求 CPython 3.11 或以上。
-
-```powershell
-python -m pip install live2d-py==1.1.1
-$env:DAFEIYU_LIVE2D_MODEL = 'C:\models\Dafeiyu\Dafeiyu.model3.json'
-python pet_app.py
-```
-
-```sh
-python -m pip install live2d-py==1.1.1
-DAFEIYU_LIVE2D_MODEL="$HOME/models/Dafeiyu/Dafeiyu.model3.json" python pet_app.py
-```
-
-普通待机使用模型的 `Idle` 动作和自动眨眼。随机抽到跳舞后，播放模型的 `Dance` 动作。拖动、工作、专注、其他待机动作和企鹅走现有的 PNG 绘制。模型文件缺失或 OpenGL 初始化失败时也使用现有绘制。
-
-工程里的 `pet/characters/dafeiyu/live2d/dance.motion3.json` 是 5.2 秒舞蹈曲线。模型具备下表参数且没有自带 `Dance` 动作时，程序自动加载这条曲线。抬手参数的 `1` 对应原有短手能到达的脸颊两侧，肩、肘、袖口与拳头由同一个抬手参数绑定。
-
-| 参数 | 绑定范围 |
-| --- | --- |
-| `ParamWeightShift` | `-1` 左侧重心，`0` 中立，`1` 右侧重心 |
-| `ParamBodyAngleZ` | 身体摆角，建议 `-10°` 至 `10°` |
-| `ParamAngleZ` | 头部摆角，建议 `-10°` 至 `10°` |
-| `ParamArmRaiseL`、`ParamArmRaiseR` | `0` 腰边到 `1` 抬到脸颊旁 |
-| `ParamFootLiftL`、`ParamFootLiftR` | `0` 落地到 `1` 抬脚 |
-
-长发和裙摆可以在 Cubism 中绑到身体角度的物理输入。角色分层 PSD 供 Cubism Editor 建模，完成绑定后导出模型供桌宠加载。
+每次导出所选状态或动作的 `frame_0000.png` 等文件和包含全部 14 种预览项目的 `contact-sheet.png`，默认 120 帧，自动使用 Qt 无窗口模式。动作会在 `--seconds` 指定的时长内播放一轮。重复使用同一输出目录会替换其中旧的 `frame_XXXX.png`，建议每个状态或动作使用独立目录。
 
 ## 调整动画
 
