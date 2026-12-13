@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-import json
+import zipfile
 from pet.resources import DAFEIYU_DIR
 
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt
@@ -226,23 +226,47 @@ def surface(kind="paper"):
     return widget
 
 
-@lru_cache(maxsize=10)
+# Handpicked stills from the desktop clips. The crop is in 360px frame coordinates.
+_PORTRAITS = {
+    "avatar": ("idle", 0, QRect(72, 55, 216, 216)),
+    "idle": ("idle", 0, QRect(38, 55, 284, 284)),
+    "reading": ("read", 136, QRect(38, 55, 284, 284)),
+    "thinking": ("think", 108, QRect(34, 45, 292, 292)),
+    "wave": ("wave", 108, QRect(38, 55, 284, 284)),
+}
+
+
+@lru_cache(maxsize=16)
 def _sprite(phase, size):
-    path = DAFEIYU_DIR
+    clip, index, crop = _PORTRAITS.get(phase, _PORTRAITS["idle"])
     try:
-        manifest = json.loads((path / "atlas.json").read_text(encoding="utf-8"))
-        frame = manifest["frames"][manifest["phases"][phase][0]]
-        atlas = QImage(str(path / manifest["image"]))
-        art = atlas.copy(QRect(*frame["rect"]))
-        art = art.scaled(size * 2, size * 2, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        art.setDevicePixelRatio(2)
-        return art
-    except (OSError, KeyError, ValueError, IndexError):
-        return QImage()
+        with zipfile.ZipFile(DAFEIYU_DIR / "clips" / (clip + ".zip")) as archive:
+            art = QImage.fromData(archive.read(str(index)), "WEBP")
+    except (OSError, KeyError, zipfile.BadZipFile):
+        art = QImage()
+    if art.isNull():
+        return _sprite("idle", size) if clip != "idle" else QImage()
+
+    art = art.copy(crop).scaled(size * 2, size * 2, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    if phase == "avatar":
+        tile = QImage(art.size(), QImage.Format_ARGB32_Premultiplied)
+        tile.fill(Qt.transparent)
+        painter = QPainter(tile)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#dceaff"))
+        painter.drawRoundedRect(QRectF(tile.rect()), size * 0.45, size * 0.45)
+        painter.setCompositionMode(QPainter.CompositionMode_SourceAtop)
+        painter.drawImage(0, 0, art)
+        painter.end()
+        art = tile
+    art.setDevicePixelRatio(2)
+    return art
 
 
 def character(phase, size):
     portrait = QLabel()
+    portrait.setAccessibleName("大肥鱼")
     portrait.setFixedSize(size, size)
     portrait.setAlignment(Qt.AlignCenter)
     portrait.setPixmap(QPixmap.fromImage(_sprite(phase, size)))

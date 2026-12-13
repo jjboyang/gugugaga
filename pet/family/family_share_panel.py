@@ -134,8 +134,7 @@ class ChatMessage(QWidget):
             row.addWidget(self.bubble, 0, Qt.AlignTop)
             row.addWidget(avatar, 0, Qt.AlignTop)
         else:
-            avatar = character("reading", 30)
-            avatar.setAccessibleName("大肥鱼")
+            avatar = character("avatar", 30)
             row.addWidget(avatar, 0, Qt.AlignTop)
             row.addWidget(self.bubble, 0, Qt.AlignTop)
             row.addStretch()
@@ -188,7 +187,7 @@ class FamilySharePanel(QDialog):
         heading = QHBoxLayout(chat_header)
         heading.setContentsMargins(16, 8, 14, 8)
         heading.setSpacing(9)
-        heading.addWidget(character("reading", 36))
+        heading.addWidget(character("avatar", 36))
         heading.addWidget(label("大肥鱼", "chatTitle"))
         heading.addStretch()
         self.model_status = button("")
@@ -253,7 +252,7 @@ class FamilySharePanel(QDialog):
         self.empty.setObjectName("chatEmpty")
         empty_layout = QVBoxLayout(self.empty)
         empty_layout.setAlignment(Qt.AlignCenter)
-        empty_layout.addWidget(character("thinking", 74), 0, Qt.AlignHCenter)
+        empty_layout.addWidget(character("wave", 74), 0, Qt.AlignHCenter)
         empty_layout.addWidget(label("有想说的话，就来找她聊聊。", "muted"), 0, Qt.AlignHCenter)
         self.pages.addWidget(self.empty)
 

@@ -133,7 +133,7 @@ class DiscoveryNote(QScrollArea):
         reaction_layout = QHBoxLayout(reaction_card)
         reaction_layout.setContentsMargins(10, 8, 12, 8)
         reaction_layout.setSpacing(9)
-        reaction_layout.addWidget(character("thinking", 37), 0, Qt.AlignTop)
+        reaction_layout.addWidget(character("avatar", 37), 0, Qt.AlignTop)
         thoughts = QVBoxLayout()
         thoughts.setSpacing(2)
         thoughts.addWidget(label("大肥鱼说", "muted"))
