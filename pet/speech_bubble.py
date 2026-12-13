@@ -9,7 +9,7 @@ from PySide6.QtCore import QEasingCurve, QPointF, QRect, QRectF, QSize, Qt, QTim
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QLineEdit, QPushButton, QWidget
 
-from pet.exploration import QUESTION_LIMIT
+from pet.explore.exploration import QUESTION_LIMIT
 from pet.memory_movie import MemoryMovie
 
 

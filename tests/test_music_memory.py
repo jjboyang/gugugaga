@@ -15,8 +15,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication, QPushButton
 
-from pet.music_history import ListeningHistory, MusicMemory, Observation
-from pet.music_sources import PlayingTrack, _linux_track, _mac_track, _windows_track, read_playback
+from pet.music.music_history import ListeningHistory, MusicMemory, Observation
+from pet.music.music_sources import PlayingTrack, _linux_track, _mac_track, _windows_track, read_playback
 from pet.window import PetWindow
 
 
@@ -28,13 +28,13 @@ class MusicSourcesTests(unittest.TestCase):
             ("Playing", "spotify", "本地视频", "作者", "file:///movies/video.mp4"),
             ("Playing", "player", "  晚上的歌  ", "歌手", "file:///music/A%20B.flac"),
         ]
-        with patch("pet.music_sources._command", return_value="\n".join("\x1f".join(row) for row in rows)):
+        with patch("pet.music.music_sources._command", return_value="\n".join("\x1f".join(row) for row in rows)):
             playing = _linux_track()
         self.assertEqual(playing, PlayingTrack("晚上的歌", "歌手", "player"))
 
     def test_mpris_reads_music_app_without_local_url(self):
         row = ("Playing", "spotify", "秋天", "歌手", "")
-        with patch("pet.music_sources._command", return_value="\x1f".join(row)):
+        with patch("pet.music.music_sources._command", return_value="\x1f".join(row)):
             playing = _linux_track()
         self.assertEqual(playing, PlayingTrack("秋天", "歌手", "spotify"))
 
@@ -44,9 +44,9 @@ class MusicSourcesTests(unittest.TestCase):
         sessions = [playing | {"playing": False}, playing | {"isAdvertisement": True},
                     playing | {"bundleIdentifier": "com.apple.Safari"}, playing]
         binary = "/opt/homebrew/bin/media-control"
-        with patch("pet.music_sources.sys", SimpleNamespace(platform="darwin")), \
-                patch("pet.music_sources.shutil.which", side_effect=(None, binary)) as lookup, \
-                patch("pet.music_sources._command", return_value=json.dumps(sessions)) as command:
+        with patch("pet.music.music_sources.sys", SimpleNamespace(platform="darwin")), \
+                patch("pet.music.music_sources.shutil.which", side_effect=(None, binary)) as lookup, \
+                patch("pet.music.music_sources._command", return_value=json.dumps(sessions)) as command:
             track = read_playback()
         self.assertEqual(track, PlayingTrack("海边", "歌手", bundle))
         self.assertEqual(lookup.call_count, 2)
@@ -63,8 +63,8 @@ class MusicSourcesTests(unittest.TestCase):
             (binary, [subprocess.TimeoutExpired("media-control", 3), local]),
         ):
             with self.subTest(response=responses[0]), \
-                    patch("pet.music_sources.shutil.which", return_value=available), \
-                    patch("pet.music_sources._command", side_effect=responses):
+                    patch("pet.music.music_sources.shutil.which", return_value=available), \
+                    patch("pet.music.music_sources._command", side_effect=responses):
                 track = _mac_track()
             self.assertEqual(track, PlayingTrack("本地歌曲", "作者", "com.apple.Music"))
 
@@ -205,8 +205,8 @@ class MusicMemoryTests(unittest.TestCase):
         self.assertEqual([row["title"] for row in reopened.songs(yesterday)], [song.title])
 
     def test_mac_listening_panel_hints_at_qq_music_setup_when_needed(self):
-        with patch("pet.music_history.sys", SimpleNamespace(platform="darwin")), \
-                patch("pet.music_history.mac_media_control_path", return_value=None) as lookup:
+        with patch("pet.music.music_history.sys", SimpleNamespace(platform="darwin")), \
+                patch("pet.music.music_history.mac_media_control_path", return_value=None) as lookup:
             self.memory.open_panel()
             self.assertFalse(self.memory.panel.qq_music_setup.isVisible())
             self.enable()
@@ -233,10 +233,10 @@ class MusicMemoryTests(unittest.TestCase):
         track = PlayingTrack("继续播放", "歌手", "music-player")
         start = datetime(2026, 11, 24, 18, 30)
         seconds = 0
-        with patch("pet.music_history.time.monotonic", side_effect=lambda: seconds), \
-                patch("pet.music_history.datetime", wraps=datetime) as wall, \
-                patch("pet.music_history.Thread", side_effect=lambda **kw: SimpleNamespace(start=kw["target"])), \
-                patch("pet.music_history.read_playback", return_value=track) as read:
+        with patch("pet.music.music_history.time.monotonic", side_effect=lambda: seconds), \
+                patch("pet.music.music_history.datetime", wraps=datetime) as wall, \
+                patch("pet.music.music_history.Thread", side_effect=lambda **kw: SimpleNamespace(start=kw["target"])), \
+                patch("pet.music.music_history.read_playback", return_value=track) as read:
             wall.now.side_effect = lambda: start + timedelta(seconds=seconds)
             self.memory._tick()
             read.assert_not_called()

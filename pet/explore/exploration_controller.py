@@ -1,0 +1,1089 @@
+"""Schedule bounded background outings without blocking the pet window."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+from queue import Empty, SimpleQueue
+import random
+import shutil
+import sqlite3
+import subprocess
+from threading import Event, Thread
+import time
+
+from PySide6.QtCore import QObject, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QImage
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+
+from pet.explore.exploration import (
+    BILIBILI_DOMAIN, DAILY_LIMIT_REACHED, Activity, AgentConnection, ExplorationDiary,
+    ExplorationQuotaWait, ExplorationWebsite, choose_activity, choose_website, exploration_source,
+    read_url, within_website,
+)
+from pet.explore.exploration_agents import (
+    DEEPSEEK_ASR_ENDPOINT, DEEPSEEK_CHAT_ENDPOINT, DEEPSEEK_FETCH_ENDPOINT, build_audio_request,
+    build_request, build_website_reaction, parse_result, parse_website_reaction, parse_website_search,
+    read_audio_transcript, read_website_page, website_links,
+)
+from pet.explore.exploration_growth import FFMPEG_HELP, SHARE_LEARN_DAYS, ffmpeg_install_command
+from pet.explore.exploration_methods import practice
+from pet.explore.exploration_panel import AgentSettingsPanel, ExplorationPanel, GrowthPanel, WebsiteSettingsPanel
+from pet.explore.exploration_pictures import PICTURE_TIMEOUT, PictureCandidate, collect_pictures
+from pet.explore.exploration_video import AudioSample, TimedText, VIDEO_TIMEOUT, VideoMaterial, collect_video, video_page
+from pet.family.family_share_panel import FamilyShareController
+from pet.family.family_shares import compact
+
+
+IDLE_BEFORE_EXPLORING = 10 * 60
+OUTING_INTERVAL = 15 * 60
+INVITATION_INTERVAL = (15 * 60, 45 * 60)
+INVITATION_QUIET_SECONDS = 30
+LEARNED_SHARE_QUIET_SECONDS = 3 * 60
+INVITATION_HOLD_MS = 8000
+DAILY_INVITATION_LIMIT = 3
+REQUEST_TIMEOUT_MS = 40_000
+SITE_SEARCH_TIMEOUT_MS = 12_000
+FETCH_TIMEOUT_MS = 8_000
+ASR_TIMEOUT_MS = 24_000
+MAX_RESPONSE_BYTES = 512 * 1024
+DIARY_ERROR = "探索日记暂时读写不了。"
+KEY_ERROR = "系统钥匙串不可用。请解锁钥匙串后再试。"
+TRANSCRIPTION_DISABLED = "已关闭公开视频转写。"
+
+
+@dataclass
+class Outing:
+    id: int
+    agent: AgentConnection
+    automatic: bool
+    activity: Activity
+    website: ExplorationWebsite | None = None
+    stage: str = "agent"
+    page_url: str = ""
+    results: list = field(default_factory=list)
+    links: list = field(default_factory=list)
+    pictures: list[PictureCandidate] = field(default_factory=list)
+    timed_text: list[TimedText] = field(default_factory=list)
+    audio: list[AudioSample] = field(default_factory=list)
+    video_status: str = ""
+    stream: tuple[str, float] | None = None
+    blocked_video: str = ""
+    alternative_tried: bool = False
+
+
+@dataclass
+class PracticeJob:
+    row: sqlite3.Row
+    steps: tuple[str, ...]
+    lease: float
+    cancelled: Event
+    result: SimpleQueue
+
+
+class SystemCredentials:
+    SERVICE = "gugugaga.dafeiyu.agents"
+    NATIVE_BACKENDS = {
+        "keyring.backends.macOS", "keyring.backends.Windows", "keyring.backends.SecretService",
+        "keyring.backends.kwallet", "keyring.backends.libsecret",
+    }
+
+    @classmethod
+    def _backend(cls):
+        from keyring import get_keyring
+
+        backend = get_keyring()
+        choices = backend.backends if type(backend).__module__ == "keyring.backends.chainer" else [backend]
+        for choice in choices:
+            if type(choice).__module__ in cls.NATIVE_BACKENDS:
+                return choice
+        raise RuntimeError(KEY_ERROR)
+
+    def get(self, connection_id):
+        return self._backend().get_password(self.SERVICE, connection_id)
+
+    def set(self, connection_id, secret):
+        backend = self._backend()
+        if secret:
+            backend.set_password(self.SERVICE, connection_id, secret)
+        elif backend.get_password(self.SERVICE, connection_id) is not None:
+            backend.delete_password(self.SERVICE, connection_id)
+
+
+class ExplorationController(QObject):
+    def __init__(self, window, rig, *, is_active, diary_path=None, credentials=None, music_topics=None):
+        super().__init__(window)
+        self.window = window
+        self.rig = rig
+        self.is_active = is_active
+        self.music_topics = music_topics
+        self.credentials = credentials if credentials is not None else SystemCredentials()
+        self.rng = random.Random()
+        self.panel = None
+        self.growth_panel = None
+        self.growth_status = ""
+        self.ffmpeg_install = None
+        self.settings_panel = None
+        self._displayed_quota_day = None
+        self.reply = None
+        self.media_job = None
+        self.practice_job = None
+        self.next_practice_check = 0.0
+        self.outing = None
+        self.buffer = bytearray()
+        self.request_key = ""
+        self.request_error = ""
+        self.status = ""
+        self.last_touch = time.monotonic()
+        self.next_outing = 0.0
+        self._automatic_quota_wait = None
+        self.invitation = None
+        self.invitation_day = None
+        self.next_invitation = 0.0
+        self.closing = False
+        path = diary_path if diary_path is not None else Path(os.environ.get(
+            "DESKTOP_PET_EXPLORATION_PATH", str(Path.home() / ".desktop-pet" / "exploration.sqlite3"),
+        ))
+        try:
+            self.diary = ExplorationDiary(path)
+        except (OSError, sqlite3.Error):
+            self.diary = None
+            self.status = DIARY_ERROR
+        self.family_share = FamilyShareController(
+            window, self.diary.family_shares if self.diary else None, is_active,
+            chat_agent=self._family_chat_agent, read_key=self._read_key, open_settings=self.open_settings,
+            chat_experience=self.diary.chat_experience if self.diary else None,
+        )
+
+        self.network = QNetworkAccessManager(self)
+        self.deadline = QTimer(self)
+        self.deadline.setSingleShot(True)
+        self.deadline.timeout.connect(lambda: self._abort_request("这次逛得有点久，下次再去。"))
+        self.media_timer = QTimer(self)
+        self.media_timer.setInterval(70)
+        self.media_timer.timeout.connect(self._check_media)
+        window.exploration_requested.connect(self.open_panel)
+        window.interaction_started.connect(self._touched)
+        window.drag_started.connect(self._cancel_invitation)
+
+        self.timer = QTimer(self)
+        self.timer.setInterval(1000)
+        self.timer.timeout.connect(self._tick)
+        if self.diary is not None:
+            self.timer.start()
+
+    def open_panel(self, *, entry_id=None):
+        if not self.is_active():
+            return
+        self._cancel_invitation()
+        if self.panel is None:
+            self.panel = ExplorationPanel(self)
+        self._refresh()
+        if entry_id is not None:
+            for index, entry in enumerate(self.panel.entries):
+                if entry["id"] == entry_id:
+                    self.panel.history.setCurrentRow(index)
+                    break
+        self.panel.show()
+        self.panel.raise_()
+        self.panel.activateWindow()
+        self.panel.begin_reading()
+
+    def open_settings(self):
+        if self.diary is None or self.settings_panel is not None:
+            return
+        try:
+            self.settings_panel = AgentSettingsPanel(self, self.panel)
+            self.settings_panel.exec()
+        except sqlite3.Error:
+            self.status = DIARY_ERROR
+        finally:
+            self.settings_panel = None
+            self._refresh()
+
+    def open_growth(self, *, goal_id=None):
+        if not self.is_active() or self.diary is None or self.closing:
+            return
+        self._touched()
+        self._cancel_invitation()
+        if self.growth_panel is None:
+            self.growth_panel = GrowthPanel(self, self.panel or self.window)
+        self._refresh_growth(force=True)
+        if goal_id is not None:
+            self.growth_panel.select_goal(goal_id)
+        self.growth_panel.show()
+        self.growth_panel.raise_()
+        self.growth_panel.activateWindow()
+
+    def _sync_ffmpeg(self):
+        if self.ffmpeg_install is None and shutil.which("ffmpeg"):
+            with self.diary.db:
+                return self.diary.growth.ffmpeg_ready()
+        return 0
+
+    def _refresh_growth(self, *, force=False):
+        if self.growth_panel is None or self.diary is None or (not force and not self.growth_panel.isVisible()):
+            return
+        try:
+            self._sync_ffmpeg()
+            self.growth_panel.refresh(
+                self.diary.growth.rows(), self.growth_status, ffmpeg=bool(shutil.which("ffmpeg")),
+                can_install=ffmpeg_install_command() is not None,
+                installing=self.ffmpeg_install is not None or self._installation_running(time.time()),
+                transcription=self.diary.growth.transcription_allowed(),
+                connected=bool(self._available_agents()),
+                feedback_days=self.diary.growth.sharing_feedback_days(),
+                methods=self.diary.methods.learned(), needs=self.diary.methods.recent_needs(),
+                waiting_trial=self.diary.methods.waiting(),
+            )
+        except sqlite3.Error:
+            self.growth_panel.status.setText(DIARY_ERROR)
+            self.growth_panel.status.show()
+
+    def choose_growth_action(self, goal_id, action):
+        if not self.is_active() or self.diary is None or self.closing:
+            return
+        self._touched()
+        self.growth_status = ""
+        try:
+            if action == "check":
+                self._sync_ffmpeg()
+                self.growth_status = ("可以继续读视频了。" if shutil.which("ffmpeg")
+                                      else "暂时没在系统路径上找到 FFmpeg。刚装好时可以重启桌宠再检查。")
+            elif action == "help":
+                QDesktopServices.openUrl(QUrl(FFMPEG_HELP))
+            elif action == "install":
+                self._install_ffmpeg(goal_id)
+            else:
+                with self.diary.db:
+                    changed = self.diary.growth.choose(goal_id, action)
+                if not changed:
+                    self.growth_status = "这件事的状态已变更，或我手上还有三个要跟进的事。"
+        except sqlite3.Error:
+            self.growth_status = DIARY_ERROR
+        self._refresh_growth()
+
+    def _installation_running(self, now):
+        return self.diary.growth.install_running(now) or self.diary.methods.install_running(now)
+
+    def choose_trial_action(self, trial_id, install):
+        if self.diary is None or self.closing or not self.is_active() or trial_id is None:
+            return
+        try:
+            if install:
+                self._install_ffmpeg(None, trial_id=trial_id)
+            else:
+                self.diary.methods.pause_waiting(trial_id, time.time())
+        except sqlite3.Error:
+            self.growth_status = DIARY_ERROR
+        self._refresh_growth()
+
+    def _install_ffmpeg(self, goal_id, *, trial_id=None):
+        if self._sync_ffmpeg() or shutil.which("ffmpeg"):
+            self.growth_status = "已经找到 FFmpeg 了。"
+            return
+        command = ffmpeg_install_command()
+        if command is None:
+            self.growth_status = "这台电脑需要按安装说明操作。"
+            return
+        started = time.time()
+        with self.diary.db:
+            self.diary.db.execute("BEGIN IMMEDIATE")
+            reserved = not self._installation_running(started) and (
+                self.diary.methods.begin_install(trial_id, started) if trial_id is not None
+                else self.diary.growth.begin_install(goal_id, started))
+        if not reserved:
+            self.growth_status = "安装正在进行，或这条请求已经处理过了。"
+            return
+        try:
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)
+        except OSError:
+            with self.diary.db:
+                self._finish_install_reservation(goal_id, trial_id, started)
+            self.growth_status = "没能启动系统包管理器，可以查看安装说明。"
+            return
+        self.ffmpeg_install = (process, goal_id, trial_id, started)
+        self.growth_status = "安装已交给系统包管理器。"
+
+    def _finish_install_reservation(self, goal_id, trial_id, started):
+        if trial_id is None:
+            self.diary.growth.finish_install(goal_id, started)
+        else:
+            self.diary.methods.finish_install(trial_id, started)
+
+    def _check_ffmpeg_install(self):
+        if self.ffmpeg_install is None:
+            return
+        process, goal_id, trial_id, started = self.ffmpeg_install
+        result = process.poll()
+        if result is None:
+            return
+        with self.diary.db:
+            self._finish_install_reservation(goal_id, trial_id, started)
+        self.ffmpeg_install = None
+        self.next_practice_check = 0
+        if self._sync_ffmpeg() or shutil.which("ffmpeg"):
+            self.growth_status = "FFmpeg 已就绪，我下次会接着找。"
+        elif result == 0:
+            self.growth_status = "包管理器已完成。请重启桌宠，让我重新检测 FFmpeg。"
+        else:
+            self.growth_status = "包管理器没完成安装，可以查看安装说明或重试。"
+        self._refresh_growth()
+
+    def open_websites(self):
+        if self.diary is None:
+            return
+        try:
+            WebsiteSettingsPanel(self, self.panel).exec()
+        except sqlite3.Error:
+            self.status = DIARY_ERROR
+        self._refresh()
+
+    def remove_website(self, domain):
+        self.diary.remove_website(domain)
+        if self.practice_job and self.practice_job.row["domain"] == domain:
+            self._stop_practice()
+        if self.outing and self.outing.website and self.outing.website.domain == domain:
+            self._cancel("已移除这个探索网站。")
+
+    def save_settings(self, settings):
+        try:
+            self.diary.save_settings(settings)
+        except ValueError as error:
+            return str(error)
+        except sqlite3.Error:
+            return DIARY_ERROR
+        if not settings.automatic and self.practice_job and self.practice_job.row["automatic"]:
+            self._stop_practice()
+        if not settings.automatic and self.outing and self.outing.automatic:
+            self._cancel("已暂停自动探索。")
+        elif not settings.transcribe_public_video and self.outing and self.outing.stage == "transcribe":
+            self.outing.audio.clear()
+            self._cancel(TRANSCRIPTION_DISABLED)
+        if not settings.invite_to_share:
+            self._cancel_invitation()
+        self._automatic_quota_wait = None
+        self.status = ""
+        self._refresh()
+        return ""
+
+    def save_connection(self, connection, old, secret):
+        try:
+            connection.validate()
+            if secret and (not secret.isascii() or any(not 32 < ord(char) < 127 for char in secret)):
+                raise ValueError("API Key 的格式有误。")
+        except ValueError as error:
+            return str(error)
+        error = self._update_connection(connection.id, old, secret,
+                                        lambda: self.diary.save_connection(connection))
+        if not error and self.practice_job and self.practice_job.row["agent_id"] == connection.id:
+            self._stop_practice()
+        if not error and self.outing and self.outing.agent.id == connection.id:
+            self._cancel("连接设置已更新。")
+        return error
+
+    def remove_connection(self, connection):
+        error = self._update_connection(connection.id, connection, "" if connection.has_key else None,
+                                        lambda: self.diary.remove_connection(connection.id))
+        if not error and self.practice_job and self.practice_job.row["agent_id"] == connection.id:
+            self._stop_practice()
+        if not error and self.outing and self.outing.agent.id == connection.id:
+            self._cancel("已移除此连接。")
+        return error
+
+    def _update_connection(self, connection_id, old, secret, write):
+        previous_secret = None
+        if secret is not None:
+            try:
+                previous_secret = self.credentials.get(connection_id) if old and old.has_key else None
+                self.credentials.set(connection_id, secret)
+            except Exception:
+                return KEY_ERROR
+        try:
+            write()
+        except (ValueError, sqlite3.Error):
+            if secret is not None:
+                try:
+                    self.credentials.set(connection_id, previous_secret)
+                except Exception:
+                    return "连接更新失败，钥匙串也未能恢复。请重新保存此连接的 API Key。"
+            return DIARY_ERROR
+        self.status = ""
+        self._refresh()
+        return ""
+
+    def _available_agents(self, automatic=False):
+        return [agent for agent in self.diary.connections()
+                if agent.enabled and (not automatic or agent.background)]
+
+    def _family_chat_agent(self):
+        agents = self._available_agents() if self.diary else []
+        return next((agent for provider in ("deepseek", "openai") for agent in agents
+                     if agent.provider == provider), None)
+
+    def start_exploring(self, *, automatic=False):
+        if self.outing is not None or not self.is_active() or self.diary is None or self.closing:
+            return
+        now = datetime.now()
+        try:
+            settings = self.diary.settings()
+            if automatic and not settings.automatic:
+                return
+            agents = self._available_agents(automatic)
+            if not agents:
+                if not automatic:
+                    self.status = "先在「Agent 连接」里添加一个可用的连接。"
+                    self._refresh()
+                return
+            capabilities = sorted({agent.capability for agent in agents})
+            if self.panel is not None and not automatic:
+                self.panel.finish_reading()
+            today = now.date()
+            tastes = self.diary.personal_tastes(today)
+            music = self.music_topics(today) if self.music_topics else ()
+            activity = self.diary.question_activity(capabilities)
+            if activity is None:
+                self._sync_ffmpeg()
+                activity = self.diary.goal_activity(capabilities)
+            if activity is None:
+                activity = choose_activity(self.diary.recent(), capabilities, self.rng, music=music,
+                                           videos=self.diary.watched_topics(today), tastes=tastes,
+                                           shares=self.diary.family_shares.topics(),
+                                           known_questions=self.diary.growth.known_questions())
+            matching = [agent for agent in agents if agent.capability == activity.capability]
+            direct = next((agent for agent in matching if activity.retry_url and agent.provider == "deepseek"), None)
+            agent = direct or self.rng.choice(matching)
+            agent.validate()
+            website = None
+            retry_url = ""
+            if agent.provider == "deepseek":
+                sites = self.diary.websites()
+                target = read_url(activity.retry_url) if activity.retry_url else None
+                original = next((site for site in sites if target and within_website(target.hostname, site.domain)), None)
+                if original and video_page(activity.retry_url):
+                    website, retry_url = original, activity.retry_url
+                else:
+                    avoid = read_url(activity.avoid_url) if activity.avoid_url else None
+                    alternatives = [site for site in sites if avoid and not within_website(avoid.hostname, site.domain)]
+                    website = choose_website(alternatives or sites, now.timestamp())
+                if website is None:
+                    raise ValueError("先在「探索网站」里加一个网站，我再去逛。")
+                if website.kind == "learned" and website.topic and not activity.from_memory:
+                    activity = Activity(website.topic, activity.capability, website.topic)
+            activity = replace(activity, familiar_details=tuple(detail for detail, _ in tastes[:6]))
+            key = self._read_key(agent)
+            if key is None:
+                self._refresh()
+                return
+            outing_id = self.diary.reserve(agent, activity, now.timestamp(), now.date().isoformat(),
+                                          settings.daily_limit, website=website, automatic=automatic)
+        except ExplorationQuotaWait as wait:
+            self.status = str(wait)
+            self._automatic_quota_wait = (wait.retry_at, self.status)
+            self._refresh()
+            return
+        except ValueError as error:
+            self.status = str(error)
+            self._refresh()
+            return
+        except sqlite3.Error:
+            self.status = DIARY_ERROR
+            self._refresh()
+            return
+
+        self.next_outing = time.monotonic() + OUTING_INTERVAL
+        self.outing = Outing(outing_id, agent, automatic, activity, website)
+        self.request_key = key
+        if retry_url:
+            self.outing.page_url = retry_url
+            self._post(DEEPSEEK_FETCH_ENDPOINT, {"url": retry_url}, stage="fetch")
+        else:
+            self._post(agent.endpoint, build_request(agent, activity, website=website),
+                       stage="search" if website else "agent")
+        where = f"在 {website.domain} " if website else "在"
+        self.status = f"我正{where}找「{activity.topic}」。"
+        self.rig.set_exploring(True)
+        self._refresh()
+
+    def _post(self, endpoint, body, *, stage, content_type="application/json"):
+        self.outing.stage = stage
+        request = QNetworkRequest(QUrl(endpoint))
+        request.setRawHeader(b"Content-Type", content_type.encode("ascii"))
+        accept = b"text/event-stream" if self.outing.agent.provider == "dify" else b"application/json"
+        request.setRawHeader(b"Accept", accept)
+        if self.request_key:
+            request.setRawHeader(b"Authorization", f"Bearer {self.request_key}".encode("ascii"))
+        request.setAttribute(QNetworkRequest.RedirectPolicyAttribute, QNetworkRequest.ManualRedirectPolicy)
+        payload = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self.buffer.clear()
+        self.request_error = ""
+        self.reply = self.network.post(request, payload)
+        self.reply.setReadBufferSize(MAX_RESPONSE_BYTES + 1)
+        self.reply.readyRead.connect(self._read)
+        self.reply.finished.connect(self._finished)
+        timeout = {"site_search": SITE_SEARCH_TIMEOUT_MS, "fetch": FETCH_TIMEOUT_MS,
+                   "transcribe": ASR_TIMEOUT_MS}.get(stage, REQUEST_TIMEOUT_MS)
+        self.deadline.start(timeout)
+
+    def _read_key(self, agent):
+        if not agent.has_key:
+            return ""
+        try:
+            key = self.credentials.get(agent.id)
+        except Exception:
+            self.status = KEY_ERROR
+            return None
+        if not key or not key.isascii() or any(not 32 < ord(char) < 127 for char in key):
+            self.status = f"「{agent.name}」需要重新保存 API Key。"
+            return None
+        return key
+
+    def _read(self):
+        if self.reply is None:
+            return
+        self.buffer.extend(bytes(self.reply.readAll()))
+        if len(self.buffer) > MAX_RESPONSE_BYTES:
+            self._abort_request("这次返回的内容太长了。")
+
+    def _abort_request(self, reason):
+        self._cancel("" if self.outing and self.outing.stage in {"fetch", "transcribe"} else reason)
+
+    def _cancel(self, reason):
+        if self.reply is not None:
+            self.request_error = reason
+            self.reply.abort()
+        elif self.media_job is not None:
+            self._stop_media()
+            self._finish_outing(reason)
+
+    def _finished(self):
+        if self.reply is None:
+            return
+        reply, self.reply = self.reply, None
+        outing = self.outing
+        agent = outing.agent
+        self.deadline.stop()
+        status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
+        problem = self.request_error
+        discovery = None
+        learned = None
+        if not problem:
+            self.buffer.extend(bytes(reply.readAll()))
+            if len(self.buffer) > MAX_RESPONSE_BYTES:
+                problem = "这次返回的内容太长了。"
+            elif status in {401, 403}:
+                problem = f"「{agent.name}」拒绝了请求，请检查凭据和权限。"
+            elif status == 429:
+                problem = f"「{agent.name}」暂时限流或额度用完了。"
+            elif status is not None and not 200 <= status < 300:
+                problem = f"「{agent.name}」返回了 HTTP {status}。"
+            elif reply.error() != QNetworkReply.NoError or status is None:
+                problem = f"这次没连上「{agent.name}」。"
+        reply.deleteLater()
+
+        if (agent.provider == "http" and outing.stage == "agent" and status == 422 and not self.request_error):
+            # Older adapters sometimes enforce the original JSON schema.
+            body = build_request(agent, outing.activity)
+            for field in ("persona", "optional_result_fields", "familiar_details", "user_question",
+                          "self_question", "avoid_url"):
+                body.pop(field, None)
+            body["previous"].pop("observation", None)
+            self._post(agent.endpoint, body, stage="legacy_agent")
+            return
+        if outing.stage == "transcribe":
+            if self.request_error == TRANSCRIPTION_DISABLED:
+                self._post_website_reaction()
+                return
+            if not self.request_error:
+                self._receive_transcript(problem)
+                return
+        if (outing.pictures and outing.stage == "reaction" and not self.request_error
+                and status in {400, 415, 422}):
+            self._post_website_reaction(with_pictures=False)
+            return
+        try:
+            if outing.website and self._continue_website(outing, problem):
+                return
+            if not problem:
+                if outing.website:
+                    discovery, learned = parse_website_reaction(
+                        self.buffer, outing.results, outing.links, outing.activity, outing.pictures, outing.timed_text,
+                    )
+                else:
+                    outing.alternative_tried = bool(outing.activity.avoid_url)
+                    discovery = parse_result(agent, self.buffer)
+                key = self.request_key
+                if key and any(key == value or (len(key) >= 12 and key in value)
+                               for record in (discovery, learned, discovery.picture, discovery.share_need) if record
+                               for value in vars(record).values() if isinstance(value, str)):
+                    discovery = learned = None
+                    problem = "这个 Agent 把凭据写进了回复。"
+        except (ValueError, RecursionError) as error:
+            if outing.stage == "reaction" and outing.pictures and not problem:
+                self._post_website_reaction(with_pictures=False)
+                return
+            problem = str(error)
+        except sqlite3.Error:
+            problem = DIARY_ERROR
+
+        self._finish_outing(problem, discovery, learned)
+
+    def _finish_outing(self, problem, discovery=None, learned=None):
+        outing, self.outing = self.outing, None
+        self.request_key = ""
+        self.rig.set_exploring(False)
+        self.buffer.clear()
+        try:
+            remembered = self.diary.finish(outing.id, discovery, website=learned,
+                                           question_id=outing.activity.question_id,
+                                           video_agent=outing.agent.capability == "video" and not outing.website,
+                                           goal_id=outing.activity.goal_id, blocked_video=outing.blocked_video,
+                                           alternative_tried=outing.alternative_tried,
+                                           avoid_url=outing.activity.avoid_url, method_agent=outing.agent.id,
+                                           method_domain=outing.website.domain if outing.website else "",
+                                           automatic=outing.automatic)
+            if remembered:
+                self.status = f"我记住了 {learned.domain}，改天还想去看看。"
+            elif discovery and discovery.picture:
+                self.status = "这一轮我留了一张图。"
+            else:
+                self.status = problem
+            if discovery and outing.video_status:
+                self.status = " ".join(filter(None, (self.status, outing.video_status)))
+        except sqlite3.Error:
+            self.status = DIARY_ERROR
+        if not self.closing:
+            if discovery and discovery.share_need:
+                self.next_practice_check = 0
+                try:
+                    self._check_practice(outing)
+                except sqlite3.Error:
+                    self.status = DIARY_ERROR
+            self._refresh()
+
+    def _check_practice(self, fresh=None):
+        if self.practice_job:
+            job = self.practice_job
+            try:
+                artifact = job.result.get_nowait()
+            except Empty:
+                return
+            try:
+                self.diary.methods.finish(job.row, job.steps, job.lease, artifact)
+            except sqlite3.Error:
+                job.result.put(artifact)
+                raise
+            self.practice_job = None
+            self.next_practice_check = 0
+            self._refresh()
+        now = time.monotonic()
+        if self.outing or not self.is_active() or now < self.next_practice_check:
+            return
+        self.next_practice_check = now + 30
+        claimed = self.diary.methods.claim(time.time(), bool(shutil.which("ffmpeg")))
+        if not claimed:
+            return
+        row, steps, lease = claimed
+        stream = fresh.stream if fresh and fresh.id == row["outing_id"] else None
+        source = row["url"], row["anchor_ms"], stream
+        result, cancelled = SimpleQueue(), Event()
+
+        def try_method():
+            try:
+                artifact = practice(steps, source, cancelled)
+            except Exception:
+                # A failed optional tool must leave the original discovery available.
+                artifact = None
+            result.put(artifact)
+
+        self.practice_job = PracticeJob(row, steps, lease, cancelled, result)
+        Thread(target=try_method, name="exploration-practice", daemon=True).start()
+
+    def _stop_practice(self):
+        if self.practice_job:
+            job = self.practice_job
+            job.cancelled.set()
+            self.practice_job = None
+            self.diary.methods.release(job.row["outing_id"], job.lease)
+
+    def _continue_website(self, outing, problem):
+        if outing.stage in {"search", "site_search"} and not problem:
+            website = outing.website
+            outing.results = parse_website_search(self.buffer, website, allow_articles=bool(outing.activity.avoid_url))
+            if outing.activity.avoid_url:
+                outing.alternative_tried = True
+                outing.results = [result for result in outing.results
+                                  if exploration_source(result["url"]) != outing.activity.avoid_url]
+            outing.page_url = outing.results[0]["url"] if outing.results else website.link_url
+            if outing.page_url and exploration_source(outing.page_url) == outing.activity.avoid_url:
+                outing.page_url = ""
+            if not outing.page_url and outing.stage == "site_search":
+                outing.page_url = f"https://{website.domain}/"
+            if not outing.page_url and website.kind == "preset" and website.domain != BILIBILI_DOMAIN:
+                self._post(outing.agent.endpoint, {"query": f"site:{website.domain}", "count": 8}, stage="site_search")
+                self.status = f"刚才的话题没搜到，我在看看 {website.domain} 上的其他内容。"
+                self._refresh()
+                return True
+            if not outing.page_url:
+                raise ValueError(f"这次没在 {website.domain} 找到合适的公开内容。")
+            self._post(DEEPSEEK_FETCH_ENDPOINT, {"url": outing.page_url}, stage="fetch")
+            return True
+        if outing.stage != "fetch" or self.request_error:
+            return False
+
+        title, page = "", ""
+        if not problem:
+            try:
+                title, page = read_website_page(self.buffer)
+            except ValueError:
+                pass
+        if not outing.results:
+            if not page:
+                if outing.website.kind == "preset":
+                    raise ValueError(f"这次没能读取 {outing.website.domain} 的页面，可以在「探索网站」试试一条具体网址。")
+                raise ValueError(f"这次没能打开 {outing.website.domain} 的公开页面。")
+            outing.results = [{
+                "url": outing.page_url, "title": title or outing.website.domain,
+                "observation": " ".join(page.split())[:350],
+                "evidence_kind": "metadata" if video_page(outing.page_url) else "article",
+            }]
+        known_domains = self.diary.known_website_domains()
+        text = "\n".join((outing.results[0]["observation"], page))
+        outing.links = website_links(text, known_domains)
+        page_lower = page.lower()
+        source = video_page(outing.page_url)
+        if page and not source:
+            outing.results[0]["excerpt"] = " ".join(page.split())[:1800]
+        if source or any(
+                hint in page_lower for hint in ("![", "<img", "<video", "og:image", "twitter:image")):
+            self._start_media(page, outing.page_url, source)
+        else:
+            self._post_website_reaction()
+        return True
+
+    def _start_media(self, page, url, source):
+        result, cancelled = SimpleQueue(), Event()
+        timeout = VIDEO_TIMEOUT + PICTURE_TIMEOUT if source else PICTURE_TIMEOUT
+
+        def read_media():
+            try:
+                video = collect_video(source, cancelled) if source else VideoMaterial()
+            except Exception:
+                video = VideoMaterial(status="这次没读到可公开播放的视频片段。")
+            pictures = video.frames
+            if not pictures and not cancelled.is_set():
+                try:
+                    pictures = collect_pictures(page, url, cancelled)
+                except (OSError, ValueError):
+                    pictures = []
+            if not cancelled.is_set():
+                result.put((video, pictures))
+
+        worker = Thread(target=read_media, name="exploration-media", daemon=True)
+        self.media_job = (result, cancelled, time.monotonic() + timeout, worker)
+        worker.start()
+        self.media_timer.start()
+        if source:
+            self.status = "我在读取视频片段和字幕。"
+            self._refresh()
+
+    def _stop_media(self):
+        _, cancelled, _, worker = self.media_job
+        cancelled.set()
+        self.media_job = None
+        self.media_timer.stop()
+        if self.closing:
+            worker.join(timeout=0.4)
+
+    def _check_media(self):
+        if self.media_job is None:
+            return
+        result, _, expires, _ = self.media_job
+        try:
+            video, pictures = result.get_nowait()
+        except Empty:
+            if time.monotonic() < expires:
+                return
+            status = "这次读视频超时了。" if video_page(self.outing.page_url) else ""
+            video, pictures = VideoMaterial(status=status), []
+        self._stop_media()
+        outing = self.outing
+        outing.pictures = pictures
+        outing.stream = video.stream
+        outing.timed_text = video.captions
+        outing.audio = video.audio
+        outing.video_status = video.status
+        if video.needs_ffmpeg and outing.activity.goal_id is not None:
+            outing.blocked_video = exploration_source(outing.page_url)
+        self._transcribe_next()
+
+    def _transcribe_next(self):
+        if self.outing.audio:
+            try:
+                allowed = self.diary.growth.transcription_allowed()
+            except sqlite3.Error:
+                allowed = False
+        else:
+            allowed = False
+        if not allowed:
+            self.outing.audio.clear()
+            self._post_website_reaction()
+            return
+        content_type, body = build_audio_request(self.outing.audio[0])
+        self._post(DEEPSEEK_ASR_ENDPOINT, body, stage="transcribe", content_type=content_type)
+        self.status = "我在把听到的话转成文字。"
+        self._refresh()
+
+    def _receive_transcript(self, problem):
+        outing = self.outing
+        sample = outing.audio.pop(0)
+        if not problem:
+            try:
+                transcript = read_audio_transcript(self.buffer, sample)
+                if transcript and (not self.request_key or self.request_key not in transcript.text):
+                    outing.timed_text.append(transcript)
+            except ValueError:
+                problem = "没有可读取的转写。"
+        if problem and not outing.video_status:
+            outing.video_status = "部分音频没能转写，已保留读到的内容。"
+        self._transcribe_next()
+
+    def _post_website_reaction(self, *, with_pictures=True):
+        outing = self.outing
+        if not with_pictures:
+            outing.pictures = []
+        body = build_website_reaction(outing.agent, outing.activity, outing.results, outing.links,
+                                      outing.pictures, outing.timed_text)
+        self._post(DEEPSEEK_CHAT_ENDPOINT, body, stage="reaction")
+        self.status = f"我在挑 {outing.website.domain} 上感兴趣的内容。"
+        self._refresh()
+
+    def _refresh(self, *, day=None):
+        self._refresh_growth()
+        if self.panel is None:
+            return
+        status = self.status
+        entries = []
+        quota = None
+        available = self.diary is not None
+        connected = False
+        if available:
+            try:
+                entries = self.diary.recent()
+                connected = bool(self._available_agents())
+                day = day or datetime.now().date().isoformat()
+                used = self.diary.calls_on(day)
+                daily_limit = self.diary.settings().daily_limit
+                quota = (used, daily_limit)
+                self._displayed_quota_day = day
+                if status == DAILY_LIMIT_REACHED and used < daily_limit:
+                    self.status = status = ""
+            except sqlite3.Error:
+                status = DIARY_ERROR
+        self.panel.refresh(status, entries, available=available, connected=connected,
+                           exploring=self.outing is not None, quota=quota)
+
+    def _touched(self):
+        self.last_touch = time.monotonic()
+
+    def _defer_discovery(self, entry_id):
+        if self.closing or not self.is_active() or self.diary is None:
+            return
+        self._touched()
+        try:
+            if self.diary.growth.hold_discovery(entry_id, datetime.now()):
+                self.window.say("好，我先收着。", "whale")
+        except sqlite3.Error:
+            self.status = DIARY_ERROR
+        self._refresh()
+
+    def reset_sharing_behavior(self):
+        if self.closing or not self.is_active() or self.diary is None:
+            return
+        try:
+            self.diary.growth.reset_sharing(datetime.now())
+            self.growth_status = "恢复原来的分享节奏了，已经收好的发现还在。"
+        except sqlite3.Error:
+            self.growth_status = DIARY_ERROR
+        self._refresh_growth()
+
+    def _accept_invitation(self, entry):
+        if self.closing or not self.is_active() or self.diary is None:
+            return
+        self._touched()
+        try:
+            picture = self.diary.picture(entry["id"])
+            artifact = self.diary.methods.artifact(entry["id"])
+        except sqlite3.Error:
+            self.status = DIARY_ERROR
+            self._refresh()
+            return
+
+        image = QImage.fromData(artifact["artifact"]) if artifact else QImage()
+        if image.isNull() and picture:
+            image = QImage.fromData(picture.jpeg, "JPEG")
+        animation = artifact["artifact"] if artifact and artifact["effect"] == "motion" else None
+        answer = ""
+        if entry["answer"]:
+            answer = f"上次你问「{entry['question']}」\n{entry['answer']}"
+        elif entry["goal_answer"]:
+            answer = f"我接着去找了「{entry['goal_question']}」\n{entry['goal_answer']}"
+        intro = []
+        if entry["held_for_later"]:
+            intro.append("你说先留着，我就收好啦。")
+        if entry["project_title"]:
+            intro.append(f"「{entry['project_title']}」又多了一页。")
+        if not image.isNull():
+            def reveal():
+                caption = answer or (artifact["purpose"] if artifact else picture.reason)
+                self._share_invited_note(entry["id"], "\n".join([*intro, caption]), image, animation)
+
+            style = "eager" if answer or entry["familiar"] else (
+                "peek" if self.rng.random() < 0.30 else "normal")
+            if self.rig.social.show_exploration_photo(image, reveal, style):
+                return
+            if artifact:
+                reveal()
+                return
+
+        reaction, observation = entry["reaction"], entry["observation"]
+        text = reaction if reaction == observation else "\n".join(filter(None, (reaction, observation)))
+        self._share_invited_note(entry["id"], "\n".join([*intro, answer or text]), QImage())
+
+    def _share_invited_note(self, entry_id, text, image, animation=None):
+        if (self.closing or not self.is_active() or self.diary is None or not self.window.isVisible()
+                or (self.panel is not None and self.panel.isVisible())):
+            return
+        try:
+            pending = self.diary.pending_question()
+            previous_id = pending["id"] if pending else None
+            # A clue can be switched off while an invitation or photo animation is open.
+            share = self.diary.family_shares.share_for_outing(entry_id)
+            if share:
+                topic = compact(share["title"] or share["topic"], 40)
+                reminder = f"你之前提过「{topic}」，我这回也逛到相关的了。" if topic else "这让我想起你之前分享的东西。"
+                text = f"{reminder}\n{text}"
+            if self.diary.mark_shared(entry_id):
+                self.window.share_exploration_note(
+                    text, image, on_question=lambda question: self._remember_question(entry_id, question, previous_id),
+                    replacing=pending is not None, animation=animation,
+                )
+        except sqlite3.Error:
+            self.status = DIARY_ERROR
+            self._refresh()
+
+    def _remember_question(self, source_id, question, previous_id):
+        if self.closing or not self.is_active() or self.diary is None:
+            return "等我回来再问我吧。"
+        try:
+            self.diary.remember_question(source_id, question, previous_id)
+        except ValueError as error:
+            return str(error)
+        except sqlite3.Error:
+            return DIARY_ERROR
+        self._touched()
+        return ""
+
+    def _cancel_invitation(self):
+        if self.invitation is not None:
+            self.invitation.close()
+
+    def _maybe_invite(self, now, day):
+        if day != self.invitation_day:
+            self.invitation_day = day
+            self.next_invitation = now + self.rng.uniform(*INVITATION_INTERVAL)
+        if now < self.next_invitation or self.invitation is not None:
+            return
+        self.next_invitation = now + self.rng.uniform(*INVITATION_INTERVAL)
+        if (self.outing is not None or now - self.last_touch < INVITATION_QUIET_SECONDS
+                or (self.panel is not None and self.panel.isVisible())
+                or (self.growth_panel is not None and self.growth_panel.isVisible())
+                or self.family_share.is_open()
+                or not self.rig.can_show_exploration() or not self.diary.settings().invite_to_share):
+            return
+        entry = self.diary.latest_unshared()
+        if not entry or not (entry["answer"] or entry["goal_answer"]):
+            request = self.diary.growth.pending_install()
+            trial = self.diary.methods.waiting(unprompted=True)
+            if (request or trial) and not shutil.which("ffmpeg"):
+                goal_id = request["id"] if request else None
+                trial_id = trial["outing_id"] if trial and not request else None
+                if not self.diary.reserve_invitation(day, DAILY_INVITATION_LIMIT, goal_id=goal_id, trial_id=trial_id):
+                    return
+                prompt = self.window.ask_about_exploration_capability(
+                    lambda: self.open_growth(goal_id=goal_id), INVITATION_HOLD_MS,
+                )
+                self._show_invitation(prompt)
+                return
+        if entry is None:
+            return
+        if (now - self.last_touch < LEARNED_SHARE_QUIET_SECONDS
+                and self.diary.growth.sharing_feedback_days() >= SHARE_LEARN_DAYS):
+            return
+        if not self.diary.reserve_invitation(day, DAILY_INVITATION_LIMIT):
+            self.next_invitation = float("inf")
+            return
+        prompt = self.window.ask_to_share_exploration(
+            lambda: self._accept_invitation(entry), INVITATION_HOLD_MS,
+            on_defer=lambda: self._defer_discovery(entry["id"]),
+        )
+        self._show_invitation(prompt)
+
+    def _show_invitation(self, prompt):
+        self.invitation = prompt
+        prompt.dismissed.connect(lambda: setattr(self, "invitation", None))
+        self.rig.start_exploration_gesture(self.rng.choice(("wave", "knock")), prompt)
+
+    def _tick(self):
+        if self.diary is not None:
+            try:
+                self._check_ffmpeg_install()
+            except sqlite3.Error:
+                self.growth_status = DIARY_ERROR
+        if not self.is_active() or self.diary is None:
+            self._stop_practice()
+            self._cancel_invitation()
+            return
+        now = time.monotonic()
+        try:
+            local_time = datetime.now()
+            day = local_time.date().isoformat()
+            wait = self._automatic_quota_wait
+            wait_ended = wait is not None and local_time >= wait[0]
+            if wait_ended:
+                self._automatic_quota_wait = None
+                if self.status == wait[1] and self.status != DAILY_LIMIT_REACHED:
+                    self.status = ""
+            if (self.panel is not None and self.panel.isVisible()
+                    and (day != self._displayed_quota_day or wait_ended)):
+                self._refresh(day=day)
+            self._check_practice()
+            self._maybe_invite(now, day)
+            if (now - self.last_touch >= IDLE_BEFORE_EXPLORING and now >= self.next_outing
+                    and self._automatic_quota_wait is None
+                    and self.outing is None and self.invitation is None
+                    and self.rig.can_show_exploration(browsing=True)):
+                self.next_outing = now + 60
+                self.start_exploring(automatic=True)
+        except sqlite3.Error:
+            self.status = DIARY_ERROR
+            self._refresh()
+
+    def shutdown(self):
+        self.closing = True
+        self.timer.stop()
+        self.family_share.shutdown()
+        if self.panel is not None:
+            self.panel.finish_reading()
+        self._cancel_invitation()
+        if self.outing is not None:
+            self._cancel("桌宠已退出。")
+            if self.reply is not None:
+                self._finished()
+        if self.diary is not None:
+            self._stop_practice()
+            self.diary.close()
+            self.diary = None

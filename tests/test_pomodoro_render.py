@@ -9,9 +9,9 @@ from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QApplication
 
-from pet.pomodoro_renderer import PomodoroRenderer
-from pet.rig_animator import RigRenderer
-from pet.rig_motion import RigPose
+from pet.focus.pomodoro_renderer import PomodoroRenderer
+from pet.motion.rig_animator import RigRenderer
+from pet.motion.rig_motion import RigPose
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "pet" / "characters" / "dafeiyu" / "rig"

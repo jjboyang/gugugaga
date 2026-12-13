@@ -18,16 +18,16 @@ from PySide6.QtGui import QContextMenuEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
-from pet.exploration import (
+from pet.explore.exploration import (
     Activity, AgentConnection, DEEPSEEK_MODEL, DEEPSEEK_SEARCH_ENDPOINT, Discovery, ExplorationDiary,
     OPENAI_ENDPOINT, choose_activity,
 )
-from pet.exploration_controller import ExplorationController
-from pet.exploration_video import TimedText, VideoMaterial, _windows
-from pet.family_recall import recall_query, related_query
-from pet.family_share_memory import ShareReading, SharedMessage
-from pet.family_shares import parse_shared_message, public_landing, read_shared_media, read_track
-from pet.pomodoro import PomodoroTimer
+from pet.explore.exploration_controller import ExplorationController
+from pet.explore.exploration_video import TimedText, VideoMaterial, _windows
+from pet.family.family_recall import recall_query, related_query
+from pet.family.family_share_memory import ShareReading, SharedMessage
+from pet.family.family_shares import parse_shared_message, public_landing, read_shared_media, read_track
+from pet.focus.pomodoro import PomodoroTimer
 from pet.window import PetWindow
 
 
@@ -43,7 +43,7 @@ class FamilyShareMediaTests(unittest.TestCase):
         self.assertEqual(_windows(40, share.start_ms), [])
 
     def test_short_link_cannot_send_the_reader_outside_supported_sites(self):
-        with patch("pet.family_shares._PublicHTTPSConnection") as connection:
+        with patch("pet.family.family_shares._PublicHTTPSConnection") as connection:
             response = connection.return_value.getresponse.return_value
             response.status = 302
             response.getheader.return_value = "https://127.0.0.1/video"
@@ -58,8 +58,8 @@ class FamilyShareMediaTests(unittest.TestCase):
             TimedText("subtitle", 73_000, 84_000, "海鸥一直迎着风。"),
             TimedText("subtitle", 84_100, 85_100, "回来吃饭啦。"),
         ])
-        with patch("pet.family_shares.public_landing", return_value=(url, b"")), \
-                patch("pet.family_shares.collect_video", return_value=material) as collect:
+        with patch("pet.family.family_shares.public_landing", return_value=(url, b"")), \
+                patch("pet.family.family_shares.collect_video", return_value=material) as collect:
             result = read_shared_media(vars(short), cancelled)
         collect.assert_called_once_with(("BiliBili", url), cancelled, timestamp_ms=83_000, include_audio=False)
         self.assertEqual((result.title, result.evidence_ms), ("海边的一天", 73_000))
@@ -162,7 +162,7 @@ class FamilyRecallTests(unittest.TestCase):
                 self.assertEqual(hits, [{"kind": "video", "date": "2026-11-27", "title": "港口散步",
                                          "user_message": "很大的风", "subtitle": "海鸥迎着风。"}])
                 older_topic = memory.save(SharedMessage("周末看鸟"), False, datetime(2026, 10, 1).timestamp())
-                with patch("pet.family_share_memory.time", return_value=last_week):
+                with patch("pet.family.family_share_memory.time", return_value=last_week):
                     memory.append_turn(older_topic, "上周拍到了一只白鹭")
                 followup = memory.recall.search(recall_query("上周说过白鹭", today=date(2026, 12, 3)), 0)
                 self.assertEqual(followup[0]["date"], "2026-11-27")
@@ -367,7 +367,7 @@ class FamilyShareAppTests(unittest.TestCase):
         self.window.family_share_requested.emit()
         url = "https://c.y.qq.com/share"
         controller = self.exploration.family_share
-        with patch("pet.family_share_panel.read_shared_media",
+        with patch("pet.family.family_share_panel.read_shared_media",
                    return_value=ShareReading("收到啦！", "十年", "陈奕迅")) as read:
             panel = self.send(url)
             self.assertEqual(controller.memory.get(panel.selected_id)["url"], url)
@@ -390,7 +390,7 @@ class FamilyShareAppTests(unittest.TestCase):
         ])
         self.window.family_share_requested.emit()
         controller = self.exploration.family_share
-        with patch("pet.family_share_panel.read_shared_media", side_effect=[
+        with patch("pet.family.family_share_panel.read_shared_media", side_effect=[
             ShareReading("我读到了视频字幕。", "海鸥迎风", evidence="海鸥一直迎着风。", evidence_ms=81_000),
             ShareReading("曲目信息收好啦。", "海边的日子", "这位歌手"),
         ]):
@@ -429,7 +429,7 @@ class FamilyShareAppTests(unittest.TestCase):
             (200, {"reply": "原来你喜欢它安静的感觉。", "basis": "message"}),
         ], provider="openai")
         self.window.family_share_requested.emit()
-        with patch("pet.family_share_panel.read_shared_media",
+        with patch("pet.family.family_share_panel.read_shared_media",
                    return_value=ShareReading("留了一帧。", "海边", jpeg=b"test-frame", frame_ms=83_000)):
             panel = self.send("我喜欢这段安静的感觉 https://youtu.be/yXrYMkGzvh0?t=83")
             self.wait_for_reply()
@@ -604,7 +604,7 @@ class FamilyShareAppTests(unittest.TestCase):
             (200, {"reply": "字幕读起来挺安静的。镜头好不好看我还判断不了。", "basis": "subtitle"}),
         ])
         self.window.family_share_requested.emit()
-        with patch("pet.family_share_panel.read_shared_media", return_value=ShareReading(
+        with patch("pet.family.family_share_panel.read_shared_media", return_value=ShareReading(
             "读到了字幕。", "雨天的海边", url=url, evidence="海边的风越来越大。",
         )):
             panel = self.send(f"你觉得这部短片好看吗？ {url}")

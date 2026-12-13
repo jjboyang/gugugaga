@@ -11,10 +11,10 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from pet.exploration import Activity, AgentConnection, DEEPSEEK_MODEL, DEEPSEEK_SEARCH_ENDPOINT, Discovery, ExplorationDiary, ExplorationSettings
-from pet.exploration_agents import parse_website_reaction
-from pet.exploration_methods import ShareNeed, plan, practice
-from pet.exploration_video import TimedText
+from pet.explore.exploration import Activity, AgentConnection, DEEPSEEK_MODEL, DEEPSEEK_SEARCH_ENDPOINT, Discovery, ExplorationDiary, ExplorationSettings
+from pet.explore.exploration_agents import parse_website_reaction
+from pet.explore.exploration_methods import ShareNeed, plan, practice
+from pet.explore.exploration_video import TimedText
 
 
 VIDEO = "https://www.bilibili.com/video/BV1Need/"
@@ -49,7 +49,7 @@ class ExplorationMethodTests(unittest.TestCase):
         self.assertFalse(plan("frames"))
         self.assertFalse(plan("随便安装一个工具"))
         self.assertFalse(plan("motion", source="passage"))
-        with patch("pet.exploration_video.read_motion_frames", return_value=[still] * 20) as read:
+        with patch("pet.explore.exploration_video.read_motion_frames", return_value=[still] * 20) as read:
             self.assertIsNone(practice(plan("motion"), (), Event()))
             cancelled = Event()
             cancelled.set()

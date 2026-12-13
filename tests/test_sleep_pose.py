@@ -12,8 +12,8 @@ from PySide6.QtCore import QPointF, QRect, Qt
 from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import QApplication
 
-from pet.rig_animator import RigRenderer
-from pet.rig_motion import NodePose, RigPose
+from pet.motion.rig_animator import RigRenderer
+from pet.motion.rig_motion import NodePose, RigPose
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "pet" / "characters" / "dafeiyu" / "rig"

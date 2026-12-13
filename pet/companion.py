@@ -4,7 +4,7 @@ import time
 
 from PySide6.QtCore import QPoint
 
-from pet.idle_behavior import IdleBehavior, IdleCue
+from pet.motion.idle_behavior import IdleBehavior, IdleCue
 
 
 def smooth(value):

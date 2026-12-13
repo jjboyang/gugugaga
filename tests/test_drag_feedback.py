@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication
 
 import pet_app
 from pet.ipc import PetIPC
-from pet.rig_animator import RigAnimator
+from pet.motion.rig_animator import RigAnimator
 from pet.window import PetWindow
 
 

@@ -13,8 +13,8 @@ from PySide6.QtWidgets import QApplication
 
 import pet_app
 from pet.ipc import PetIPC
-from pet.rig_animator import RigAnimator, RigRenderer
-from pet.rig_motion import RigPose
+from pet.motion.rig_animator import RigAnimator, RigRenderer
+from pet.motion.rig_motion import RigPose
 from pet.window import PetWindow
 
 

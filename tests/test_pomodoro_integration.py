@@ -13,12 +13,12 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
 from pet.animation import AnimationEngine
-from pet.pomodoro import PomodoroTimer
-from pet.pomodoro_controller import PomodoroController
-from pet.rig_animator import RigAnimator
+from pet.focus.pomodoro import PomodoroTimer
+from pet.focus.pomodoro_controller import PomodoroController
+from pet.motion.rig_animator import RigAnimator
 from pet.window import PetWindow
-from pet.work_input import WorkInput
-from pet.work_mode import WorkMode
+from pet.work.work_input import WorkInput
+from pet.work.work_mode import WorkMode
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "pet/characters/dafeiyu/rig"

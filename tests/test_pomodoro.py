@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from pet.pomodoro import PomodoroTimer
+from pet.focus.pomodoro import PomodoroTimer
 
 
 class Clock:
@@ -214,7 +214,7 @@ class PomodoroTests(unittest.TestCase):
     def test_failed_atomic_replace_preserves_old_record_and_live_memory(self):
         self.timer.start_focus()
         before = self.path.read_text()
-        with patch("pet.pomodoro.os.replace", side_effect=OSError("disk unavailable")):
+        with patch("pet.focus.pomodoro.os.replace", side_effect=OSError("disk unavailable")):
             self.advance(5)
             self.assertIsNotNone(self.timer.storage_error)
             self.assertEqual(self.timer.stats()["today_focus_seconds"], 5)

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from pet.work_input import WorkInput
+from pet.work.work_input import WorkInput
 
 
 class WorkInputTests(unittest.TestCase):
@@ -12,7 +12,7 @@ class WorkInputTests(unittest.TestCase):
         mouse = Mock()
         backend = SimpleNamespace(keyboard=keyboard, mouse=mouse)
         source = WorkInput()
-        with patch.dict("sys.modules", {"pynput": backend}), patch("pet.work_input.sys.platform", "win32"):
+        with patch.dict("sys.modules", {"pynput": backend}), patch("pet.work.work_input.sys.platform", "win32"):
             source.start()
             self.addCleanup(source.stop)
             on_press = keyboard.Listener.call_args.kwargs["on_press"]

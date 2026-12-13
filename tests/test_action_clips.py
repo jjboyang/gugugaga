@@ -5,8 +5,8 @@ from types import SimpleNamespace
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 
-from pet.action_clips import ActionClips, ROOT
-from pet.idle_behavior import IdleCue
+from pet.motion.action_clips import ActionClips, ROOT
+from pet.motion.idle_behavior import IdleCue
 
 
 class ClipTests(unittest.TestCase):

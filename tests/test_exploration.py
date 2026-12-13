@@ -26,22 +26,22 @@ from PySide6.QtGui import QHelpEvent, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton, QToolTip
 
-from pet.exploration import (
+from pet.explore.exploration import (
     Activity, AgentConnection, BILIBILI_DOMAIN, DAILY_LIMIT_REACHED, DEEPSEEK_MODEL, DEEPSEEK_SEARCH_ENDPOINT,
     DIFY_ENDPOINT, Discovery, ExplorationDiary, ExplorationPicture, ExplorationQuotaWait,
     ExplorationSettings, ExplorationWebsite, OPENAI_ENDPOINT, choose_activity,
 )
-from pet.exploration_agents import (
+from pet.explore.exploration_agents import (
     DEEPSEEK_ASR_ENDPOINT, DEEPSEEK_CHAT_ENDPOINT, DEEPSEEK_FETCH_ENDPOINT, build_request, parse_result,
     parse_website_reaction, parse_website_search, website_links,
 )
-from pet.exploration_controller import DAILY_INVITATION_LIMIT, ExplorationController, IDLE_BEFORE_EXPLORING
-from pet.exploration_growth import SHARE_HOLD_SECONDS
-from pet.exploration_panel import AgentConnectionDialog, AgentSettingsPanel, WebsiteSettingsPanel
-from pet.exploration_pictures import PictureCandidate, collect_pictures
-from pet.exploration_video import AudioSample, TimedText, VideoMaterial, _audio, _frames, _parse_captions, playback_url, video_page
-from pet.photo_share_motion import DURATION_SECONDS, REVEAL_SECONDS
-from pet.rig_animator import RigAnimator
+from pet.explore.exploration_controller import DAILY_INVITATION_LIMIT, ExplorationController, IDLE_BEFORE_EXPLORING
+from pet.explore.exploration_growth import SHARE_HOLD_SECONDS
+from pet.explore.exploration_panel import AgentConnectionDialog, AgentSettingsPanel, WebsiteSettingsPanel
+from pet.explore.exploration_pictures import PictureCandidate, collect_pictures
+from pet.explore.exploration_video import AudioSample, TimedText, VideoMaterial, _audio, _frames, _parse_captions, playback_url, video_page
+from pet.motion.photo_share_motion import DURATION_SECONDS, REVEAL_SECONDS
+from pet.motion.rig_animator import RigAnimator
 from pet.window import PetWindow
 
 
@@ -94,7 +94,7 @@ class PictureCollectionTests(unittest.TestCase):
     def test_video_cover_comes_from_page_metadata_and_decodes(self):
         legacy_url = PICTURE_URL.replace("https:", "http:", 1)
         html = f'<meta property="og:image" content="{legacy_url}">'
-        with patch("pet.exploration_pictures._download", side_effect=[html.encode(), picture_bytes()]) as get:
+        with patch("pet.explore.exploration_pictures._download", side_effect=[html.encode(), picture_bytes()]) as get:
             pictures = collect_pictures("", BILIBILI_URL, threading.Event())
         self.assertEqual([call.args[0] for call in get.call_args_list], [BILIBILI_URL, PICTURE_URL])
         picture, = pictures
@@ -108,7 +108,7 @@ class PictureCollectionTests(unittest.TestCase):
             "![相对链接](/bird.png)\n"
             "![配图](https://images.example.net/art.png)"
         )
-        with patch("pet.exploration_pictures._download", side_effect=[b"<html>", picture_bytes()]) as get:
+        with patch("pet.explore.exploration_pictures._download", side_effect=[b"<html>", picture_bytes()]) as get:
             pictures = collect_pictures(page, "https://example.org/articles/1", threading.Event())
         self.assertEqual([call.args[0] for call in get.call_args_list], ["https://example.org/bird.png", PICTURE_URL])
         self.assertEqual([p.url for p in pictures], [PICTURE_URL])
@@ -119,7 +119,7 @@ class VideoCollectionTests(unittest.TestCase):
         video_url = "https://upos.example.bilivideo.com/video.m4s"
         audio_url = "https://upos.example.bilivideo.com/audio.m4s"
         cancelled, deadline = threading.Event(), time.monotonic() + 5
-        with TemporaryDirectory() as tmp, patch("pet.exploration_video._run", return_value=None) as run:
+        with TemporaryDirectory() as tmp, patch("pet.explore.exploration_video._run", return_value=None) as run:
             _frames("ffmpeg", video_url, BILIBILI_URL, 0, 18, Path(tmp), cancelled, deadline)
             _audio("ffmpeg", audio_url, BILIBILI_URL, 0, 18, Path(tmp), cancelled, deadline)
 
@@ -400,10 +400,10 @@ class ExplorationIntegrationTests(unittest.TestCase):
         self.addCleanup(self.folder.cleanup)
         self.path = Path(self.folder.name) / "diary.sqlite3"
         self.credentials = Mock()
-        fixture = patch("pet.exploration_pictures._download", return_value=b"")
+        fixture = patch("pet.explore.exploration_pictures._download", return_value=b"")
         self.image_download = fixture.start()
         self.addCleanup(fixture.stop)
-        video_fixture = patch("pet.exploration_controller.collect_video", return_value=VideoMaterial())
+        video_fixture = patch("pet.explore.exploration_controller.collect_video", return_value=VideoMaterial())
         self.video_read = video_fixture.start()
         self.addCleanup(video_fixture.stop)
         self.make_pet()
@@ -561,7 +561,7 @@ class ExplorationIntegrationTests(unittest.TestCase):
         controller._maybe_invite(now_mono, day)
         prompt = controller.invitation
         self.assertEqual(prompt.defer_button.text(), "忙时先留着")
-        with patch("pet.exploration_controller.datetime", wraps=datetime) as clock:
+        with patch("pet.explore.exploration_controller.datetime", wraps=datetime) as clock:
             clock.now.return_value = now
             QTest.mouseClick(prompt.defer_button, Qt.LeftButton)
         self.assertEqual(diary.growth.sharing_feedback_days(), 2)
@@ -615,9 +615,9 @@ class ExplorationIntegrationTests(unittest.TestCase):
 
         command = ["/usr/local/bin/brew", "install", "ffmpeg"]
         with patch.object(controller.network, "post", side_effect=post), \
-                patch("pet.exploration_controller.shutil.which", return_value=None) as which, \
-                patch("pet.exploration_controller.ffmpeg_install_command", return_value=command), \
-                patch("pet.exploration_controller.subprocess.Popen") as launch:
+                patch("pet.explore.exploration_controller.shutil.which", return_value=None) as which, \
+                patch("pet.explore.exploration_controller.ffmpeg_install_command", return_value=command), \
+                patch("pet.explore.exploration_controller.subprocess.Popen") as launch:
             controller.start_exploring()
             self.finish_round()
             self.assertEqual(controller.diary.growth.rows()[0]["state"], "alternative")
@@ -662,7 +662,7 @@ class ExplorationIntegrationTests(unittest.TestCase):
             launch.assert_called_once()
 
     def test_declining_install_keeps_the_decision_after_restart(self):
-        from pet.exploration import ExplorationDiary
+        from pet.explore.exploration import ExplorationDiary
 
         agent = self.connection("video", "video")
         goal_id = self.seed_personal_goal(agent)
@@ -671,7 +671,7 @@ class ExplorationIntegrationTests(unittest.TestCase):
             diary.db.execute("""
                 UPDATE exploration_goals SET state='waiting', video_url=? WHERE id=?
             """, (BILIBILI_URL, goal_id))
-        with patch("pet.exploration_controller.shutil.which", return_value=None):
+        with patch("pet.explore.exploration_controller.shutil.which", return_value=None):
             self.controller.open_growth()
             self.controller.growth_panel.alternative.click()
         reopened = ExplorationDiary(self.path)
@@ -800,7 +800,7 @@ class ExplorationIntegrationTests(unittest.TestCase):
         self.assertEqual(panel.detail.title.text(), "第一次的探索")
         self.assertGreater(scroll.value(), 0)
         self.assertTrue(panel.source.isVisible())
-        with patch("pet.exploration_panel.QDesktopServices.openUrl") as open_url:
+        with patch("pet.explore.exploration_panel.QDesktopServices.openUrl") as open_url:
             panel.source.click()
         self.assertEqual(open_url.call_args.args[0].toString(), WEB_RESULT["url"])
 
@@ -857,7 +857,7 @@ class ExplorationIntegrationTests(unittest.TestCase):
         controller = self.controller
         self.assertEqual(controller.save_connection(self.connection("web", "web"), None, None), "")
         self.assertEqual(controller.save_settings(ExplorationSettings(False, 1)), "")
-        with patch("pet.exploration_controller.datetime", wraps=datetime) as clock:
+        with patch("pet.explore.exploration_controller.datetime", wraps=datetime) as clock:
             yesterday = datetime(2026, 11, 21, 23, 59, 58)
             today = yesterday + timedelta(seconds=2)
             clock.now.return_value = yesterday
@@ -903,7 +903,7 @@ class ExplorationIntegrationTests(unittest.TestCase):
 
         seed(day_one, 30)
         controller.last_touch -= IDLE_BEFORE_EXPLORING + 1
-        with patch("pet.exploration_controller.datetime", wraps=datetime) as clock:
+        with patch("pet.explore.exploration_controller.datetime", wraps=datetime) as clock:
             clock.now.return_value = day_one
             controller._tick()
             noon = day_one.replace(hour=12)
@@ -1113,7 +1113,7 @@ class ExplorationIntegrationTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg is unavailable")
     def test_discovers_method_from_an_outing_then_reuses_it_on_a_different_video(self):
-        from pet import exploration_methods, exploration_video
+        from pet.explore import exploration_methods, exploration_video
 
         executable = shutil.which("ffmpeg")
         videos = []
@@ -1190,7 +1190,7 @@ class ExplorationIntegrationTests(unittest.TestCase):
         self.assertNotEqual(*images)
 
     def test_missing_practice_tool_waits_for_approval_then_retries_the_original_moment(self):
-        from pet.exploration_methods import ShareNeed
+        from pet.explore.exploration_methods import ShareNeed
 
         controller = self.controller
         diary = controller.diary
@@ -1204,10 +1204,10 @@ class ExplorationIntegrationTests(unittest.TestCase):
                      method_agent=agent.id, method_domain=BILIBILI_DOMAIN)
         command = ["/usr/local/bin/brew", "install", "ffmpeg"]
         frames = [Image.new("RGB", (256, 144), color) for color in ("blue", "green")]
-        with patch("pet.exploration_controller.shutil.which", return_value=None) as which, \
-                patch("pet.exploration_controller.ffmpeg_install_command", return_value=command), \
-                patch("pet.exploration_controller.subprocess.Popen") as launch, \
-                patch("pet.exploration_video.read_motion_frames", return_value=frames) as read:
+        with patch("pet.explore.exploration_controller.shutil.which", return_value=None) as which, \
+                patch("pet.explore.exploration_controller.ffmpeg_install_command", return_value=command), \
+                patch("pet.explore.exploration_controller.subprocess.Popen") as launch, \
+                patch("pet.explore.exploration_video.read_motion_frames", return_value=frames) as read:
             controller._check_practice()
             controller.open_growth()
             self.assertTrue(controller.growth_panel.trial_install.isVisible())
@@ -1643,7 +1643,7 @@ class ExplorationIntegrationTests(unittest.TestCase):
         panel = self.controller.panel
         self.assertEqual(panel.source.text(), "从 00:11 播放")
         self.assertIn("视频画面 00:15", panel.detail.picture_heading.text())
-        with patch("pet.exploration_panel.QDesktopServices.openUrl") as open_url:
+        with patch("pet.explore.exploration_panel.QDesktopServices.openUrl") as open_url:
             panel.source.click()
             panel.detail.frame_source.click()
         self.assertEqual([call.args[0].toString() for call in open_url.call_args_list],

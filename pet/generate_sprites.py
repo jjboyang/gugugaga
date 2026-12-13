@@ -340,7 +340,10 @@ def base_sprite(phase_name: str) -> Image.Image:
         raw = Image.open(path).convert("RGBA")
         cut = alpha_key_white(raw)
         return trim_and_fit(cut, OUT_SIZE)
-    from procedural_mascot import render_phase_base
+    if __package__:
+        from .procedural_mascot import render_phase_base
+    else:  # Direct execution via python pet/generate_sprites.py
+        from procedural_mascot import render_phase_base
     return render_phase_base(phase_name, OUT_SIZE)
 
 

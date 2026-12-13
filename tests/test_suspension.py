@@ -10,8 +10,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import QApplication
 
-from pet.rig_mesh import OriginalMeshRenderer
-from pet.rig_motion import NodePose, RigMotion, RigPose
+from pet.motion.rig_mesh import OriginalMeshRenderer
+from pet.motion.rig_motion import NodePose, RigMotion, RigPose
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "pet" / "characters" / "dafeiyu" / "rig"

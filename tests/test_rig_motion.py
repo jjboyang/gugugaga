@@ -3,7 +3,7 @@ from dataclasses import asdict
 import math
 import unittest
 
-from pet.rig_motion import RigMotion
+from pet.motion.rig_motion import RigMotion
 
 
 PHASES = (

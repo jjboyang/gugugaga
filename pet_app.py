@@ -1,22 +1,21 @@
 """Desktop Pet — main entry point."""
 import os
-import pathlib
 import sys
 import signal
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 from pet.window import PetWindow
-from pet.animation import AnimationEngine
-from pet.exploration_controller import ExplorationController
+from pet.animation import AnimationEngine, SPRITES_DIR
+from pet.resources import DAFEIYU_DIR
+from pet.explore.exploration_controller import ExplorationController
 from pet.ipc import PetIPC
-from pet.music_history import MusicMemory
-from pet.rig_animator import RigAnimator
-from pet.pomodoro_controller import PomodoroController
-from pet.work_mode import WorkMode
+from pet.music.music_history import MusicMemory
+from pet.motion.rig_animator import RigAnimator
+from pet.focus.pomodoro_controller import PomodoroController
+from pet.work.work_mode import WorkMode
 
 
 DEBUG = os.environ.get("PET_DEBUG") == "1"
-PROJECT_ROOT = pathlib.Path(__file__).resolve().parent
 
 
 def _dlog(*args):
@@ -34,20 +33,17 @@ def main():
     # Disable the legacy sleep -> screen-centre walk. Local idle strolls are
     # scheduled independently and stay within 80px of their starting position.
     os.environ["DESKTOP_PET_SLEEP_WADDLE_MS"] = "0"
-    engine = AnimationEngine()
+    fish_sprites = str(DAFEIYU_DIR)
+    engine = AnimationEngine(sprites_dir=fish_sprites)
     original_idle_sleep_ms = engine.idle_sleep_ms
     fish_idle_sleep_ms = original_idle_sleep_ms if "DESKTOP_PET_IDLE_SLEEP_MS" in os.environ else 120000
-    original_sprites = engine.sprites_dir
-    fish_sprites = str(PROJECT_ROOT / "pet" / "characters" / "dafeiyu")
     selected_character = ["dafeiyu"]
     engine.angry_hold_ms = 3500
     engine.set_idle_sleep_ms(fish_idle_sleep_ms)
-    engine.sprites_dir = fish_sprites
-    engine._load_all_sprites()
 
     rig = RigAnimator(
         engine, window,
-        PROJECT_ROOT / "pet" / "characters" / "dafeiyu" / "rig",
+        DAFEIYU_DIR / "rig",
         parent=app, use_clips=os.environ.get("DAFEIYU_RENDERER") != "rig",
     )
     rig.frame_changed.connect(window.set_pixmap)
@@ -65,7 +61,7 @@ def main():
         window.set_character(selected_character[0])
         engine.angry_hold_ms = 3500 if selected_character[0] == "dafeiyu" else 450
         engine.set_idle_sleep_ms(fish_idle_sleep_ms if selected_character[0] == "dafeiyu" else original_idle_sleep_ms)
-        engine.sprites_dir = fish_sprites if selected_character[0] == "dafeiyu" else original_sprites
+        engine.sprites_dir = fish_sprites if selected_character[0] == "dafeiyu" else SPRITES_DIR
         engine._load_all_sprites()
         engine.frame_index = 0
         window._rig_handles_sway = selected_character[0] == "dafeiyu"

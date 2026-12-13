@@ -7,7 +7,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
-from pet.pomodoro_panel import PomodoroPanel
+from pet.focus.pomodoro_panel import PomodoroPanel
 
 
 class FakeTimer:

@@ -3,7 +3,7 @@ from dataclasses import asdict
 import math
 import unittest
 
-from pet.idle_behavior import IdleBehavior, IdleCue
+from pet.motion.idle_behavior import IdleBehavior, IdleCue
 
 
 def until_action(behavior, *, fps=50, limit=20.0):

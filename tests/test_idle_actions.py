@@ -3,7 +3,7 @@ from dataclasses import asdict
 import math
 import unittest
 
-from pet.rig_motion import RigMotion
+from pet.motion.rig_motion import RigMotion
 
 
 def action_frames(action, *, duration=4.8, fps=120, reduced=False):

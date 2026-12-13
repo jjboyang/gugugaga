@@ -8,9 +8,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
-from pet.rig_animator import RigRenderer
-from pet.idle_behavior import IdleBehavior
-from pet.rig_motion import RigMotion, RigPose
+from pet.motion.rig_animator import RigRenderer
+from pet.motion.idle_behavior import IdleBehavior
+from pet.motion.rig_motion import RigMotion, RigPose
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "pet" / "characters" / "dafeiyu" / "rig"

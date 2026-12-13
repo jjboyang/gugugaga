@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
 import pet_app
 from pet.ipc import PetIPC
-from pet.rig_animator import RigAnimator
+from pet.motion.rig_animator import RigAnimator
 from pet.window import PetWindow
 
 
@@ -280,7 +280,7 @@ class IdleIntegrationTests(unittest.TestCase):
         QTest.mouseClick(call, Qt.LeftButton)
         origin = self.window.pos()
         cursor = origin + QPoint(-100, -80)
-        with patch("pet.rig_animator.QCursor.pos", return_value=cursor) as point:
+        with patch("pet.motion.rig_animator.QCursor.pos", return_value=cursor) as point:
             self.paint(0.5)
             self.assertEqual(self.window.pos(), origin)
             self.paint(0.8)
@@ -347,7 +347,7 @@ class IdleIntegrationTests(unittest.TestCase):
         social = self.rig.social
         food = social.pointer_food
         mouth = self.window.mapToGlobal(QPoint(self.window.width() // 2, round(self.window.height() * 0.69)))
-        with patch("pet.rig_animator.QCursor.pos", return_value=mouth - QPoint(100, 0)) as cursor:
+        with patch("pet.motion.rig_animator.QCursor.pos", return_value=mouth - QPoint(100, 0)) as cursor:
             self.paint(0.8)
             self.assertTrue(food.isVisible())
             self.assertTrue(food.windowFlags() & Qt.WindowTransparentForInput)
@@ -355,7 +355,7 @@ class IdleIntegrationTests(unittest.TestCase):
             cursor.return_value = mouth
             self.paint(0.2)
             self.assertEqual(social.kind, "offer_food")
-            with patch("pet.social_gestures.random.random", return_value=0.05):
+            with patch("pet.motion.social_gestures.random.random", return_value=0.05):
                 self.paint(0.2)
             self.assertFalse(food.isVisible())
             self.assertEqual(social.kind, "eat")

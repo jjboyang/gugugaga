@@ -18,8 +18,8 @@ from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import QApplication
 
 from pet.animation import AnimationEngine, STATE_CONFIG
-from pet.rig_animator import RigAnimator, RigRenderer
-from pet.rig_motion import RigMotion
+from pet.motion.rig_animator import RigAnimator, RigRenderer
+from pet.motion.rig_motion import RigMotion
 from pet.window import PetWindow
 
 
