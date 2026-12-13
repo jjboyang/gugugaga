@@ -5,7 +5,8 @@ import signal
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 from pet.window import PetWindow
-from pet.animation import AnimationEngine, SPRITES_DIR
+from pet.animation import AnimationEngine
+from pet.motion.penguin import PenguinAnimator
 from pet.resources import DAFEIYU_DIR
 from pet.explore.exploration_controller import ExplorationController
 from pet.ipc import PetIPC
@@ -49,27 +50,22 @@ def main():
     rig.frame_changed.connect(window.set_pixmap)
     window._rig_handles_sway = True
 
-    def show_sprite_frame(pixmap):
-        # The state machine still advances its logical animation timers for
-        # both characters; only the penguin displays its original sprite frames.
-        if selected_character[0] == "penguin":
-            window.set_pixmap(pixmap)
+    penguin = PenguinAnimator(rig)
 
     def switch_character():
         rig.set_enabled(False)
-        selected_character[0] = "dafeiyu" if selected_character[0] == "penguin" else "penguin"
+        penguin.stop()
+        fish = selected_character[0] == "penguin"
+        selected_character[0] = "dafeiyu" if fish else "penguin"
         window.set_character(selected_character[0])
-        engine.angry_hold_ms = 3500 if selected_character[0] == "dafeiyu" else 450
-        engine.set_idle_sleep_ms(fish_idle_sleep_ms if selected_character[0] == "dafeiyu" else original_idle_sleep_ms)
-        engine.sprites_dir = fish_sprites if selected_character[0] == "dafeiyu" else SPRITES_DIR
-        engine._load_all_sprites()
+        engine.angry_hold_ms = 3500 if fish else 450
+        engine.set_idle_sleep_ms(fish_idle_sleep_ms if fish else original_idle_sleep_ms)
         engine.frame_index = 0
-        window._rig_handles_sway = selected_character[0] == "dafeiyu"
-        if selected_character[0] == "dafeiyu":
+        if fish:
+            engine._load_all_sprites()
             rig.set_enabled(True)
         else:
-            # Refresh immediately without changing the external IPC state.
-            show_sprite_frame(engine.frames[engine.current_phase or "idle"][0])
+            penguin.enable()
 
     window.character_switch_requested.connect(switch_character)
 
@@ -95,7 +91,7 @@ def main():
 
     ipc.phase_changed.connect(lambda _phase: rig.cancel_interaction())
     ipc.phase_changed.connect(engine.set_state)
-    engine.frame_changed.connect(show_sprite_frame)
+    app.aboutToQuit.connect(penguin.stop)
 
     window.interaction_started.connect(engine.notify_user_activity)
     window.interaction_started.connect(rig.notify_user_activity)

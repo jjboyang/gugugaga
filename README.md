@@ -2,6 +2,8 @@
 
 默认启动大肥鱼。右键桌宠可切换到企鹅，也可以开启工作模式、开始番茄时钟或跟她聊聊。
 
+切换为小企鹅后，右键选择「企鹅动作」即可点播 18 个动作。选择「过来一下」再移动鼠标，她会迈着小碎步走到指针旁。工作模式下键盘输入触发打字，滚轮触发滑平板。
+
 ## 快速启动
 
 - **macOS**：双击仓库根目录的 `start-pet.command`，或运行 `./scripts/macos/start-pet.sh`
@@ -40,7 +42,8 @@ python pet_app.py
 | `pet/explore/`、`pet/family/` | 自主探索与视频读取、聊天与分享记忆 |
 | `pet/music/`、`pet/work/`、`pet/focus/` | 听歌记录、输入监听与番茄时钟 |
 | `pet/characters/dafeiyu/` | 大肥鱼动作包、图集、骨骼和番茄道具 |
-| `assets/`、`pet/sprites/` | 企鹅原图与运行帧。仅需重建时运行 `python -m pet.generate_sprites` |
+| `pet/characters/penguin/` | 企鹅的 5 张基础图集和 1 张挥手整帧图集，播放逻辑见 `pet/motion/penguin.py` |
+| `assets/`、`pet/sprites/` | 旧版企鹅原图与独立精灵帧。仅重建旧版时运行 `python -m pet.generate_sprites` |
 | `scripts/` | 平台启动、外部通信、素材导入与 `preview/` 离线预览 |
 | `tests/` | 自动化测试 |
 

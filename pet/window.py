@@ -52,6 +52,8 @@ class PetWindow(QWidget):
     drag_moved = Signal(float, float)
     interaction_started = Signal()
     character_switch_requested = Signal()
+    penguin_menu_requested = Signal()
+    penguin_tapped = Signal(float)
     pomodoro_requested = Signal()
     work_mode_requested = Signal()
     exploration_requested = Signal()
@@ -434,6 +436,8 @@ class PetWindow(QWidget):
                         self.face_tapped.emit("head", 0)
                         return
                 self.pet_tapped.emit()
+                if self._character == "penguin":
+                    self.penguin_tapped.emit(x)
                 self._check_belly_tap(pos)
 
     def at_mouth(self, pos):
@@ -667,12 +671,17 @@ class PetWindow(QWidget):
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(2)
 
-        if self._character == "dafeiyu":
-            call_btn = QPushButton("过来一下")
-            call_btn.setCursor(Qt.PointingHandCursor)
-            call_btn.setToolTip("选中后，把鼠标移到想让大肥鱼坐下的位置")
-            call_btn.clicked.connect(lambda: self._on_menu_action(popup, "call"))
-            layout.addWidget(call_btn)
+        call_btn = QPushButton("过来一下")
+        call_btn.setCursor(Qt.PointingHandCursor)
+        call_btn.setToolTip("选中后，把鼠标移到想让她停下的位置")
+        call_btn.clicked.connect(lambda: self._on_menu_action(popup, "call"))
+        layout.addWidget(call_btn)
+        if self._character == "penguin":
+            actions = QPushButton("企鹅动作")
+            actions.setCursor(Qt.PointingHandCursor)
+            actions.clicked.connect(lambda: self._on_menu_action(popup, "penguin"))
+            layout.addWidget(actions)
+        else:
             feed_btn = QPushButton("收起小鱼干" if self.snack_offered else "递小鱼干")
             feed_btn.setCursor(Qt.PointingHandCursor)
             feed_btn.clicked.connect(lambda: self._on_menu_action(popup, "feed"))
@@ -745,6 +754,8 @@ class PetWindow(QWidget):
         popup.close()
         if action == "settings":
             self._show_settings_popup()
+        elif action == "penguin":
+            self.penguin_menu_requested.emit()
         elif action == "feed":
             self.feed_requested.emit()
         elif action == "call":
