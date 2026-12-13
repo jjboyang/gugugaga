@@ -305,15 +305,7 @@ class PomodoroRenderer:
         return result
 
     @staticmethod
-    def _clink(p, t):
-        # A second little enamel cup meets the rim of the illustrated one.
-        approach = _smooth(t / 0.44) * (1 - _smooth((t - 0.62) / 0.56))
-        if approach <= 0:
-            return
-        p.save()
-        p.setOpacity(approach)
-        p.translate(375 - 73 * approach, 414 - 41 * approach)
-        p.rotate(-18 * approach)
+    def _draw_cup(p):
         p.setPen(QPen(QColor("#527089"), 2.5))
         p.setBrush(QColor("#e1eff6"))
         p.drawEllipse(QRectF(14, -8, 13, 14))
@@ -328,6 +320,32 @@ class PomodoroRenderer:
         p.setBrush(QColor("#84b6d0"))
         p.setPen(Qt.NoPen)
         p.drawEllipse(QPointF(0, 0), 3, 3)
+
+    def cup_overlay(self, clip, state, age):
+        result = clip.scaledToWidth(512, Qt.SmoothTransformation)
+        p = QPainter(result)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.save()
+        lift = 14 * math.exp(-((age - 0.46) / 0.21) ** 2) if state == "clink" else 0
+        p.translate(256, 391 - lift)
+        self._draw_cup(p)
+        p.restore()
+        if state == "clink":
+            self._clink(p, age)
+        p.end()
+        return result
+
+    @staticmethod
+    def _clink(p, t):
+        # A second little enamel cup meets the rim of the illustrated one.
+        approach = _smooth(t / 0.44) * (1 - _smooth((t - 0.62) / 0.56))
+        if approach <= 0:
+            return
+        p.save()
+        p.setOpacity(approach)
+        p.translate(375 - 73 * approach, 414 - 41 * approach)
+        p.rotate(-18 * approach)
+        PomodoroRenderer._draw_cup(p)
         p.restore()
         pulse = math.exp(-((t - 0.48) / 0.10) ** 2)
         if pulse > 0.02:

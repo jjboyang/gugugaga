@@ -120,6 +120,7 @@ class PetWindow(QWidget):
         self._drag_offset = QPoint()
         self._dragging = False
         self._left_down = False
+        self.mouth_y_ratio = 0.69
         self.face_rise_ratio = 0.0
         self._press_global = QPoint()
         self._last_global_pos = QPoint()
@@ -437,7 +438,7 @@ class PetWindow(QWidget):
 
     def at_mouth(self, pos):
         x, y = pos.x() / self.width(), pos.y() / self.height()
-        return ((x - 0.5) / 0.13) ** 2 + ((y - 0.69) / 0.085) ** 2 <= 1
+        return ((x - 0.5) / 0.13) ** 2 + ((y - self.mouth_y_ratio) / 0.085) ** 2 <= 1
 
     # --- Belly triple-tap easter egg ---
     _BELLY_Y_MIN_RATIO = 0.55

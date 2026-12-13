@@ -24,6 +24,7 @@ from pet.idle_behavior import IdleBehavior, IdleCue
 from pet.attention_renderer import AttentionRenderer
 from pet.pomodoro_renderer import PomodoroRenderer
 from pet.social_gestures import SocialGestures
+from pet.action_clips import ActionClips
 
 
 class RigRenderer(OriginalMeshRenderer):
@@ -456,11 +457,13 @@ class RigAnimator(QObject):
     QUIET_FRAME_MS = 83
     frame_changed = Signal(QPixmap)
 
-    def __init__(self, engine, window, asset_dir, parent=None):
+    def __init__(self, engine, window, asset_dir, parent=None, *, use_clips=False):
         super().__init__(parent)
         self.engine = engine
         self.window = window
         self.renderer = RigRenderer(asset_dir)
+        self.use_clips = use_clips
+        self.clips = ActionClips()
         self.motion = RigMotion()
         self.pomodoro_renderer = PomodoroRenderer()
         self.pomodoro_mode = "idle"
@@ -492,6 +495,7 @@ class RigAnimator(QObject):
         enabled = bool(enabled)
         if enabled == self.enabled:
             return
+        self.clips.reset()
         self.enabled = enabled
         self.cancel_interaction()
         self.idle_behavior.enabled = enabled
@@ -599,6 +603,7 @@ class RigAnimator(QObject):
     def touch_face(self, region, side):
         if self.enabled and self.engine.current_phase != "angry":
             self.social.clear()
+            self.clips.react("shy" if region == "cheek" else "tap")
             if self.face.tap(region, side):
                 self.window.say("别吵别吵", "hush")
 
@@ -607,6 +612,7 @@ class RigAnimator(QObject):
             self.notify_user_activity()
             self.face.clear()
             self.social.clear()
+            self.clips.react("tap")
             self.motion.tap()
 
     def notify_user_activity(self):
@@ -730,6 +736,7 @@ class RigAnimator(QObject):
             interval = self.IDLE_FRAME_MS
         self._set_frame_interval(interval)
 
+        self.window.mouth_y_ratio = 0.69
         self.window.face_rise_ratio = pose.walk_blend * self.renderer._WALK_RISE / self.renderer.size[1]
         if self.face.kind:
             self.face.apply(pose, elapsed)
@@ -747,6 +754,42 @@ class RigAnimator(QObject):
             animation_time = self._pomodoro_elapsed
         elif exploring:
             mode, animation_time = "browsing", browsing_time
+        if self.social.kind:
+            self.social.apply_pose(pose)
+        if self.use_clips:
+            state = self.social.kind or cue.action or phase
+            if work:
+                state = self.work_action or "idle"
+            elif pomodoro:
+                state = "typing" if mode == "focus" else mode
+            elif exploring:
+                state = "browsing"
+            clip = self.clips.play(state, elapsed, cue, self.social)
+            if clip is not None:
+                self.window.face_rise_ratio = 0.04
+                self.window.mouth_y_ratio = 0.625
+                if state == "exploration_photo":
+                    clip = photo_share_motion.texture(
+                        clip.scaledToWidth(512, Qt.SmoothTransformation),
+                        self.social.photo, self.social.age, self.social.photo_style,
+                    )
+                elif state in ("cup", "clink"):
+                    clip = self.pomodoro_renderer.cup_overlay(clip, state, self.social.age)
+                elif state == "dragged" and abs(angle) > 0.25:
+                    tilted = QPixmap(clip.size())
+                    tilted.fill(Qt.transparent)
+                    painter = QPainter(tilted)
+                    painter.setRenderHint(QPainter.SmoothPixmapTransform)
+                    painter.translate(clip.width()/2, clip.height()*0.2)
+                    painter.rotate(max(-13, min(13, angle)))
+                    painter.translate(-clip.width()/2, -clip.height()*0.2)
+                    painter.drawPixmap(0, 0, clip)
+                    painter.end()
+                    clip = tilted
+                if pomodoro:
+                    self._pomodoro_frame = QPixmap(clip)
+                self._present(clip)
+                return
         # A 512px logical canvas already covers the maximum 300px window at
         # normal DPI; only render larger when the actual screen needs it.
         scale = min(3.0, max(1.0, self.window.width() * self.window.devicePixelRatioF() / self.renderer.size[0]))
@@ -772,7 +815,6 @@ class RigAnimator(QObject):
             texture = None
             deformer = None
             if self.social.kind:
-                self.social.apply_pose(pose)
                 if self.social.kind == "eat":
                     texture = self.social.eating_texture(self.renderer._awake_texture(pose))
                     deformer = self.social.lift_snack

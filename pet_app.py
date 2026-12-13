@@ -48,7 +48,7 @@ def main():
     rig = RigAnimator(
         engine, window,
         PROJECT_ROOT / "pet" / "characters" / "dafeiyu" / "rig",
-        parent=app,
+        parent=app, use_clips=os.environ.get("DAFEIYU_RENDERER") != "rig",
     )
     rig.frame_changed.connect(window.set_pixmap)
     window._rig_handles_sway = True

@@ -1,5 +1,4 @@
 """A four-tap reaction must change the face, not only move the idle artwork."""
-from dataclasses import replace
 import os
 from pathlib import Path
 import unittest
@@ -145,12 +144,13 @@ class FourTapAngerTests(unittest.TestCase):
             self.assertTrue(poses)
             pose = poses[-1]
             self.assertGreater(pose.angry, 0.7)
-            # Use exactly the same bone transforms on both pictures. This
-            # catches a missing face even if the head itself shakes visibly.
+            # Compare corresponding regions on the new 360px animation canvas.
             actual = self.window._last_original_pixmap.toImage()
-            faceless = self.rig.renderer.render(replace(pose, angry=0, anger_action=0)).toImage()
-            self.assertGreater(differing_pixels(actual, faceless, EYES), 40)
-            self.assertGreater(differing_pixels(actual, faceless, MOUTH), 5)
+            self.assertEqual(self.rig.clips.name, "angry")
+            idle = self.rig.clips.sample("idle", 0).toImage()
+            self.assertEqual(actual.size(), idle.size())
+            self.assertGreater(differing_pixels(actual, idle, QRect(130, 171, 80, 30)), 40)
+            self.assertGreater(differing_pixels(actual, idle, QRect(153, 199, 40, 20)), 5)
             QTest.qWait(500)
             self.assertEqual(self.engine.current_phase, "angry",
                              "The single-frame fish reaction must remain visible long enough to read")
