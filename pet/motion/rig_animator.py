@@ -775,13 +775,18 @@ class RigAnimator(QObject):
                     )
                 elif state in ("cup", "clink"):
                     clip = self.pomodoro_renderer.cup_overlay(clip, state, self.social.age)
-                elif state == "dragged" and abs(angle) > 0.25:
+                # The clip already sways a little. Use the damped grip motion
+                # instead of rotating on every raw mouse velocity sample.
+                sway = 0.65 * pose.nodes["root"].angle
+                if self.clips.state == "land":
+                    sway *= max(0.0, 1.0 - self.clips.age / 0.3)
+                if self.clips.state in ("dragged", "land") and abs(sway) > 0.15:
                     tilted = QPixmap(clip.size())
                     tilted.fill(Qt.transparent)
                     painter = QPainter(tilted)
                     painter.setRenderHint(QPainter.SmoothPixmapTransform)
                     painter.translate(clip.width()/2, clip.height()*0.2)
-                    painter.rotate(max(-13, min(13, angle)))
+                    painter.rotate(sway)
                     painter.translate(-clip.width()/2, -clip.height()*0.2)
                     painter.drawPixmap(0, 0, clip)
                     painter.end()

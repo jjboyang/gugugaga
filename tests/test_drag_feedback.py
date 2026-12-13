@@ -147,6 +147,33 @@ class DragFeedbackTests(unittest.TestCase):
         self.assertEqual(self.engine.current_phase, "dragged")
         self.assert_pickup_picture()
 
+    def test_clip_sway_filters_reversals_and_settles_while_held(self):
+        self.begin_vertical_drag()
+        self.rig.timer.stop()
+        # Hold the artwork constant to measure only the displayed rotation.
+        frame = self.rig.clips.sample("drag", 3)
+        def paint(angle=None):
+            if angle is not None:
+                self.window._sway_angle = angle
+                self.rig.motion.note_drag_motion(angle)
+            self.rig._paint(1 / 60)
+            return self.window._last_original_pixmap.toImage()
+
+        with patch.object(self.rig.clips, "sample", return_value=frame):
+            for _ in range(20):
+                paint(0)
+            neutral = frame.toImage()
+            for _ in range(12):
+                paint(26)
+            tilted = paint(26)
+            self.assertNotEqual(tilted, neutral)
+            reversed_once = paint(-26)
+            self.assertLess(image_error(tilted, reversed_once), image_error(tilted, neutral))
+            # A stationary mouse sends no new velocity events.
+            for _ in range(120):
+                settled = paint()
+            self.assertEqual(settled, neutral)
+
     def test_release_restores_latest_ipc_state_after_real_mouse_drag(self):
         self.engine.set_state("reading")
         self.begin_vertical_drag()
