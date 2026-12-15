@@ -1,4 +1,5 @@
 """Exercise explicit shares, timestamped media, and reuse in exploration."""
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -7,6 +8,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from time import sleep
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -17,13 +19,15 @@ from PySide6.QtCore import QEvent, Qt, QUrl
 from PySide6.QtGui import QContextMenuEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
+from PIL import Image
 
 from pet.explore.exploration import (
     Activity, AgentConnection, DEEPSEEK_MODEL, DEEPSEEK_SEARCH_ENDPOINT, Discovery, ExplorationDiary,
     OPENAI_ENDPOINT, choose_activity,
 )
+from pet.explore.exploration_agents import DEEPSEEK_ASR_ENDPOINT
 from pet.explore.exploration_controller import ExplorationController
-from pet.explore.exploration_video import TimedText, VideoMaterial, _windows
+from pet.explore.exploration_video import AudioSample, TimedText, VideoMaterial, _windows
 from pet.family.family_recall import recall_query, related_query
 from pet.family.family_share_memory import ShareReading, SharedMessage
 from pet.family.family_shares import parse_shared_message, public_landing, read_shared_media, read_track
@@ -262,6 +266,130 @@ class FamilyShareAppTests(unittest.TestCase):
                 break
             QTest.qWait(20)
         self.assertFalse(controller.job or controller.replying or controller.reply_queue or controller.pending)
+
+    def wait_for_trial(self):
+        for _ in range(150):
+            if not self.exploration.chat_trials.active:
+                return
+            self.exploration.chat_trials.tick()
+            self.app.processEvents()
+            sleep(0.02)
+        self.fail("chat capability trial did not finish")
+
+    def test_chat_motion_asks_before_installing_then_saves_the_verified_method(self):
+        self.configure_model([])
+        self.exploration.family_share.open()
+        with patch("pet.family.family_share_panel.read_shared_media", return_value=ShareReading("读到啦")), \
+                patch("shutil.which", return_value=None), \
+                patch("pet.explore.exploration_controller.ffmpeg_install_command", return_value=["winget", "install"]), \
+                patch("pet.explore.exploration_controller.subprocess.Popen") as launch:
+            panel = self.send("把 00:12 做成动图 https://www.bilibili.com/video/BV1TestFish/")
+            self.wait_for_reply()
+            self.exploration.chat_trials.tick()
+            task, = self.exploration.chat_capabilities.for_conversation(panel.selected_id)
+            self.assertEqual((task["state"], task["anchor_ms"]), ("install", 12000))
+            launch.assert_not_called()
+            self.assertFalse(self.exploration.diary.growth.rows())
+            self.exploration.act_on_chat_capability(task["id"])
+            growth = self.exploration.growth_panel
+            self.assertIn("聊天 · 做一张动图", growth.practice_status.text())
+            QTest.mouseClick(growth.chat_install, Qt.LeftButton)
+            launch.assert_called_once()
+            launch.return_value.poll.return_value = 0
+
+        frames = [Image.new("RGB", (256, 144), color) for color in ("red", "blue") for _ in range(10)]
+        with patch("shutil.which", return_value="/usr/bin/ffmpeg"), \
+                patch("pet.explore.exploration_video.read_motion_frames", return_value=frames) as read:
+            self.exploration._check_ffmpeg_install()
+            self.exploration.chat_trials.tick()
+            self.wait_for_trial()
+        read.assert_called_once()
+        saved = self.exploration.chat_capabilities.get(task["id"])
+        self.assertEqual(saved["state"], "done")
+        self.assertTrue(saved["artifact"].startswith(b"GIF"))
+        self.assertEqual(self.exploration.diary.methods.steps_for("motion"), ("sample_frames", "loop_frames"))
+        self.assertEqual(self.exploration.diary.methods.learned()[0]["uses"], 1)
+        self.assertTrue(panel.capability_cards[task["id"]][1].movie)
+
+    def test_chat_transcription_resumes_after_scope_authorization(self):
+        self.configure_model([])
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append(self.rfile.read(int(self.headers["Content-Length"])))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write('{"text":"海鸥在等风。"}'.encode())
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        runner = self.exploration.chat_trials
+        post = runner.network.post
+
+        def redirect(request, body):
+            self.assertEqual(request.url().toString(), DEEPSEEK_ASR_ENDPOINT)
+            request.setUrl(QUrl(f"http://127.0.0.1:{server.server_port}/asr"))
+            return post(request, body)
+
+        media = VideoMaterial(audio=[AudioSample(2000, 20000, b"RIFFexample")])
+        self.exploration.family_share.open()
+        with patch("pet.family.family_share_panel.read_shared_media", return_value=ShareReading("读到啦")), \
+                patch("shutil.which", return_value="/usr/bin/ffmpeg"), \
+                patch("pet.family.family_capability_runner.collect_video", return_value=media) as collect, \
+                patch.object(runner.network, "post", side_effect=redirect):
+            panel = self.send("帮我转写 00:11 这段 https://youtu.be/yXrYMkGzvh0")
+            self.wait_for_reply()
+            runner.tick()
+            task, = self.exploration.chat_capabilities.for_conversation(panel.selected_id)
+            self.assertEqual(task["state"], "permission")
+            collect.assert_not_called()
+            self.assertFalse(requests)
+            settings = self.exploration.diary.settings()
+            self.exploration.save_settings(replace(settings, transcribe_public_video=True))
+            self.wait_for_trial()
+            collect.assert_called_once()
+        saved = self.exploration.chat_capabilities.get(task["id"])
+        self.assertEqual(saved["state"], "done")
+        self.assertIn("海鸥在等风。", saved["result_text"])
+        audio, = requests
+        self.assertIn(b"RIFFexample", audio)
+        self.assertNotIn(b"youtu.be", audio)
+
+    def test_chat_model_can_report_a_video_gap_but_not_convert_a_question_into_a_task(self):
+        need = {"purpose": "弄清挥手的先后顺序", "gap": "一张画面看不出连续动作", "effect": "motion"}
+        response = {"reply": "这一帧看不出来，我想看看动作是怎么连起来的。", "basis": "message",
+                    "capability_need": need}
+        self.configure_model([(200, response), (200, response)])
+        self.exploration.family_share.open()
+        panel = self.send("你会画画吗？")
+        self.wait_for_reply()
+        self.assertFalse(self.exploration.chat_capabilities.for_conversation(panel.selected_id))
+        with patch("pet.family.family_share_panel.read_shared_media", return_value=ShareReading("读到啦")):
+            self.send("她是先挥手还是先往回走 https://youtu.be/yXrYMkGzvh0?t=11")
+            self.wait_for_reply()
+        task, = self.exploration.chat_capabilities.for_conversation(panel.selected_id)
+        self.assertEqual((task["effect"], task["anchor_ms"], task["purpose"]), ("motion", 11000, need["purpose"]))
+        self.send("帮我画一张图")
+        self.wait_for_reply()
+        _, drawing = self.exploration.chat_capabilities.for_conversation(panel.selected_id)
+        self.assertEqual(drawing["state"], "unsupported")
+        self.assertFalse(self.exploration.diary.methods.learned())
+        self.assertFalse(self.exploration.diary.growth.rows())
+
+    def test_chat_uses_the_subtitle_already_read_for_a_spoken_content_question(self):
+        self.exploration.family_share.open()
+        reading = ShareReading("读到啦", evidence="海鸥在等风。", evidence_ms=11000)
+        with patch("pet.family.family_share_panel.read_shared_media", return_value=reading):
+            panel = self.send("这段她说了什么 https://youtu.be/yXrYMkGzvh0?t=11")
+            self.wait_for_reply()
+        self.assertIn("字幕：「海鸥在等风。", panel.reply.text())
+        self.assertFalse(self.exploration.chat_capabilities.for_conversation(panel.selected_id))
 
     def test_menu_shares_a_preference_and_keeps_it_separate_from_her_own_interest(self):
         self.window.set_character("dafeiyu")

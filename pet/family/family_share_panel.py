@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import replace
 from datetime import datetime
 from math import ceil
 from queue import Empty, SimpleQueue
@@ -15,10 +16,13 @@ from PySide6.QtWidgets import (
     QDialog, QHBoxLayout, QPlainTextEdit, QScrollArea, QSizePolicy, QStackedWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
+from pet.explore.exploration_panel import MemoryImage
 from pet.explore.exploration_ui import Toggle, add_card, button, card_list, character, label, surface, themed_layout
 from pet.explore.exploration_video import VIDEO_TIMEOUT, playback_url, timestamp_text
+from pet.family.family_capabilities import STATUS_TEXT, explicit_task
 from pet.family.family_chat import (
-    FamilyChatClient, HISTORY_TURNS, build_prompt, local_experience_reply, local_recall_reply, local_reply,
+    FamilyChatClient, HISTORY_TURNS, answer_with_caption, build_prompt, local_experience_reply, local_recall_reply,
+    local_reply,
 )
 from pet.family.family_recall import recall_query, related_query
 from pet.family.family_share_memory import ShareReading
@@ -241,6 +245,10 @@ class FamilySharePanel(QDialog):
         self.turn_layout = QVBoxLayout()
         self.turn_layout.setSpacing(12)
         messages.addLayout(self.turn_layout)
+        self.capability_layout = QVBoxLayout()
+        self.capability_layout.setSpacing(12)
+        messages.addLayout(self.capability_layout)
+        self.capability_cards = {}
         self.retry_reply = button("再回一次")
         self.retry_reply.clicked.connect(self._retry_reply)
         messages.addWidget(self.retry_reply, 0, Qt.AlignLeft)
@@ -337,7 +345,7 @@ class FamilySharePanel(QDialog):
         self.model_status.setToolTip(f"用 {agent.model} 回复当前对话和公开作品片段。" if agent
                                     else "连接 DeepSeek 或 OpenAI 后，她可以根据对话接话。")
 
-    def show_message(self, row, *, reading=False, root_reply="", waiting=(), turns=()):
+    def show_message(self, row, *, reading=False, root_reply="", waiting=(), turns=(), tasks=()):
         bar = self.scroll.verticalScrollBar()
         row_id = row["id"] if row else None
         follow_latest = row_id != self.displayed_id or bar.maximum() - bar.value() <= 8
@@ -407,8 +415,41 @@ class FamilySharePanel(QDialog):
             self.displayed_turns = display
         self.retry_reply.setVisible(missing_opening or any(not turn["reply"] and turn["position"] not in waiting
                                                          for turn in turns))
+        self.show_capabilities(tasks)
         if follow_latest:
             self.scroll_timer.start(0)
+
+    def show_capabilities(self, tasks):
+        ids = {task["id"] for task in tasks}
+        for task_id in self.capability_cards.keys() - ids:
+            card, _, _ = self.capability_cards.pop(task_id)
+            self.capability_layout.removeWidget(card)
+            card.hide()
+            card.deleteLater()
+        for task in tasks:
+            task_id, state = task["id"], task["state"]
+            if task_id not in self.capability_cards:
+                card = ChatMessage()
+                image = MemoryImage()
+                image.setFixedSize(224, 126)
+                image.setAccessibleName("大肥鱼试做的视频片段")
+                action = button("")
+                action.clicked.connect(lambda checked=False, task_id=task_id: self.controller.act_on_task(task_id))
+                card.content.addWidget(image)
+                card.content.addWidget(action, 0, Qt.AlignLeft)
+                self.capability_layout.addWidget(card)
+                self.capability_cards[task_id] = card, image, action
+            card, image, action = self.capability_cards[task_id]
+            result = task["result_text"] or STATUS_TEXT[state]
+            moment = f" · {timestamp_text(task['anchor_ms'])}" if task["anchor_ms"] >= 0 else ""
+            card.text.setText(f"{task['purpose']}{moment}\n{result}")
+            artifact = task["artifact"]
+            if artifact and image.image.isNull() and image.movie is None:
+                image.set_image(QImage.fromData(artifact), artifact if task["effect"] == "motion" else None)
+            image.setVisible(bool(artifact))
+            action.setText({"permission": "去转写设置", "connection": "去连接 Agent", "failed": "再试一次",
+                            "paused": "接着做"}.get(state, "查看能力清单"))
+            action.setVisible(state in {"install", "permission", "connection", "unsupported", "paused", "failed"})
 
     def _scroll_to_latest(self):
         self.follow_latest = True
@@ -437,7 +478,8 @@ class FamilySharePanel(QDialog):
 
 
 class FamilyShareController(QObject):
-    def __init__(self, window, memory, is_active, *, chat_agent, read_key, open_settings, chat_experience=None):
+    def __init__(self, window, memory, is_active, *, chat_agent, read_key, open_settings, chat_experience=None,
+                 capabilities=None, refresh_capabilities=None, act_on_task=None):
         super().__init__(window)
         self.window = window
         self.memory = memory
@@ -447,6 +489,9 @@ class FamilyShareController(QObject):
         self.chat_experience = chat_experience
         self.read_key = read_key
         self._open_agent_settings = open_settings
+        self.capabilities = capabilities
+        self.refresh_capabilities = refresh_capabilities
+        self.act_on_task = act_on_task
         self.chat = FamilyChatClient(self)
         self.reply_queue = deque()
         self.replying = None
@@ -496,6 +541,8 @@ class FamilyShareController(QObject):
             message = parse_shared_message(text)
             share_id = self.panel.selected_id
             if message.url or share_id is None:
+                if explicit_task(message.note or message.text):
+                    message = replace(message, topic="")
                 share_id = self.memory.save(message, use_for_exploration, time())
                 position = 0
             else:
@@ -525,7 +572,8 @@ class FamilyShareController(QObject):
             if self.replying and self.replying[0] == share_id:
                 waiting.append(self.replying[1])
             self.panel.show_message(row, reading=self._is_reading(share_id), waiting=waiting,
-                                    root_reply=self.memory.root_reply(share_id), turns=self.memory.turns(share_id))
+                                    root_reply=self.memory.root_reply(share_id), turns=self.memory.turns(share_id),
+                                    tasks=self.capabilities.for_conversation(share_id) if self.capabilities else ())
         except sqlite3.Error:
             self.panel.show_error(SHARE_ERROR)
 
@@ -600,6 +648,13 @@ class FamilyShareController(QObject):
                     continue
                 latest = turns[-1]["text"] if position else (
                     row["text"] if row["kind"] == "text" else row["note"] or "（分享了这个作品）")
+                if caption := answer_with_caption(row, latest):
+                    self.memory.finish_turn(share_id, position, caption)
+                    continue
+                if self.capabilities and self.capabilities.record(row, position, latest):
+                    self.memory.finish_turn(share_id, position, "好呀，我看看手边有什么能帮上忙。")
+                    self.refresh_capabilities()
+                    continue
                 agent = self.chat_agent()
                 secret = self.read_key(agent) if agent else None
                 explicit = recall_query(latest)
@@ -648,8 +703,10 @@ class FamilyShareController(QObject):
         context, frame = build_prompt(row, latest, history, opening, with_frame=with_frame, memories=memories,
                                       related_memory=related_memory, experience=experience,
                                       desktop_activity=self._desktop_activity())
+        if self.capabilities and (tasks := self.capabilities.context(*ticket)):
+            context["recent_capability_tasks"] = tasks
 
-        def finished(output, retry_without_frame):
+        def finished(output, retry_without_frame, need):
             if self.memory is None or self.replying != ticket:
                 return
             if retry_without_frame and frame:
@@ -661,6 +718,8 @@ class FamilyShareController(QObject):
             try:
                 if reply := output or fallback:
                     self.memory.finish_turn(*ticket, reply)
+                if need and self.capabilities and self.capabilities.record(row, ticket[1], latest, need):
+                    self.refresh_capabilities()
             except sqlite3.Error:
                 self.panel.show_error(SHARE_ERROR)
             self._start_reply()

@@ -185,6 +185,9 @@ class MethodNotebook:
             );
             CREATE INDEX IF NOT EXISTS trials_by_state ON exploration_trials(state, outing_id);
         ''')
+        if not any(row[1] == 'chat_purpose' for row in db.execute('PRAGMA table_info(exploration_methods)')):
+            with db:
+                db.execute('ALTER TABLE exploration_methods ADD COLUMN chat_purpose TEXT')
 
         self._match_pending_needs()
 
@@ -245,9 +248,19 @@ class MethodNotebook:
                 WHERE outing_id=? AND state='running' AND lease=?''',
                 ('done' if artifact else 'failed', artifact, row['outing_id'], lease)).rowcount
             if changed and artifact:
-                self.db.execute('''INSERT INTO exploration_methods VALUES (?,?,?,1) ON CONFLICT(effect)
-                    DO UPDATE SET steps=excluded.steps, uses=uses+1''',
-                    (row['effect'], json.dumps(steps), row['outing_id']))
+                self._learn(row['effect'], steps, row['outing_id'])
+
+    def _learn(self, effect, steps, outing_id, *, chat_purpose=None):
+        self.db.execute('''INSERT INTO exploration_methods(effect,steps,learned_on,uses,chat_purpose)
+            VALUES (?,?,?,1,?) ON CONFLICT(effect) DO UPDATE SET steps=excluded.steps, uses=uses+1''',
+            (effect, json.dumps(steps), outing_id, chat_purpose))
+
+    def learn_from_chat(self, effect, steps, purpose):
+        self._learn(effect, steps, 0, chat_purpose=purpose)
+
+    def steps_for(self, effect):
+        row = self.db.execute('SELECT steps FROM exploration_methods WHERE effect=?', (effect,)).fetchone()
+        return plan(effect, json.loads(row['steps']) if row else ())
 
     def release(self, outing_id, lease):
         with self.db:
@@ -259,8 +272,9 @@ class MethodNotebook:
                                (outing_id,)).fetchone()
 
     def learned(self):
-        return self.db.execute('''SELECT steps, uses, t.purpose FROM exploration_methods m
-            JOIN exploration_trials t ON t.outing_id=m.learned_on ORDER BY learned_on''').fetchall()
+        return self.db.execute('''SELECT steps, uses, COALESCE(t.purpose, m.chat_purpose, '') AS purpose
+            FROM exploration_methods m LEFT JOIN exploration_trials t ON t.outing_id=m.learned_on
+            ORDER BY learned_on''').fetchall()
 
     def recent_needs(self):
         return self.db.execute("""SELECT purpose, gap, state, effect, anchor_ms FROM exploration_trials

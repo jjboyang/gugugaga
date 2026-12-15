@@ -33,6 +33,8 @@ from pet.explore.exploration_methods import practice
 from pet.explore.exploration_panel import AgentSettingsPanel, ExplorationPanel, GrowthPanel, WebsiteSettingsPanel
 from pet.explore.exploration_pictures import PICTURE_TIMEOUT, PictureCandidate, collect_pictures
 from pet.explore.exploration_video import AudioSample, TimedText, VIDEO_TIMEOUT, VideoMaterial, collect_video, video_page
+from pet.family.family_capabilities import ChatCapabilities
+from pet.family.family_capability_runner import ChatCapabilityRunner
 from pet.family.family_share_panel import FamilyShareController
 from pet.family.family_shares import compact
 
@@ -123,6 +125,7 @@ class ExplorationController(QObject):
         self.rng = random.Random()
         self.panel = None
         self.growth_panel = None
+        self.chat_install_selection = None
         self.growth_status = ""
         self.ffmpeg_install = None
         self.settings_panel = None
@@ -146,15 +149,23 @@ class ExplorationController(QObject):
         path = diary_path if diary_path is not None else Path(os.environ.get(
             "DESKTOP_PET_EXPLORATION_PATH", str(Path.home() / ".desktop-pet" / "exploration.sqlite3"),
         ))
+        self.diary = None
         try:
             self.diary = ExplorationDiary(path)
+            self.chat_capabilities = ChatCapabilities(self.diary.db)
         except (OSError, sqlite3.Error):
+            if self.diary is not None:
+                self.diary.close()
             self.diary = None
+            self.chat_capabilities = None
             self.status = DIARY_ERROR
+        self.chat_trials = ChatCapabilityRunner(self, self.chat_capabilities) if self.chat_capabilities else None
         self.family_share = FamilyShareController(
             window, self.diary.family_shares if self.diary else None, is_active,
             chat_agent=self._family_chat_agent, read_key=self._read_key, open_settings=self.open_settings,
             chat_experience=self.diary.chat_experience if self.diary else None,
+            capabilities=self.chat_capabilities, refresh_capabilities=self.refresh_chat_capabilities,
+            act_on_task=self.act_on_chat_capability,
         )
 
         self.network = QNetworkAccessManager(self)
@@ -203,13 +214,14 @@ class ExplorationController(QObject):
             self.settings_panel = None
             self._refresh()
 
-    def open_growth(self, *, goal_id=None):
+    def open_growth(self, *, goal_id=None, chat_task_id=None):
         if not self.is_active() or self.diary is None or self.closing:
             return
         self._touched()
         self._cancel_invitation()
         if self.growth_panel is None:
             self.growth_panel = GrowthPanel(self, self.panel or self.window)
+        self.chat_install_selection = chat_task_id
         self._refresh_growth(force=True)
         if goal_id is not None:
             self.growth_panel.select_goal(goal_id)
@@ -237,6 +249,8 @@ class ExplorationController(QObject):
                 feedback_days=self.diary.growth.sharing_feedback_days(),
                 methods=self.diary.methods.learned(), needs=self.diary.methods.recent_needs(),
                 waiting_trial=self.diary.methods.waiting(),
+                chat_needs=self.chat_capabilities.recent_needs(),
+                chat_install=self.chat_capabilities.waiting_install(self.chat_install_selection),
             )
         except sqlite3.Error:
             self.growth_panel.status.setText(DIARY_ERROR)
@@ -265,8 +279,48 @@ class ExplorationController(QObject):
             self.growth_status = DIARY_ERROR
         self._refresh_growth()
 
+    def refresh_chat_capabilities(self):
+        if self.family_share.is_open():
+            share_id = self.family_share.panel.selected_id
+            if share_id is not None:
+                self.family_share.show_message(share_id)
+        self._refresh_growth()
+
+    def act_on_chat_capability(self, task_id):
+        if self.diary is None or self.closing or not self.is_active():
+            return
+        try:
+            task = self.chat_capabilities.get(task_id)
+            if task is None:
+                return
+            if task["state"] in {"permission", "connection"}:
+                self.open_settings()
+            elif task["state"] in {"paused", "failed"}:
+                self.chat_capabilities.transition(task, "queued")
+                self.chat_trials.tick()
+                self.refresh_chat_capabilities()
+            else:
+                self.open_growth(chat_task_id=task_id)
+        except sqlite3.Error:
+            self.family_share.panel.show_error(DIARY_ERROR)
+
     def _installation_running(self, now):
-        return self.diary.growth.install_running(now) or self.diary.methods.install_running(now)
+        return (self.diary.growth.install_running(now) or self.diary.methods.install_running(now)
+                or self.chat_capabilities.install_running(now))
+
+    def choose_chat_install(self, task_id, install):
+        if self.diary is None or self.closing or not self.is_active() or task_id is None:
+            return
+        try:
+            if install:
+                self._install_ffmpeg(None, chat_task_id=task_id)
+            elif not self.ffmpeg_install and not self._installation_running(time.time()):
+                task = self.chat_capabilities.get(task_id)
+                if task and task["state"] == "install":
+                    self.chat_capabilities.transition(task, "paused")
+        except sqlite3.Error:
+            self.growth_status = DIARY_ERROR
+        self.refresh_chat_capabilities()
 
     def choose_trial_action(self, trial_id, install):
         if self.diary is None or self.closing or not self.is_active() or trial_id is None:
@@ -280,7 +334,7 @@ class ExplorationController(QObject):
             self.growth_status = DIARY_ERROR
         self._refresh_growth()
 
-    def _install_ffmpeg(self, goal_id, *, trial_id=None):
+    def _install_ffmpeg(self, goal_id, *, trial_id=None, chat_task_id=None):
         if self._sync_ffmpeg() or shutil.which("ffmpeg"):
             self.growth_status = "已经找到 FFmpeg 了。"
             return
@@ -291,9 +345,14 @@ class ExplorationController(QObject):
         started = time.time()
         with self.diary.db:
             self.diary.db.execute("BEGIN IMMEDIATE")
-            reserved = not self._installation_running(started) and (
-                self.diary.methods.begin_install(trial_id, started) if trial_id is not None
-                else self.diary.growth.begin_install(goal_id, started))
+            reserved = False
+            if not self.ffmpeg_install and not self._installation_running(started):
+                if chat_task_id is not None:
+                    reserved = self.chat_capabilities.begin_install(chat_task_id, started)
+                elif trial_id is not None:
+                    reserved = self.diary.methods.begin_install(trial_id, started)
+                else:
+                    reserved = self.diary.growth.begin_install(goal_id, started)
         if not reserved:
             self.growth_status = "安装正在进行，或这条请求已经处理过了。"
             return
@@ -302,14 +361,16 @@ class ExplorationController(QObject):
                                        stderr=subprocess.DEVNULL)
         except OSError:
             with self.diary.db:
-                self._finish_install_reservation(goal_id, trial_id, started)
+                self._finish_install_reservation(goal_id, trial_id, started, chat_task_id)
             self.growth_status = "没能启动系统包管理器，可以查看安装说明。"
             return
-        self.ffmpeg_install = (process, goal_id, trial_id, started)
+        self.ffmpeg_install = (process, goal_id, trial_id, started, chat_task_id)
         self.growth_status = "安装已交给系统包管理器。"
 
-    def _finish_install_reservation(self, goal_id, trial_id, started):
-        if trial_id is None:
+    def _finish_install_reservation(self, goal_id, trial_id, started, chat_task_id):
+        if chat_task_id is not None:
+            self.chat_capabilities.finish_install(chat_task_id, started)
+        elif trial_id is None:
             self.diary.growth.finish_install(goal_id, started)
         else:
             self.diary.methods.finish_install(trial_id, started)
@@ -317,12 +378,12 @@ class ExplorationController(QObject):
     def _check_ffmpeg_install(self):
         if self.ffmpeg_install is None:
             return
-        process, goal_id, trial_id, started = self.ffmpeg_install
+        process, goal_id, trial_id, started, chat_task_id = self.ffmpeg_install
         result = process.poll()
         if result is None:
             return
         with self.diary.db:
-            self._finish_install_reservation(goal_id, trial_id, started)
+            self._finish_install_reservation(goal_id, trial_id, started, chat_task_id)
         self.ffmpeg_install = None
         self.next_practice_check = 0
         if self._sync_ffmpeg() or shutil.which("ffmpeg"):
@@ -365,6 +426,8 @@ class ExplorationController(QObject):
             self._cancel(TRANSCRIPTION_DISABLED)
         if not settings.invite_to_share:
             self._cancel_invitation()
+        if self.chat_trials and self.is_active():
+            self.chat_trials.tick()
         self._automatic_quota_wait = None
         self.status = ""
         self._refresh()
@@ -1044,6 +1107,8 @@ class ExplorationController(QObject):
             except sqlite3.Error:
                 self.growth_status = DIARY_ERROR
         if not self.is_active() or self.diary is None:
+            if self.chat_trials:
+                self.chat_trials.stop()
             self._stop_practice()
             self._cancel_invitation()
             return
@@ -1061,6 +1126,7 @@ class ExplorationController(QObject):
                     and (day != self._displayed_quota_day or wait_ended)):
                 self._refresh(day=day)
             self._check_practice()
+            self.chat_trials.tick()
             self._maybe_invite(now, day)
             if (now - self.last_touch >= IDLE_BEFORE_EXPLORING and now >= self.next_outing
                     and self._automatic_quota_wait is None
@@ -1075,6 +1141,8 @@ class ExplorationController(QObject):
     def shutdown(self):
         self.closing = True
         self.timer.stop()
+        if self.chat_trials:
+            self.chat_trials.stop()
         self.family_share.shutdown()
         if self.panel is not None:
             self.panel.finish_reading()

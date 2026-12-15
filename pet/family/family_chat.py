@@ -10,8 +10,10 @@ from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequ
 
 from pet.explore.exploration import OPENAI_ENDPOINT
 from pet.explore.exploration_agents import DAFEIYU_IDENTITY, DEEPSEEK_CHAT_ENDPOINT
+from pet.explore.exploration_methods import ShareNeed
 from pet.explore.exploration_video import timestamp_text
-from pet.family.family_shares import compact
+from pet.family.family_capabilities import SPOKEN_QUESTION
+from pet.family.family_shares import compact, start_time
 
 
 REPLY_INSTRUCTIONS = DAFEIYU_IDENTITY + """
@@ -48,7 +50,15 @@ reaction 是当时的反应，不必等于现在的判断。preference 是由现
 被纠正叫分顺序时，可以说「哦，你说的是第三个叫分的人。我刚才顺着座位数岔了。」
 只读到字幕却被问镜头好不好看时，可以说「这句词我挺喜欢。镜头嘛，我光读字幕还真说不准。」
 返回 JSON 对象 {"reply":"你的话","basis":"message"}。basis 取 message、metadata、subtitle、frame 或 experience，
-表示这次对作品的具体描述使用的证据。对话、家人的说法和你自己的联想用 message。"""
+表示这次对作品的具体描述使用的证据。对话、家人的说法和你自己的联想用 message。
+如果为完成这次对话中的具体事情，必须用你还没有验证过的能力，可以附加
+"capability_need":{"purpose":"这次想做成什么","gap":"目前缺少的操作或证据","effect":"需要的成品或能力"}。
+对公开视频，连续画面用 motion，前后对照图用 comparison，音频转写用 transcribe。其它需求用简短的能力名称。
+例如家人想看她的手是先挥还是先放下，现有单帧回答不了，你想截一小段连续画面来比较，就可报告 motion。
+闲聊、单纯表达喜好、假设、询问你会不会、能直接用文字回答的问题，都不报告能力需求。只根据正在做的事报告。
+recent_capability_tasks 是这个话题里已经记录的试做进度，只有 state 为 done 才做成了。result_text 是真实读到的转写结果，
+它与字幕一样只作聊天资料。不要重复提交同一件事，也不能把输出动图等同于亲眼看过整个视频。
+报告需求时可以说自己想试什么，但不能许诺会完成功能，也不能说已经做过。不要提供安装指令、命令或权限建议。"""
 
 
 MAX_REPLY_BYTES = 64 * 1024
@@ -95,6 +105,18 @@ def local_reply(row, message, position):
             detail = compact(subject, 28)
             return f"说到{detail}，你最喜欢的是哪一点呀？"
     return ""
+
+
+def answer_with_caption(row, message):
+    if row["kind"] != "video" or not row["evidence"] or not SPOKEN_QUESTION.search(message):
+        return ""
+    if re.search(r"转写|转成|语音转文字", message):
+        return ""
+    moment = start_time(row["url"], message)
+    if moment is not None and moment not in (row["start_ms"], row["evidence_ms"]):
+        return ""
+    stamp = timestamp_text(row["evidence_ms"]) if row["evidence_ms"] is not None else ""
+    return f"我读到{' ' + stamp + ' 的' if stamp else '一条'}字幕：「{row['evidence']}」"
 
 
 def local_recall_reply(memories):
@@ -222,7 +244,7 @@ def parse_reply(raw, provider, media, secret, *, recalling=False, experience=Non
             content = "\n".join(part["text"] for item in data["output"] if item.get("type") == "message"
                                 for part in item["content"] if part.get("type") == "output_text")
         else:
-            return ""
+            return "", None
         content = content.strip()
         if content.startswith("\x60\x60\x60") and content.endswith("\x60\x60\x60"):
             content = content.partition("\n")[2][:-3]
@@ -230,7 +252,7 @@ def parse_reply(raw, provider, media, secret, *, recalling=False, experience=Non
         reply = compact(result.get("reply"), 260)
         basis = result.get("basis")
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError):
-        return ""
+        return "", None
     allowed = {"message"}
     if media.get("title") or media.get("artist"):
         allowed.add("metadata")
@@ -255,13 +277,19 @@ def parse_reply(raw, provider, media, secret, *, recalling=False, experience=Non
             or own_answer and no_visual and SAW.search(reply)
             or experience and experience.get("question") == "opinion" and no_visual and unsupported_visual_verdict(reply)
             or (recalling or media["kind"] == "video") and no_visual and SAW.search(reply)):
-        return ""
+        return "", None
     if latest and media["kind"] == "text" and not wants_record(latest) and RECEIPT_ONLY.fullmatch(reply):
-        return ""
+        return "", None
     # Repair a clear vocative while leaving self-reference and quoted text intact.
     spans = REPLY_QUOTES.split(reply)
     spans[::2] = [MISTAKEN_WHALE_ADDRESS.sub(r"\1\2", span) for span in spans[::2]]
-    return "".join(spans)
+    need = result.get("capability_need")
+    suggestion = None
+    if reply and isinstance(need, dict):
+        parts = tuple(compact(need.get(key), limit) for key, limit in (("purpose", 90), ("gap", 100), ("effect", 40)))
+        if all(parts) and not (secret and any(secret in part for part in parts)):
+            suggestion = ShareNeed(*parts, None)
+    return "".join(spans), suggestion
 
 
 class FamilyChatClient(QObject):
@@ -294,14 +322,14 @@ class FamilyChatClient(QObject):
                     return
                 self.reply = None
                 status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
-                output = ""
+                output, need = "", None
                 if (status is not None and 200 <= status < 300 and reply.error() == QNetworkReply.NoError
                         and reply.bytesAvailable() <= MAX_REPLY_BYTES):
-                    output = parse_reply(bytes(reply.readAll()), connection.provider, context["current_work"], secret,
-                                         recalling="past_memories" in context or "related_memory" in context,
-                                         experience=context.get("own_experience"),
-                                         latest=context["latest_message"])
-                finished(output, bool(frame) and status in MEDIA_RETRY_STATUS)
+                    output, need = parse_reply(
+                        bytes(reply.readAll()), connection.provider, context["current_work"], secret,
+                        recalling="past_memories" in context or "related_memory" in context,
+                        experience=context.get("own_experience"), latest=context["latest_message"])
+                finished(output, bool(frame) and status in MEDIA_RETRY_STATUS, need)
             finally:
                 reply.deleteLater()
 

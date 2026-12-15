@@ -24,6 +24,7 @@ from pet.explore.exploration_ui import (
     ConnectorPicker, Toggle, add_card, button, card_list, character, header, label, surface, themed_layout,
 )
 from pet.explore.exploration_video import playback_url, timestamp_text, video_page
+from pet.family.family_capabilities import STATUS_TEXT
 
 
 def stamp(entry):
@@ -566,6 +567,16 @@ class GrowthPanel(QDialog):
         trial_actions.addWidget(self.trial_skip)
         trial_actions.addStretch()
         summary.addLayout(trial_actions)
+        chat_actions = QHBoxLayout()
+        self.chat_install_id = None
+        self.chat_install = button("允许安装 FFmpeg")
+        self.chat_install.clicked.connect(self._install_for_chat)
+        self.chat_skip = button("这次先放下")
+        self.chat_skip.clicked.connect(lambda: controller.choose_chat_install(self.chat_install_id, False))
+        chat_actions.addWidget(self.chat_install)
+        chat_actions.addWidget(self.chat_skip)
+        chat_actions.addStretch()
+        summary.addLayout(chat_actions)
         layout.addWidget(capabilities)
 
     def _install_for_practice(self):
@@ -574,8 +585,14 @@ class GrowthPanel(QDialog):
         else:
             self.controller.choose_growth_action(None, "help")
 
+    def _install_for_chat(self):
+        if self.can_install:
+            self.controller.choose_chat_install(self.chat_install_id, True)
+        else:
+            self.controller.choose_growth_action(None, "help")
+
     def refresh(self, rows, status, *, ffmpeg, can_install, installing, transcription, connected, feedback_days=0,
-                methods=(), needs=(), waiting_trial=None):
+                methods=(), needs=(), waiting_trial=None, chat_needs=(), chat_install=None):
         self.can_install, self.installing = can_install, installing
         selected = self.goals.currentRow()
         selected_id = self.rows[selected]["id"] if 0 <= selected < len(self.rows) else None
@@ -615,14 +632,21 @@ class GrowthPanel(QDialog):
             if row["state"] == "unsupported" and row["anchor_ms"] is None and row["effect"] in supported:
                 status = "还没找到对应的视频片段"
             lines.append(f"{status} · {row['purpose']}")
+        lines.extend(f"聊天 · {row['purpose']} · {STATUS_TEXT[row['state']]}" for row in chat_needs)
         self.practice_status.setText("\n".join(lines))
-        self.practice_status.setToolTip("\n".join(row["gap"] for row in needs))
-        self.practice_status.setVisible(bool(needs))
+        self.practice_status.setToolTip("\n".join(row["gap"] for row in (*needs, *chat_needs)))
+        self.practice_status.setVisible(bool(lines))
         self.trial_id = waiting_trial["outing_id"] if waiting_trial else None
         self.trial_install.setText("允许安装 FFmpeg" if can_install else "查看安装说明")
         self.trial_install.setToolTip(waiting_trial["purpose"] if waiting_trial else "")
         for action in (self.trial_install, self.trial_skip):
             action.setVisible(bool(waiting_trial))
+            action.setEnabled(not installing)
+        self.chat_install_id = chat_install["id"] if chat_install else None
+        self.chat_install.setText("允许安装 FFmpeg" if can_install else "查看安装说明")
+        self.chat_install.setToolTip(chat_install["purpose"] if chat_install else "")
+        for action in (self.chat_install, self.chat_skip):
+            action.setVisible(bool(chat_install))
             action.setEnabled(not installing)
 
     def _show_goal(self, index):
