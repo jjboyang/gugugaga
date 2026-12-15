@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 from pet.explore.exploration_panel import MemoryImage
 from pet.explore.exploration_ui import Toggle, add_card, button, card_list, character, label, surface, themed_layout
 from pet.explore.exploration_video import VIDEO_TIMEOUT, playback_url, timestamp_text
-from pet.family.family_capabilities import STATUS_TEXT, explicit_task
+from pet.family.family_capabilities import CAPABILITY_REMINDER, REMINDER_HISTORY_LIMIT, STATUS_TEXT, VOICE_MESSAGE, explicit_task
 from pet.family.family_chat import (
     FamilyChatClient, HISTORY_TURNS, answer_with_caption, build_prompt, local_experience_reply, local_recall_reply,
     local_reply,
@@ -441,6 +441,8 @@ class FamilySharePanel(QDialog):
                 self.capability_cards[task_id] = card, image, action
             card, image, action = self.capability_cards[task_id]
             result = task["result_text"] or STATUS_TEXT[state]
+            if state == "unsupported" and task["effect"] == VOICE_MESSAGE:
+                result = f"待解决 · {task['gap']}"
             moment = f" · {timestamp_text(task['anchor_ms'])}" if task["anchor_ms"] >= 0 else ""
             card.text.setText(f"{task['purpose']}{moment}\n{result}")
             artifact = task["artifact"]
@@ -571,9 +573,16 @@ class FamilyShareController(QObject):
             waiting = [position for entry_id, position in self.reply_queue if entry_id == share_id]
             if self.replying and self.replying[0] == share_id:
                 waiting.append(self.replying[1])
+            turns = self.memory.turns(share_id)
+            tasks = self.capabilities.for_conversation(share_id) if self.capabilities else ()
+            if (self.capabilities and turns and turns[-1]["reply"]
+                    and CAPABILITY_REMINDER.fullmatch(turns[-1]["text"].strip())):
+                # An older version may already have answered a reminder without saving the unmet request.
+                if self._record_reminder(row, turns[-1]["position"], recovering=True):
+                    tasks = self.capabilities.for_conversation(share_id)
+                    QTimer.singleShot(0, self, self.refresh_capabilities)
             self.panel.show_message(row, reading=self._is_reading(share_id), waiting=waiting,
-                                    root_reply=self.memory.root_reply(share_id), turns=self.memory.turns(share_id),
-                                    tasks=self.capabilities.for_conversation(share_id) if self.capabilities else ())
+                                    root_reply=self.memory.root_reply(share_id), turns=turns, tasks=tasks)
         except sqlite3.Error:
             self.panel.show_error(SHARE_ERROR)
 
@@ -646,13 +655,23 @@ class FamilyShareController(QObject):
                 turns = self.memory.turns(share_id, before=position + 1, limit=HISTORY_TURNS + 1) if position else []
                 if position and (not turns or turns[-1]["position"] != position or turns[-1]["reply"]):
                     continue
-                latest = turns[-1]["text"] if position else (
-                    row["text"] if row["kind"] == "text" else row["note"] or "（分享了这个作品）")
+                root_message = row["text"] if row["kind"] == "text" else row["note"]
+                latest = turns[-1]["text"] if position else root_message or "（分享了这个作品）"
                 if caption := answer_with_caption(row, latest):
                     self.memory.finish_turn(share_id, position, caption)
                     continue
+                reminder = bool(CAPABILITY_REMINDER.fullmatch(latest.strip()))
+                if self.capabilities and position and reminder:
+                    if task_id := self._record_reminder(row, position):
+                        task = self.capabilities.get(task_id)
+                        reply = f"记着呢，「{task['purpose']}」已经放在能力清单里啦。"
+                        self.memory.finish_turn(share_id, position, reply)
+                        self.refresh_capabilities()
+                        continue
                 if self.capabilities and self.capabilities.record(row, position, latest):
-                    self.memory.finish_turn(share_id, position, "好呀，我看看手边有什么能帮上忙。")
+                    reply = ("我也想让你听听我的声音呢。这件事我先放进能力清单。"
+                             if explicit_task(latest) == VOICE_MESSAGE else "好呀，我看看手边有什么能帮上忙。")
+                    self.memory.finish_turn(share_id, position, reply)
                     self.refresh_capabilities()
                     continue
                 agent = self.chat_agent()
@@ -673,6 +692,8 @@ class FamilyShareController(QObject):
                     elif hits:
                         related_memory = hits[0]
                 fallback = local_reply(row, latest, position) if memories is None else local_recall_reply(memories)
+                if reminder and not fallback:
+                    fallback = "是哪件事呀？给我一点提示好不好？"
                 experience = {}
                 if not explicit and self.chat_experience and (position or row["kind"] == "text" or row["note"]):
                     experience = self.chat_experience(latest, work_url=row["url"])
@@ -692,6 +713,12 @@ class FamilyShareController(QObject):
                                     memories, related_memory, experience)
             except sqlite3.Error:
                 self.panel.show_error(SHARE_ERROR)
+
+    def _record_reminder(self, row, position, *, recovering=False):
+        earlier = self.memory.turns(row["id"], before=position, limit=REMINDER_HISTORY_LIMIT)
+        opening = row["text"] if row["kind"] == "text" else row["note"]
+        messages = [(0, opening), *((turn["position"], turn["text"]) for turn in earlier)]
+        return self.capabilities.record_reminder(row, messages, recovering=recovering)
 
     def _resume_reply(self):
         self._start_reply()
@@ -718,7 +745,8 @@ class FamilyShareController(QObject):
             try:
                 if reply := output or fallback:
                     self.memory.finish_turn(*ticket, reply)
-                if need and self.capabilities and self.capabilities.record(row, ticket[1], latest, need):
+                if (need and self.capabilities and not CAPABILITY_REMINDER.fullmatch(latest.strip())
+                        and self.capabilities.record(row, ticket[1], latest, need)):
                     self.refresh_capabilities()
             except sqlite3.Error:
                 self.panel.show_error(SHARE_ERROR)

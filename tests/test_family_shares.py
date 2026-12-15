@@ -391,6 +391,71 @@ class FamilyShareAppTests(unittest.TestCase):
         self.assertIn("字幕：「海鸥在等风。", panel.reply.text())
         self.assertFalse(self.exploration.chat_capabilities.for_conversation(panel.selected_id))
 
+    def test_reminder_registers_the_existing_voice_request_without_a_model(self):
+        diary = self.exploration.diary
+        shares = diary.family_shares
+        share_id = shares.save(SharedMessage("试试：当当当当 鲸鲸来也"), False, 100)
+        position = shares.append_turn(share_id, "以后你试试，发语音给我咯，想听听你的声音；当然还是先找一款合适自己的声音参考")
+        shares.finish_turn(share_id, position, "等我有了自己的嗓子就给你发！")
+        for line in ("好呀", "先聊聊别的", "我去吃饭啦", "又回来啦"):
+            later = shares.append_turn(share_id, line)
+            shares.finish_turn(share_id, later, "好呀。")
+
+        self.exploration.family_share.open()
+        panel = self.exploration.family_share.panel
+        self.assertFalse(self.exploration.chat_capabilities.for_conversation(share_id))
+        self.send("好的，别忘了噢，我非常期待")
+        task, = self.exploration.chat_capabilities.for_conversation(share_id)
+        self.assertEqual((task["effect"], task["state"], task["position"]), ("voice_message", "unsupported", position))
+        self.assertIn("参考音色", task["gap"])
+        self.assertIn("能力清单", shares.turns(share_id)[-1]["reply"])
+        self.assertIn("待解决", panel.capability_cards[task["id"]][0].text.text())
+        self.send("别忘了哦")
+        self.send("用你自己的声音给我发一条语音吧")
+        self.assertEqual(len(self.exploration.chat_capabilities.for_conversation(share_id)), 1)
+        self.assertFalse(diary.growth.rows())
+        self.assertFalse(diary.methods.learned())
+
+    def test_reminder_with_no_clear_user_request_does_not_create_a_task(self):
+        need = {"purpose": "发语音", "gap": "缺少发语音工具", "effect": "voice_message"}
+        reply = {"reply": "你指的是哪件事呀？", "basis": "message", "capability_need": need}
+        self.configure_model([(200, reply), (200, reply)])
+        shares = self.exploration.diary.family_shares
+        previous = shares.save(SharedMessage("给我发一条语音"), False, 100)
+        current = shares.save(SharedMessage("我喜欢你用文字接梗"), False, 200)
+        shares.finish_turn(current, 0, "等我有了声音，就给你发语音！")
+        self.exploration.family_share.open()
+        self.send("好的，别忘了噢，我非常期待")
+        self.wait_for_reply()
+        self.assertFalse(self.exploration.chat_capabilities.for_conversation(current))
+        self.assertFalse(self.exploration.chat_capabilities.for_conversation(previous))
+
+        for text in ("以后你试试发语音给我", "帮我画一张图"):
+            position = shares.append_turn(current, text)
+            shares.finish_turn(current, position, "好呀。")
+        self.send("别忘了")
+        self.wait_for_reply()
+        self.assertFalse(self.exploration.chat_capabilities.for_conversation(current))
+
+    def test_opening_a_topic_recovers_an_already_answered_reminder(self):
+        shares = self.exploration.diary.family_shares
+        share_id = shares.save(SharedMessage("以后你试试，发语音给我咯，先找一款合适自己的声音参考"), False, 100)
+        position = shares.append_turn(share_id, "好的，别忘了噢，我非常期待")
+        shares.finish_turn(share_id, position, "忘不了忘不了！")
+        tasks = self.exploration.chat_capabilities
+        self.assertFalse(tasks.for_conversation(share_id))
+
+        self.exploration.open_growth()
+        self.exploration.family_share.open()
+        self.app.processEvents()
+
+        task, = tasks.for_conversation(share_id)
+        self.assertEqual((task["position"], task["state"]), (0, "unsupported"))
+        self.assertIn("用自己的声音发语音", self.exploration.growth_panel.practice_status.text())
+        self.assertEqual(shares.turns(share_id)[0]["reply"], "忘不了忘不了！")
+        self.exploration.family_share.show_message(share_id)
+        self.assertEqual(len(tasks.for_conversation(share_id)), 1)
+
     def test_menu_shares_a_preference_and_keeps_it_separate_from_her_own_interest(self):
         self.window.set_character("dafeiyu")
         point = self.window.rect().center()

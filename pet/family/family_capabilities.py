@@ -9,11 +9,25 @@ from pet.family.family_shares import CLOCK, LINK, compact, shared_video_page, st
 
 
 TRANSCRIBE = 'transcribe'
+VOICE_MESSAGE = 'voice_message'
+REMINDER_HISTORY_LIMIT = 8
 TRANSCRIBE_WORDS = re.compile(r'转写|转成文字|转成文本|语音转文字')
 SPOKEN_CONTENT = re.compile(r'说(?:了|的|什么|啥)|在说|听清|念(?:了|的|什么|啥)|音频|声音|字幕|台词|对白|唱词|歌词')
 ACTION = re.compile(r'帮我|给我|能不能|可以|想让你|请|我想看|我要|能给|^把|^做(?:个|一|成|下)|做成|制成')
 CANCEL_REQUEST = re.compile(r'不用|不必|别(?:做|帮|转写|画)|先不|不要|只是问|会不会|会.*[吗嘛么][？?。]*$')
 SPOKEN_QUESTION = re.compile(r'(?:这段|这里|这句)(?:他|她|它|他们|她们)?(?:说了|在说)(?:什么|啥)')
+VOICE_REQUEST = re.compile(
+    r'(?:发|回)(?:一[条段句]|个)?语音(?:消息)?给我|给我(?:发|回)(?:一[条段句]|个)?语音'
+    r'|^(?:请[你她]?|[你她]|试试|记得|别忘了)?(?:发|回)(?:一[条段句]|个)?语音(?:消息)?(?:吧|嘛|咯|呗)?[。！？!?]*$'
+)
+VOICE_INTENT = re.compile(r'试试|记得|别忘了|以后[你她]|想听你的声音|想听听你的声音')
+VOICE_MENTION = re.compile(r'我(?:很|最|挺|也)?喜欢|如果|假如|比如')
+VOICE_CANCEL = re.compile(r'(?:别|别再|先别|先不|不用|不必|不要)(?:给我)?(?:发|回)(?:一[条段句]|个)?语音')
+CAPABILITY_REMINDER = re.compile(
+    r'(?:好[的呀吧]?[，,。\s]*)?(?:可)?(?:别忘了?|记得)'
+    r'(?:[刚方]才(?:说的)?)?(?:那件事|这件事)?[啊呀哦噢喔啦哈]*'
+    r'(?:[，,。！!～~\s]*我(?:很|挺|非常|可)?期待[的哦呀噢]*)?[，,。！!～~\s]*'
+)
 REQUEST_EFFECTS = (
     (re.compile(r'动图|\bgif\b', re.I), 'motion'),
     (re.compile(r'对照图|并排对比|前后对照|前后对比'), 'comparison'),
@@ -21,7 +35,8 @@ REQUEST_EFFECTS = (
     (re.compile(r'画(?:张|一张|个)图|画画|绘画|画一幅|绘制'), 'drawing'),
 )
 TASK_NAMES = {'motion': '做一张动图', 'comparison': '做一张前后对照图', TRANSCRIBE: '转写公开视频片段',
-              'drawing': '画一张图'}
+              'drawing': '画一张图', VOICE_MESSAGE: '用自己的声音发语音'}
+VOICE_MESSAGE_GAP = '还没有选定参考音色，聊天暂时也没有合成并发送语音的能力。'
 STATUS_TEXT = {
     'queued': '准备试做', 'running': '正在试做', 'install': '一级 · 安装 FFmpeg 需要你确认',
     'permission': '二级 · 公共视频音频转写需要你在设置里授权', 'connection': '需要可用的 Agent 连接',
@@ -32,12 +47,20 @@ STATUS_TEXT = {
 
 def explicit_task(message):
     """Recognize a small set of direct requests even when the model is offline."""
-    message = LINK.sub(' ', message)
-    if CANCEL_REQUEST.search(message):
+    message = LINK.sub(' ', message).strip()
+    if CANCEL_REQUEST.search(message) or VOICE_CANCEL.search(message):
         return ''
+    if (VOICE_REQUEST.fullmatch(message)
+            or VOICE_REQUEST.search(message) and not VOICE_MENTION.search(message)
+            and (ACTION.search(message) or VOICE_INTENT.search(message))):
+        return VOICE_MESSAGE
     if ACTION.search(message) or SPOKEN_QUESTION.search(message):
         return next((effect for pattern, effect in REQUEST_EFFECTS if pattern.search(message)), '')
     return ''
+
+
+def has_capability_tool(effect):
+    return effect in available_results() or effect == TRANSCRIBE
 
 
 class ChatCapabilities:
@@ -62,7 +85,8 @@ class ChatCapabilities:
             if missing:
                 effect, purpose, gap = missing
         if suggestion and not effect:
-            if CANCEL_REQUEST.search(LINK.sub(' ', latest)):
+            message = LINK.sub(' ', latest)
+            if CANCEL_REQUEST.search(message) or VOICE_CANCEL.search(message):
                 return None
             purpose = compact(LINK.sub(' ', suggestion.purpose), 90)
             gap = compact(LINK.sub(' ', suggestion.gap), 100)
@@ -76,8 +100,8 @@ class ChatCapabilities:
         if not effect:
             return None
         purpose = purpose or TASK_NAMES[effect]
-        gap = gap or '完成这次对话里提到的具体操作。'
-        supported = effect in available_results() or effect == TRANSCRIBE
+        gap = gap or (VOICE_MESSAGE_GAP if effect == VOICE_MESSAGE else '完成这次对话里提到的具体操作。')
+        supported = has_capability_tool(effect)
         target = shared_video_page(row['url']) if supported and row['kind'] == 'video' else None
         anchor = None
         if target:
@@ -101,6 +125,25 @@ class ChatCapabilities:
                 self.db.execute("DELETE FROM family_capability_tasks WHERE share_id=? AND effect=? AND state='source'",
                                 (row['id'], effect))
         return task['id']
+
+    def record_reminder(self, row, earlier, *, recovering=False):
+        """Resolve a reminder against explicit requests in the same topic."""
+        candidates = {}
+        for position, message in earlier:
+            if VOICE_CANCEL.search(message):
+                candidates.pop((VOICE_MESSAGE, ''), None)
+            effect = explicit_task(message)
+            if effect and (effect != TRANSCRIBE or TRANSCRIBE_WORDS.search(message)):
+                reference = '' if effect in {VOICE_MESSAGE, 'drawing'} else compact(message, 1200)
+                candidates[effect, reference] = position, message
+        if len(candidates) != 1:
+            return None
+        (effect, _), (position, message) = next(iter(candidates.items()))
+        if recovering and (has_capability_tool(effect) or self.db.execute(
+                'SELECT 1 FROM family_capability_tasks WHERE share_id=? AND effect=? LIMIT 1',
+                (row["id"], effect)).fetchone()):
+            return None
+        return self.record(row, position, message)
 
     def pending(self, now):
         return self.db.execute("""
