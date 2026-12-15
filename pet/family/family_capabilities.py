@@ -160,14 +160,6 @@ class ChatCapabilities:
             return self.db.execute('''UPDATE family_capability_tasks SET state=?, lease=?
                 WHERE id=? AND state=? AND lease=?''', (state, lease, task['id'], task['state'], task['lease'])).rowcount
 
-    def waiting_install(self, task_id=None):
-        if task_id is not None:
-            task = self.db.execute("SELECT id, purpose FROM family_capability_tasks WHERE state='install' AND id=?",
-                                   (task_id,)).fetchone()
-            if task is not None:
-                return task
-        return self.db.execute("SELECT id, purpose FROM family_capability_tasks WHERE state='install' ORDER BY id LIMIT 1").fetchone()
-
     def install_running(self, now):
         return self.db.execute("SELECT 1 FROM family_capability_tasks WHERE install_lease>? LIMIT 1",
                                (now - INSTALL_LEASE_SECONDS,)).fetchone() is not None
@@ -179,6 +171,30 @@ class ChatCapabilities:
     def finish_install(self, task_id, started):
         self.db.execute("UPDATE family_capability_tasks SET install_lease=0 WHERE id=? AND install_lease=?",
                         (task_id, started))
+
+    def supply_source(self, task_id, message, start_ms):
+        if not message and start_ms is None:
+            return False
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            task = self.get(task_id)
+            if not task or task["state"] not in {"source", "failed"}:
+                return False
+            target = shared_video_page(message.url) if message and message.kind == "video" else None
+            if message and message.url and not target:
+                return False
+            source = target[1] if target else task["source"]
+            anchor = start_ms if start_ms is not None else task["anchor_ms"]
+            if (source, anchor) == (task["source"], task["anchor_ms"]):
+                return False
+            if self.db.execute("""SELECT 1 FROM family_capability_tasks
+                    WHERE share_id=? AND effect=? AND source=? AND anchor_ms=? AND id<>?""",
+                    (task["share_id"], task["effect"], source, anchor, task_id)).fetchone():
+                return False
+            state = "queued" if source and anchor >= 0 else "source"
+            self.db.execute("UPDATE family_capability_tasks SET source=?, anchor_ms=?, state=? WHERE id=?",
+                            (source, anchor, state, task_id))
+            return True
 
     def finish(self, task, methods, steps, *, result='', artifact=None):
         with self.db:
@@ -198,6 +214,6 @@ class ChatCapabilities:
             WHERE share_id=? AND position<? ORDER BY id DESC LIMIT 3
         ''', (share_id, position))]
 
-    def recent_needs(self):
-        return self.db.execute("""SELECT purpose, gap, state FROM family_capability_tasks
-            WHERE state!='done' ORDER BY id DESC LIMIT 3""").fetchall()
+    def items(self):
+        return self.db.execute("""SELECT id, share_id, purpose, gap, state, effect, source, anchor_ms, result_text
+            FROM family_capability_tasks ORDER BY state='done', id DESC""").fetchall()

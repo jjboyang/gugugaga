@@ -17,14 +17,12 @@ from pet.explore.exploration import (
     AgentConnection, DEEPSEEK_MODEL, DEEPSEEK_SEARCH_ENDPOINT, DIFY_ENDPOINT,
     ExplorationSettings, MAX_DAILY_EXPLORATIONS, OPENAI_ENDPOINT, public_url, read_url, website_domain,
 )
-from pet.explore.exploration_growth import INSTALL_FFMPEG, PUBLIC_SOURCES, PUBLIC_TRANSCRIPTION, SHARE_LEARN_DAYS
-from pet.explore.exploration_methods import available_results, method_description
+from pet.explore.exploration_growth import PUBLIC_TRANSCRIPTION, SHARE_LEARN_DAYS
 from pet.memory_movie import MemoryMovie
 from pet.explore.exploration_ui import (
     ConnectorPicker, Toggle, add_card, button, card_list, character, header, label, surface, themed_layout,
 )
 from pet.explore.exploration_video import playback_url, timestamp_text, video_page
-from pet.family.family_capabilities import STATUS_TEXT
 
 
 def stamp(entry):
@@ -477,7 +475,7 @@ class GrowthPanel(QDialog):
         self.goal_id = None
         self.can_install = self.installing = False
         self.setWindowTitle("大肥鱼的好奇清单")
-        layout = themed_layout(self, 660, 560)
+        layout = themed_layout(self, 660, 425)
         layout.setSizeConstraint(QLayout.SetMinimumSize)
         banner, _ = header("她的好奇清单", "thinking", art_size=58)
         layout.addWidget(banner)
@@ -545,54 +543,7 @@ class GrowthPanel(QDialog):
         sharing_layout.addWidget(reset)
         layout.addWidget(self.sharing)
 
-        capabilities = surface()
-        summary = QVBoxLayout(capabilities)
-        summary.setContentsMargins(13, 10, 13, 10)
-        settings = button("转写设置")
-        settings.clicked.connect(controller.open_settings)
-        summary.addLayout(heading_row("能力清单", settings))
-        self.capability_rows = [label(wrap=True) for _ in range(3)]
-        for row in self.capability_rows:
-            summary.addWidget(row)
-        self.learned_methods = label(wrap=True)
-        self.practice_status = label(role="muted", wrap=True)
-        summary.addWidget(self.learned_methods)
-        summary.addWidget(self.practice_status)
-        trial_actions = QHBoxLayout()
-        self.trial_install = button("允许安装 FFmpeg")
-        self.trial_skip = button("这次先放下")
-        self.trial_install.clicked.connect(self._install_for_practice)
-        self.trial_skip.clicked.connect(lambda: controller.choose_trial_action(self.trial_id, False))
-        trial_actions.addWidget(self.trial_install)
-        trial_actions.addWidget(self.trial_skip)
-        trial_actions.addStretch()
-        summary.addLayout(trial_actions)
-        chat_actions = QHBoxLayout()
-        self.chat_install_id = None
-        self.chat_install = button("允许安装 FFmpeg")
-        self.chat_install.clicked.connect(self._install_for_chat)
-        self.chat_skip = button("这次先放下")
-        self.chat_skip.clicked.connect(lambda: controller.choose_chat_install(self.chat_install_id, False))
-        chat_actions.addWidget(self.chat_install)
-        chat_actions.addWidget(self.chat_skip)
-        chat_actions.addStretch()
-        summary.addLayout(chat_actions)
-        layout.addWidget(capabilities)
-
-    def _install_for_practice(self):
-        if self.can_install:
-            self.controller.choose_trial_action(self.trial_id, True)
-        else:
-            self.controller.choose_growth_action(None, "help")
-
-    def _install_for_chat(self):
-        if self.can_install:
-            self.controller.choose_chat_install(self.chat_install_id, True)
-        else:
-            self.controller.choose_growth_action(None, "help")
-
-    def refresh(self, rows, status, *, ffmpeg, can_install, installing, transcription, connected, feedback_days=0,
-                methods=(), needs=(), waiting_trial=None, chat_needs=(), chat_install=None):
+    def refresh(self, rows, status, *, can_install, installing, feedback_days=0):
         self.can_install, self.installing = can_install, installing
         selected = self.goals.currentRow()
         selected_id = self.rows[selected]["id"] if 0 <= selected < len(self.rows) else None
@@ -611,43 +562,6 @@ class GrowthPanel(QDialog):
         self.sharing_status.setText("她学会先把发现收好，等你空闲久一点再来问。"
                                     if feedback_days >= SHARE_LEARN_DAYS else "她记下了你说的「忙时先留着」。")
         self.sharing.setVisible(feedback_days > 0)
-        labels = (
-            (INSTALL_FFMPEG, "已就绪" if ffmpeg else "需要你确认安装"),
-            (PUBLIC_TRANSCRIPTION, "已授权" if transcription else "可在设置里授权"),
-            (PUBLIC_SOURCES, "她可以自己用" if connected else "等待 Agent 连接"),
-        )
-        for line, (ability, state) in zip(self.capability_rows, labels):
-            line.setText(f"{'一二三'[ability.level - 1]}级  ·  {ability.name}  ·  {state}")
-            line.setToolTip(ability.scope)
-        self.learned_methods.setText("\n".join(
-            f"三级 · {method_description(row['steps'])} · 成功 {row['uses']} 次" for row in methods))
-        self.learned_methods.setToolTip("\n".join(row["purpose"] for row in methods))
-        self.learned_methods.setVisible(bool(methods))
-        states = {"ready": "准备试做", "running": "正在试做", "waiting": "缺少 FFmpeg",
-                  "unsupported": "暂时没有合适的工具", "failed": "试做未通过", "paused": "先放下"}
-        supported = available_results()
-        lines = []
-        for row in needs:
-            status = states[row["state"]]
-            if row["state"] == "unsupported" and row["anchor_ms"] is None and row["effect"] in supported:
-                status = "还没找到对应的视频片段"
-            lines.append(f"{status} · {row['purpose']}")
-        lines.extend(f"聊天 · {row['purpose']} · {STATUS_TEXT[row['state']]}" for row in chat_needs)
-        self.practice_status.setText("\n".join(lines))
-        self.practice_status.setToolTip("\n".join(row["gap"] for row in (*needs, *chat_needs)))
-        self.practice_status.setVisible(bool(lines))
-        self.trial_id = waiting_trial["outing_id"] if waiting_trial else None
-        self.trial_install.setText("允许安装 FFmpeg" if can_install else "查看安装说明")
-        self.trial_install.setToolTip(waiting_trial["purpose"] if waiting_trial else "")
-        for action in (self.trial_install, self.trial_skip):
-            action.setVisible(bool(waiting_trial))
-            action.setEnabled(not installing)
-        self.chat_install_id = chat_install["id"] if chat_install else None
-        self.chat_install.setText("允许安装 FFmpeg" if can_install else "查看安装说明")
-        self.chat_install.setToolTip(chat_install["purpose"] if chat_install else "")
-        for action in (self.chat_install, self.chat_skip):
-            action.setVisible(bool(chat_install))
-            action.setEnabled(not installing)
 
     def _show_goal(self, index):
         row = self.rows[index] if 0 <= index < len(self.rows) else None

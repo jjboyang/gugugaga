@@ -23,10 +23,11 @@ from PIL import Image
 
 from pet.explore.exploration import (
     Activity, AgentConnection, DEEPSEEK_MODEL, DEEPSEEK_SEARCH_ENDPOINT, Discovery, ExplorationDiary,
-    OPENAI_ENDPOINT, choose_activity,
+    BILIBILI_DOMAIN, OPENAI_ENDPOINT, choose_activity,
 )
 from pet.explore.exploration_agents import DEEPSEEK_ASR_ENDPOINT
 from pet.explore.exploration_controller import ExplorationController
+from pet.explore.exploration_methods import ShareNeed
 from pet.explore.exploration_video import AudioSample, TimedText, VideoMaterial, _windows
 from pet.family.family_recall import recall_query, related_query
 from pet.family.family_share_memory import ShareReading, SharedMessage
@@ -291,9 +292,9 @@ class FamilyShareAppTests(unittest.TestCase):
             launch.assert_not_called()
             self.assertFalse(self.exploration.diary.growth.rows())
             self.exploration.act_on_chat_capability(task["id"])
-            growth = self.exploration.growth_panel
-            self.assertIn("聊天 · 做一张动图", growth.practice_status.text())
-            QTest.mouseClick(growth.chat_install, Qt.LeftButton)
+            capabilities = self.exploration.capability_panel
+            self.assertEqual(capabilities.title.text(), "做一张动图")
+            QTest.mouseClick(capabilities.action, Qt.LeftButton)
             launch.assert_called_once()
             launch.return_value.poll.return_value = 0
 
@@ -445,16 +446,95 @@ class FamilyShareAppTests(unittest.TestCase):
         tasks = self.exploration.chat_capabilities
         self.assertFalse(tasks.for_conversation(share_id))
 
-        self.exploration.open_growth()
+        self.exploration.open_capabilities()
         self.exploration.family_share.open()
         self.app.processEvents()
 
         task, = tasks.for_conversation(share_id)
         self.assertEqual((task["position"], task["state"]), (0, "unsupported"))
-        self.assertIn("用自己的声音发语音", self.exploration.growth_panel.practice_status.text())
+        self.assertEqual(self.exploration.capability_panel.title.text(), "用自己的声音发语音")
         self.assertEqual(shares.turns(share_id)[0]["reply"], "忘不了忘不了！")
         self.exploration.family_share.show_message(share_id)
         self.assertEqual(len(tasks.for_conversation(share_id)), 1)
+
+    def test_capability_menu_opens_a_separate_list_and_keeps_voice_help_on_the_original_task(self):
+        self.window.set_character("dafeiyu")
+        self.exploration.family_share.open()
+        original = self.send("用你自己的声音给我发一条语音")
+        share_id = original.selected_id
+        tasks = self.exploration.chat_capabilities
+        task, = tasks.for_conversation(share_id)
+        need = {"purpose": "发语音", "gap": "没有合成工具", "effect": "tts"}
+        requests = self.configure_model([(200, {"reply": "那就先试自然一点、带点调皮的音色。",
+                                                 "basis": "message", "capability_need": need})])
+        point = self.window.rect().center()
+        self.window.contextMenuEvent(QContextMenuEvent(QContextMenuEvent.Mouse, point, self.window.mapToGlobal(point)))
+        menu = next(control for control in self.window.findChildren(QPushButton) if control.text() == "能力清单")
+        QTest.mouseClick(menu, Qt.LeftButton)
+        panel = self.exploration.capability_panel
+        self.assertTrue(panel.isVisible())
+        self.assertIsNone(self.exploration.growth_panel)
+        self.assertIn("参考音色", panel.blocker.text())
+        panel.chat.click()
+        self.assertEqual(original.selected_id, share_id)
+        self.assertIn("正在协助", original.help_context.text())
+        self.send("声音自然一点，带点调皮。用「鲸鲸来也」试音。")
+        self.wait_for_reply()
+        self.assertIn("带点调皮", panel.notes.text())
+        context = json.loads(requests[0]["messages"][-1]["content"])
+        self.assertEqual(context["capability_help"]["purpose"], task["purpose"])
+        (after,) = tasks.for_conversation(share_id)
+        self.assertEqual((after["id"], after["state"]), (task["id"], "unsupported"))
+
+        self.close_pet(self.exploration, self.window)
+        self.make_pet()
+        self.exploration.open_capabilities()
+        self.assertIn("鲸鲸来也", self.exploration.capability_panel.notes.text())
+        self.exploration.capability_panel.chat.click()
+        restored = self.exploration.family_share.panel
+        self.assertEqual(restored.selected_id, share_id)
+        restored.leave_help.click()
+        restored.capability_cards[task["id"]][3].click()
+        self.assertEqual(restored.help_item, ("chat", task["id"]))
+
+    def test_capability_help_adds_a_video_source_and_time_to_the_same_task(self):
+        self.exploration.family_share.open()
+        panel = self.send("帮我做个动图")
+        share_id = panel.selected_id
+        tasks = self.exploration.chat_capabilities
+        task, = tasks.for_conversation(share_id)
+        self.exploration.open_capabilities()
+        self.exploration.capability_panel.chat.click()
+        self.send("时间是 00:12")
+        self.assertEqual(tasks.get(task["id"])["state"], "source")
+        self.send("https://youtu.be/yXrYMkGzvh0")
+        saved, = tasks.for_conversation(share_id)
+        self.assertEqual((saved["id"], saved["state"], saved["anchor_ms"]), (task["id"], "queued", 12000))
+        self.assertEqual(panel.selected_id, share_id)
+        self.assertEqual(len(self.exploration.diary.family_shares.recent()), 1)
+
+    def test_exploration_capability_gets_one_help_topic_and_accepts_a_time(self):
+        self.configure_model([])
+        diary = self.exploration.diary
+        agent, = diary.connections()
+        now = datetime.now()
+        activity = Activity("看看鱼怎么游", "video", "鱼")
+        outing = diary.reserve(agent, activity, now.timestamp(), now.date().isoformat(), 3)
+        note = Discovery("鱼", "https://www.bilibili.com/video/BV1TestFish/", "subtitle", "小鱼摆尾巴。",
+                         "我想看清楚它怎么动。", share_need=ShareNeed("看看小鱼摆尾", "一张图看不清", "motion", None))
+        diary.finish(outing, note, method_agent=agent.id, method_domain=BILIBILI_DOMAIN)
+        self.exploration.open_capabilities()
+        capabilities = self.exploration.capability_panel
+        capabilities.chat.click()
+        panel = self.exploration.family_share.panel
+        share_id = panel.selected_id
+        self.send("你可以从 00:12 开始看。")
+        trial = diary.methods.get(outing)
+        self.assertEqual((trial["anchor_ms"], trial["state"]), (12000, "ready"))
+        self.assertIn("00:12", capabilities.notes.text())
+        capabilities.chat.click()
+        self.assertEqual(panel.selected_id, share_id)
+        self.assertEqual(len(diary.family_shares.recent()), 1)
 
     def test_menu_shares_a_preference_and_keeps_it_separate_from_her_own_interest(self):
         self.window.set_character("dafeiyu")

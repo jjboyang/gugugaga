@@ -276,9 +276,34 @@ class MethodNotebook:
             FROM exploration_methods m LEFT JOIN exploration_trials t ON t.outing_id=m.learned_on
             ORDER BY learned_on''').fetchall()
 
+    def items(self):
+        return self.db.execute("""SELECT outing_id, purpose, gap, state, effect, anchor_ms
+            FROM exploration_trials ORDER BY state='done', outing_id DESC""").fetchall()
+
     def recent_needs(self):
         return self.db.execute("""SELECT purpose, gap, state, effect, anchor_ms FROM exploration_trials
             WHERE state!='done' ORDER BY outing_id DESC LIMIT 3""").fetchall()
+
+    def get(self, outing_id):
+        return self.db.execute("SELECT * FROM exploration_trials WHERE outing_id=?", (outing_id,)).fetchone()
+
+    def supply_time(self, outing_id, start_ms):
+        from pet.explore.exploration import video_page
+
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            source = self.db.execute("SELECT url FROM outings WHERE id=?", (outing_id,)).fetchone()
+            if source is None or not video_page(source["url"]):
+                return False
+            return bool(self.db.execute("""UPDATE exploration_trials SET anchor_ms=?, state='ready'
+                WHERE outing_id=? AND effect IN ('motion','comparison')
+                    AND ((state='unsupported' AND anchor_ms IS NULL) OR (state='failed' AND anchor_ms<>?))""",
+                (start_ms, outing_id, start_ms)).rowcount)
+
+    def retry(self, outing_id):
+        with self.db:
+            self.db.execute("""UPDATE exploration_trials SET state='ready'
+                WHERE outing_id=? AND state IN ('failed','paused')""", (outing_id,))
 
     def waiting(self, *, unprompted=False):
         return self.db.execute('''SELECT t.outing_id, t.purpose FROM exploration_trials t

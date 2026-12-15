@@ -640,6 +640,9 @@ class ExplorationIntegrationTests(unittest.TestCase):
             controller._maybe_invite(time.monotonic(), controller.invitation_day)
             self.assertIsNotNone(controller.invitation)
             self.assertIsNone(controller.diary.growth.pending_install())
+            controller.open_capabilities(selected=("goal", goal_id))
+            self.assertIn("需要 FFmpeg", controller.capability_panel.blocker.text())
+            controller.capability_panel.close()
             controller._cancel_invitation()
             controller.open_panel()
             controller.panel.growth_button.click()
@@ -1176,9 +1179,9 @@ class ExplorationIntegrationTests(unittest.TestCase):
                 self.assertGreater(image.n_frames, 1)
             controller.open_panel()
             self.assertEqual(controller.panel.detail.picture_heading.text(), "我做的动图")
-            controller.panel.growth_button.click()
-            self.assertIn(f"成功 {n + 1} 次", controller.growth_panel.learned_methods.text())
-            controller.growth_panel.close()
+            controller.open_capabilities()
+            self.assertIn(f"成功 {n + 1} 次", controller.capability_panel.learned_methods.text())
+            controller.capability_panel.close()
             controller.panel.close()
             self.window.show()
             self.rig.social.show_exploration_photo.return_value = False
@@ -1209,13 +1212,13 @@ class ExplorationIntegrationTests(unittest.TestCase):
                 patch("pet.explore.exploration_controller.subprocess.Popen") as launch, \
                 patch("pet.explore.exploration_video.read_motion_frames", return_value=frames) as read:
             controller._check_practice()
-            controller.open_growth()
-            self.assertTrue(controller.growth_panel.trial_install.isVisible())
+            controller.open_capabilities()
+            self.assertTrue(controller.capability_panel.action.isVisible())
             self.assertEqual(diary.methods.waiting()["outing_id"], entry_id)
             self.assertFalse(diary.methods.learned())
             launch.assert_not_called()
             read.assert_not_called()
-            controller.growth_panel.trial_install.click()
+            controller.capability_panel.action.click()
             self.assertEqual(launch.call_args.args[0], command)
             which.return_value = "/usr/local/bin/ffmpeg"
             launch.return_value.poll.return_value = 0

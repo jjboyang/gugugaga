@@ -153,6 +153,8 @@ class FamilySharePanel(QDialog):
         super().__init__(controller.window, Qt.Window)
         self.controller = controller
         self.selected_id = None
+        self.help_item = None
+        self.help_share_id = None
         self.draft_topic = False
         self.displayed_id = None
         self.displayed_turns = ()
@@ -274,10 +276,17 @@ class FamilySharePanel(QDialog):
         self.input.setAccessibleName("想对大肥鱼说的话")
         self.input.setFixedHeight(68)
         composer_layout.addWidget(self.input)
+        self.help_context = label(role="muted", wrap=True)
+        self.help_context.hide()
+        composer_layout.insertWidget(0, self.help_context)
+        self.leave_help = button("结束协助")
+        self.leave_help.clicked.connect(lambda: self.set_help(None))
         self.error = label(role="error", wrap=True)
         self.error.hide()
         composer_layout.addWidget(self.error)
         actions = QHBoxLayout()
+        actions.addWidget(self.leave_help)
+        self.leave_help.hide()
         self.keep = Toggle("用于探索")
         self.keep.toggled.connect(self._set_use)
         actions.addWidget(self.keep)
@@ -323,6 +332,8 @@ class FamilySharePanel(QDialog):
 
     def _select(self, item):
         self.selected_id = item.data(Qt.UserRole) if item else None
+        if self.help_item and self.selected_id != self.help_share_id:
+            self.set_help(None)
         if item:
             self.draft_topic = False
         self._update_composer()
@@ -334,10 +345,21 @@ class FamilySharePanel(QDialog):
         self.input.setFocus()
 
     def _update_composer(self):
-        self.use_new.setVisible(self.selected_id is None or bool(LINK.search(self.input.toPlainText())))
-        placeholder = ("和她聊几句，或分享一段视频、一首歌…" if self.selected_id is None
-                       else "接着聊这一件事，也可以贴个新作品链接…")
+        self.use_new.setVisible(not self.help_item and (self.selected_id is None or bool(LINK.search(self.input.toPlainText()))))
+        if self.help_item:
+            placeholder = "告诉她接下来怎么试，或把能用的线索发给她…"
+        else:
+            placeholder = ("和她聊几句，或分享一段视频、一首歌…" if self.selected_id is None
+                           else "接着聊这一件事，也可以贴个新作品链接…")
         self.input.setPlaceholderText(placeholder)
+
+    def set_help(self, item, title=""):
+        self.help_item = item
+        self.help_share_id = self.selected_id if item else None
+        self.help_context.setText(f"正在协助 · {title}" if item else "")
+        self.help_context.setVisible(bool(item))
+        self.leave_help.setVisible(bool(item))
+        self._update_composer()
 
     def show_model(self, agent):
         provider = "DeepSeek" if agent and agent.provider == "deepseek" else "OpenAI"
@@ -422,7 +444,7 @@ class FamilySharePanel(QDialog):
     def show_capabilities(self, tasks):
         ids = {task["id"] for task in tasks}
         for task_id in self.capability_cards.keys() - ids:
-            card, _, _ = self.capability_cards.pop(task_id)
+            card, *_ = self.capability_cards.pop(task_id)
             self.capability_layout.removeWidget(card)
             card.hide()
             card.deleteLater()
@@ -435,11 +457,18 @@ class FamilySharePanel(QDialog):
                 image.setAccessibleName("大肥鱼试做的视频片段")
                 action = button("")
                 action.clicked.connect(lambda checked=False, task_id=task_id: self.controller.act_on_task(task_id))
+                help_button = button("帮她想办法")
+                help_button.clicked.connect(
+                    lambda checked=False, task_id=task_id: self.controller.chat_about_task("chat", task_id))
                 card.content.addWidget(image)
-                card.content.addWidget(action, 0, Qt.AlignLeft)
+                actions = QHBoxLayout()
+                actions.addWidget(action)
+                actions.addWidget(help_button)
+                actions.addStretch()
+                card.content.addLayout(actions)
                 self.capability_layout.addWidget(card)
-                self.capability_cards[task_id] = card, image, action
-            card, image, action = self.capability_cards[task_id]
+                self.capability_cards[task_id] = card, image, action, help_button
+            card, image, action, help_button = self.capability_cards[task_id]
             result = task["result_text"] or STATUS_TEXT[state]
             if state == "unsupported" and task["effect"] == VOICE_MESSAGE:
                 result = f"待解决 · {task['gap']}"
@@ -452,6 +481,7 @@ class FamilySharePanel(QDialog):
             action.setText({"permission": "去转写设置", "connection": "去连接 Agent", "failed": "再试一次",
                             "paused": "接着做"}.get(state, "查看能力清单"))
             action.setVisible(state in {"install", "permission", "connection", "unsupported", "paused", "failed"})
+            help_button.setVisible(state not in {"queued", "running", "done"})
 
     def _scroll_to_latest(self):
         self.follow_latest = True
@@ -481,7 +511,8 @@ class FamilySharePanel(QDialog):
 
 class FamilyShareController(QObject):
     def __init__(self, window, memory, is_active, *, chat_agent, read_key, open_settings, chat_experience=None,
-                 capabilities=None, refresh_capabilities=None, act_on_task=None):
+                 capabilities=None, refresh_capabilities=None, act_on_task=None, chat_about_task=None,
+                 help_details=None, use_help=None):
         super().__init__(window)
         self.window = window
         self.memory = memory
@@ -494,6 +525,9 @@ class FamilyShareController(QObject):
         self.capabilities = capabilities
         self.refresh_capabilities = refresh_capabilities
         self.act_on_task = act_on_task
+        self.chat_about_task = chat_about_task
+        self.help_details = help_details
+        self.use_help = use_help
         self.chat = FamilyChatClient(self)
         self.reply_queue = deque()
         self.replying = None
@@ -512,7 +546,7 @@ class FamilyShareController(QObject):
         self._open_agent_settings()
         self._refresh()
 
-    def open(self):
+    def open(self, *, share_id=None, help_item=None, title=""):
         if not self.is_active():
             return
         if self.memory is None:
@@ -521,7 +555,9 @@ class FamilyShareController(QObject):
         self.window.interaction_started.emit()
         if self.panel is None:
             self.panel = FamilySharePanel(self)
-        self._refresh()
+        self._refresh(share_id)
+        if help_item and self.panel.selected_id == share_id:
+            self.panel.set_help(help_item, title)
         self.panel.show()
         self.panel.raise_()
         self.panel.activateWindow()
@@ -530,7 +566,8 @@ class FamilyShareController(QObject):
     def _refresh(self, selected_id=None):
         if self.panel is not None and self.memory is not None:
             try:
-                self.panel.refresh(self.memory.recent(), selected_id)
+                selected = self.panel.selected_id if selected_id is None else selected_id
+                self.panel.refresh(self.memory.recent(selected), selected_id)
                 agent = self.chat_agent()
                 self.panel.show_model(agent)
             except sqlite3.Error:
@@ -540,9 +577,15 @@ class FamilyShareController(QObject):
         if self.memory is None or not self.is_active():
             return False
         try:
-            message = parse_shared_message(text)
+            help_item = self.panel.help_item
             share_id = self.panel.selected_id
-            if message.url or share_id is None:
+            if help_item:
+                text = text.strip()
+                if not text or len(text) > 1200:
+                    raise ValueError("写点想说的话（最多 1200 字）。")
+                position = self.memory.append_turn(share_id, text, help_item)
+                message = None
+            elif (message := parse_shared_message(text)).url or share_id is None:
                 if explicit_task(message.note or message.text):
                     message = replace(message, topic="")
                 share_id = self.memory.save(message, use_for_exploration, time())
@@ -557,7 +600,7 @@ class FamilyShareController(QObject):
             return False
         self.window.interaction_started.emit()
         self.panel.show_error("")
-        if message.url:
+        if message and message.url:
             self.read(share_id)
         else:
             self._queue_reply(share_id, position)
@@ -657,6 +700,10 @@ class FamilyShareController(QObject):
                     continue
                 root_message = row["text"] if row["kind"] == "text" else row["note"]
                 latest = turns[-1]["text"] if position else root_message or "（分享了这个作品）"
+                help_item = self.memory.help_for_turn(share_id, position) if position else None
+                if help_item:
+                    self._reply_to_help(ticket, row, latest, turns[:-1], help_item)
+                    continue
                 if caption := answer_with_caption(row, latest):
                     self.memory.finish_turn(share_id, position, caption)
                     continue
@@ -714,6 +761,25 @@ class FamilyShareController(QObject):
             except sqlite3.Error:
                 self.panel.show_error(SHARE_ERROR)
 
+    def _reply_to_help(self, ticket, row, latest, history, item):
+        origin, task_id = item
+        reply = self.use_help(origin, task_id, latest)
+        self.refresh_capabilities()
+        details = self.help_details(origin, task_id, before=ticket[1])
+        fallback = reply or "我把这条线索记在这件事下面啦。"
+        if details and not reply:
+            fallback += details["next_step"]
+        agent = self.chat_agent()
+        secret = self.read_key(agent) if agent else None
+        if reply or not secret or not details:
+            self.memory.finish_turn(*ticket, fallback)
+            return
+        share_id, _ = ticket
+        opening = self.memory.root_reply(share_id) or row["reply"]
+        self.replying = ticket
+        self._request_reply(ticket, row, latest, history, opening, agent, secret, fallback,
+                            None, None, {}, help_context=details)
+
     def _record_reminder(self, row, position, *, recovering=False):
         earlier = self.memory.turns(row["id"], before=position, limit=REMINDER_HISTORY_LIMIT)
         opening = row["text"] if row["kind"] == "text" else row["note"]
@@ -726,12 +792,14 @@ class FamilyShareController(QObject):
             self._refresh()
 
     def _request_reply(self, ticket, row, latest, history, opening, agent, secret, fallback, memories, related_memory,
-                       experience, *, with_frame=True):
+                       experience, *, with_frame=True, help_context=None):
         context, frame = build_prompt(row, latest, history, opening, with_frame=with_frame, memories=memories,
                                       related_memory=related_memory, experience=experience,
                                       desktop_activity=self._desktop_activity())
         if self.capabilities and (tasks := self.capabilities.context(*ticket)):
             context["recent_capability_tasks"] = tasks
+        if help_context:
+            context["capability_help"] = help_context
 
         def finished(output, retry_without_frame, need):
             if self.memory is None or self.replying != ticket:
@@ -739,13 +807,13 @@ class FamilyShareController(QObject):
             if retry_without_frame and frame:
                 retry_fallback = fallback or local_experience_reply(experience, row, with_frame=False)
                 self._request_reply(ticket, row, latest, history, opening, agent, secret, retry_fallback, memories,
-                                    related_memory, experience, with_frame=False)
+                                    related_memory, experience, with_frame=False, help_context=help_context)
                 return
             self.replying = None
             try:
                 if reply := output or fallback:
                     self.memory.finish_turn(*ticket, reply)
-                if (need and self.capabilities and not CAPABILITY_REMINDER.fullmatch(latest.strip())
+                if (need and self.capabilities and not help_context and not CAPABILITY_REMINDER.fullmatch(latest.strip())
                         and self.capabilities.record(row, ticket[1], latest, need)):
                     self.refresh_capabilities()
             except sqlite3.Error:

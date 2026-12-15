@@ -224,6 +224,10 @@ class ExplorationGrowth:
             ORDER BY id LIMIT 1
         """).fetchone()
 
+    def capability_items(self):
+        return self.db.execute("""SELECT id, question AS purpose FROM exploration_goals
+            WHERE state='waiting' ORDER BY id DESC""").fetchall()
+
     def mark_prompted(self, goal_id):
         return bool(self.db.execute("""
             UPDATE exploration_goals SET prompted=1

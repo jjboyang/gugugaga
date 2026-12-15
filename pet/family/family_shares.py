@@ -51,7 +51,10 @@ def start_time(url, note):
         seconds = (int(first) * 60 + int(second)) if third is None else (
             int(first) * 3600 + int(second) * 60 + int(third))
         return min(seconds * 1000, MAX_START_MS)
-    query = parse_qs(read_url(url).query)
+    parts = read_url(url)
+    if not parts:
+        return None
+    query = parse_qs(parts.query)
     raw = (query.get("t") or query.get("start") or [""])[0]
     if re.fullmatch(r"\d{1,7}s?", raw):
         return min(int(raw.removesuffix("s")) * 1000, MAX_START_MS)

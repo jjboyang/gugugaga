@@ -55,32 +55,66 @@ class FamilyShares:
                 created REAL,
                 PRIMARY KEY (share_id, position)
             );
+            CREATE TABLE IF NOT EXISTS family_capability_help (
+                share_id INTEGER NOT NULL, position INTEGER NOT NULL,
+                origin TEXT NOT NULL, task_id INTEGER NOT NULL,
+                PRIMARY KEY (share_id, position),
+                FOREIGN KEY (share_id, position) REFERENCES family_chat_turns(share_id, position)
+            );
+            CREATE INDEX IF NOT EXISTS family_capability_help_by_task
+                ON family_capability_help(origin, task_id, position);
+            CREATE TABLE IF NOT EXISTS family_exploration_help_topics (
+                outing_id INTEGER PRIMARY KEY REFERENCES exploration_trials(outing_id),
+                share_id INTEGER UNIQUE NOT NULL REFERENCES family_shares(id)
+            );
+            CREATE TABLE IF NOT EXISTS family_goal_help_topics (
+                goal_id INTEGER PRIMARY KEY REFERENCES exploration_goals(id),
+                share_id INTEGER UNIQUE NOT NULL REFERENCES family_shares(id)
+            );
         """)
         if not any(column["name"] == "created" for column in db.execute("PRAGMA table_info(family_chat_turns)")):
             db.execute("ALTER TABLE family_chat_turns ADD COLUMN created REAL")
         self.recall = FamilyRecall(db)
 
     def save(self, message, use_for_exploration, now):
-        reply = "" if message.kind == "text" else "链接收下啦。"
         with self.db:
-            share_id = self.db.execute("""
-                INSERT INTO family_shares(created,text,kind,url,note,topic,title,artist,start_ms,use_for_exploration,reply)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?)
-            """, (now, message.text, message.kind, message.url, message.note, message.topic, message.title,
-                  message.artist, message.start_ms, use_for_exploration, reply)).lastrowid
-            self.recall.index_share(share_id)
+            return self._insert(message, use_for_exploration, now)
+
+    def _insert(self, message, use_for_exploration, now):
+        reply = "" if message.kind == "text" else "链接收下啦。"
+        share_id = self.db.execute("""
+            INSERT INTO family_shares(created,text,kind,url,note,topic,title,artist,start_ms,use_for_exploration,reply)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)
+        """, (now, message.text, message.kind, message.url, message.note, message.topic, message.title,
+              message.artist, message.start_ms, use_for_exploration, reply)).lastrowid
+        self.recall.index_share(share_id)
+        return share_id
+
+    def exploration_help_topic(self, origin, task_id, purpose):
+        table, key = (("family_goal_help_topics", "goal_id") if origin == "goal"
+                      else ("family_exploration_help_topics", "outing_id"))
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            topic = self.db.execute(f"SELECT share_id FROM {table} WHERE {key}=?", (task_id,)).fetchone()
+            if topic:
+                return topic["share_id"]
+            share_id = self._insert(SharedMessage(purpose, title=purpose), False, time())
+            self.db.execute("INSERT INTO family_chat_turns(share_id,position,text,reply) VALUES (?,0,'',?)",
+                            (share_id, "这件事我还在想办法。你有什么线索可以直接跟我说呀。"))
+            self.db.execute(f"INSERT INTO {table}({key},share_id) VALUES (?,?)", (task_id, share_id))
             return share_id
 
-    def recent(self):
+    def recent(self, include_id=None):
         return self.db.execute("""
             SELECT id, text, kind, title, artist, reply, use_for_exploration
-            FROM family_shares ORDER BY id DESC LIMIT 50
-        """).fetchall()
+            FROM family_shares WHERE id IN (SELECT id FROM family_shares ORDER BY id DESC LIMIT 50)
+                OR id=? ORDER BY id DESC
+        """, (include_id,)).fetchall()
 
     def get(self, share_id):
         return self.db.execute("SELECT * FROM family_shares WHERE id=?", (share_id,)).fetchone()
 
-    def append_turn(self, share_id, text):
+    def append_turn(self, share_id, text, help_item=None):
         with self.db:
             position, = self.db.execute("""
                 INSERT INTO family_chat_turns(share_id,position,text,created)
@@ -88,7 +122,22 @@ class FamilyShares:
                 RETURNING position
             """, (share_id, text, time(), share_id)).fetchone()
             self.recall.index_turn(share_id, position, text)
+            if help_item:
+                self.db.execute("INSERT INTO family_capability_help VALUES (?,?,?,?)",
+                                (share_id, position, *help_item))
             return position
+
+    def help_for_turn(self, share_id, position):
+        return self.db.execute("SELECT origin, task_id FROM family_capability_help WHERE share_id=? AND position=?",
+                               (share_id, position)).fetchone()
+
+    def help_notes(self, origin, task_id, *, before=None, limit=3):
+        return self.db.execute("""
+            SELECT t.text FROM family_capability_help h
+            JOIN family_chat_turns t ON t.share_id=h.share_id AND t.position=h.position
+            WHERE h.origin=? AND h.task_id=? AND (? IS NULL OR h.position<?)
+            ORDER BY h.position DESC LIMIT ?
+        """, (origin, task_id, before, before, limit)).fetchall()[::-1]
 
     def turns(self, share_id, *, before=None, limit=50):
         return self.db.execute("""
