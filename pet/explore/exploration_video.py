@@ -159,13 +159,17 @@ def _media_address(value, extractor, *, captions=False):
     return parts if any(within_website(host, domain) for domain in domains) else None
 
 
-def _streams(info, extractor):
-    media = [
+def _media_formats(info, extractor):
+    return [
         fmt for fmt in info.get("formats", [])
         if isinstance(fmt, dict) and not fmt.get("has_drm") and fmt.get("protocol") == "https"
         and fmt.get("ext") in {"mp4", "m4a", "webm", "mp3", "flac"}
         and _media_address(fmt.get("url"), extractor)
     ]
+
+
+def _streams(info, extractor):
+    media = _media_formats(info, extractor)
     videos = [fmt for fmt in media if fmt.get("vcodec") not in {None, "none"}
               and type(fmt.get("height")) is int and 0 < fmt["height"] <= 720]
     video = min(videos, key=lambda fmt: abs(fmt["height"] - 480), default=None)
@@ -342,21 +346,47 @@ def collect_video(source, cancelled, *, timestamp_ms=None, include_audio=True):
     return material
 
 
-def read_music_sample(page, cancelled, timestamp_ms):
-    """Read one short window of the public stream exposed by the QQ Music extractor."""
+class MusicUnavailable(Exception):
+    """A public sample couldn't be obtained. Only expose a local explanation."""
+
+
+def read_music_sample(page, cancelled, timestamp_ms, *, continue_ms=None):
+    """Try distinct public audio formats within one shared deadline."""
     ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg or importlib.util.find_spec("yt_dlp") is None:
-        return None
-    deadline = monotonic() + 27
+    if not ffmpeg:
+        raise MusicUnavailable("这台电脑上没找到 FFmpeg，我还没法把音乐解码出来。")
+    if importlib.util.find_spec("yt_dlp") is None:
+        raise MusicUnavailable("这台电脑上缺少 yt-dlp，我还取不到歌曲片段。")
+    deadline = monotonic() + 32
     info = _metadata("qqmusic", page, cancelled, deadline)
-    _, stream = _streams(info, "qqmusic")
+    # QQMusicIE may mark an M4A as audio-only without naming its codec.
+    streams = list(dict.fromkeys(
+        fmt["url"] for fmt in _media_formats(info, "qqmusic")
+        if fmt.get("vcodec") == "none" and fmt.get("acodec") != "none"
+        and fmt["ext"] in {"m4a", "mp3", "flac"}
+    ))
+    if not streams:
+        raise MusicUnavailable("这次从 QQ 音乐没拿到能公开播放的音频。")
     duration = info.get("duration")
     windows = _windows(duration, 0 if timestamp_ms is None else timestamp_ms)
-    if not stream or not windows:
-        return None
+    if continue_ms is not None and type(duration) in {int, float} and math.isfinite(duration):
+        start = continue_ms / 1000
+        if duration - start < 0.5:
+            raise MusicUnavailable("上一段已经到曲尾啦，没有更靠后的片段了。")
+        windows = [(start, min(SAMPLE_SECONDS, duration - start))]
+    if not windows:
+        if timestamp_ms is not None and isinstance(duration, (int, float)) and timestamp_ms >= duration * 1000:
+            raise MusicUnavailable("你标的时间超过这首歌的长度啦，换个靠前的时间点试试？")
+        raise MusicUnavailable("这次没读到曲目时长，我没能取到片段。")
     start, length = windows[0]
     with TemporaryDirectory(prefix="dafeiyu-music-") as folder:
-        return _audio(ffmpeg, stream["url"], page, start, min(length, SAMPLE_SECONDS), Path(folder), cancelled, deadline)
+        for url in streams[:2]:
+            if cancelled.is_set() or monotonic() >= deadline:
+                break
+            sample = _audio(ffmpeg, url, page, start, min(length, SAMPLE_SECONDS), Path(folder), cancelled, deadline)
+            if sample:
+                return sample
+    raise MusicUnavailable("找到了播放地址，但这次没能读出声音。")
 
 
 def read_motion_frames(source, cancelled):

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from math import ceil
 from queue import Empty, SimpleQueue
@@ -21,22 +21,26 @@ from PySide6.QtWidgets import (
 from pet.explore.exploration_agents import DEEPSEEK_ASR_ENDPOINT, build_audio_request, read_audio_transcript
 from pet.explore.exploration_panel import MemoryImage
 from pet.explore.exploration_ui import Toggle, add_card, button, card_list, character, label, surface, themed_layout
-from pet.explore.exploration_video import VIDEO_TIMEOUT, playback_url, timestamp_text
-from pet.family.family_capabilities import CAPABILITY_REMINDER, REMINDER_HISTORY_LIMIT, STATUS_TEXT, VOICE_MESSAGE, explicit_task
+from pet.explore.exploration_video import SAMPLE_SECONDS, VIDEO_TIMEOUT, playback_url, timestamp_text
+from pet.family.family_capabilities import (
+    CAPABILITY_REMINDER, REMINDER_HISTORY_LIMIT, SING, STATUS_TEXT, VOICE_MESSAGE, explicit_task,
+)
 from pet.family.family_chat import (
     FamilyChatClient, HISTORY_TURNS, answer_with_caption, build_prompt, local_experience_reply, local_recall_reply,
     local_reply,
 )
 from pet.family.family_recall import recall_query, related_query
 from pet.family.family_share_memory import ShareReading
-from pet.family.family_shares import LINK, classify_link, compact, parse_shared_message, read_shared_media, start_time
+from pet.family.family_shares import (
+    LINK, NEXT_CLIP, classify_link, compact, media_request, parse_shared_message, read_shared_media, start_time,
+)
 from pet.family.voice import ARRIVAL, PRESETS, TEXT_ONLY, VoiceMessages, duration, preset
 from pet.family.voice_ui import VoiceBar, VoicePlayer, VoiceSettings
 
 
 SHARE_NAMES = {"text": "聊聊喜好", "video": "视频", "music": "音乐"}
 SHARE_ERROR = "暂时读写不了这份聊天。"
-READ_FALLBACK = "链接收好啦，这次没读到内容。"
+READ_FALLBACK = "这次打开链接没能读到片段，可以点「再试着读」重试。"
 
 CHAT_STYLE = """
 QFrame[surface="chatSidebar"] { background: #eff4fc; border-right: 1px solid #dae4f3; }
@@ -424,8 +428,9 @@ class FamilySharePanel(QDialog):
         self.message.setText(message)
         self.sent.setVisible(bool(message))
         missing_opening = bool(row and row["kind"] == "text" and not (root_reply or row["reply"]) and 0 not in waiting)
-        if reading:
-            reply = "我在读你发的链接…"
+        progress = "正在读取歌曲片段…" if row and row["kind"] == "music" else "正在读取视频片段…"
+        if reading and 0 in waiting:
+            reply = progress
         elif 0 in waiting:
             reply = "鲸鲸在想…"
         elif missing_opening:
@@ -467,7 +472,7 @@ class FamilySharePanel(QDialog):
         self.keep.setChecked(bool(row and row["use_for_exploration"]))
         self.keep.blockSignals(False)
         display = tuple((turn["text"], turn["reply"] or (
-            "鲸鲸在想…" if turn["position"] in waiting else "这句还没回上。")) for turn in turns)
+            (progress if reading else "鲸鲸在想…") if turn["position"] in waiting else "这句还没回上。")) for turn in turns)
         if display != self.displayed_turns:
             for index, (text, answer) in enumerate(display):
                 if index < len(self.displayed_turns):
@@ -562,6 +567,13 @@ class FamilySharePanel(QDialog):
         self.controller.retry_reply(self.selected_id)
 
 
+@dataclass
+class PendingRead:
+    tickets: list[tuple[int, int]]
+    moment: int | None
+    continue_ms: int | None = None
+
+
 class FamilyShareController(QObject):
     def __init__(self, window, memory, is_active, *, chat_agent, read_key, open_settings, chat_experience=None,
                  capabilities=None, refresh_capabilities=None, act_on_task=None, chat_about_task=None,
@@ -596,6 +608,8 @@ class FamilyShareController(QObject):
         self.reply_queue = deque()
         self.replying = None
         self.pending = deque()
+        self.read_results = {}
+        self.read_tickets = {}
         self.job = None
         self.timer = QTimer(self, interval=100)
         self.timer.timeout.connect(self._check_read)
@@ -810,18 +824,48 @@ class FamilyShareController(QObject):
     def read(self, share_id):
         if share_id is None or self.memory is None or self._is_reading(share_id):
             return
-        self.pending.append(share_id)
-        self._start_read()
-        self._queue_reply(share_id, 0)
+        ticket = (share_id, 0)
+        if ticket == self.replying or ticket in self.reply_queue:
+            return
+        self._schedule_read(ticket, None)
+        self._queue_reply(*ticket)
         self._refresh()
 
+    def _schedule_read(self, ticket, moment, continue_ms=None):
+        share_id = ticket[0]
+        self.read_tickets[share_id] = PendingRead([ticket], moment, continue_ms)
+        self.pending.append(share_id)
+        self._start_read()
+
+    def _read_followup(self, ticket, row, latest):
+        moment = start_time("", latest)
+        resume = None
+        if moment is None and NEXT_CLIP.search(latest):
+            if row["kind"] == "music":
+                resume = row["audio_end_ms"]
+            elif row["audio_end_ms"] is not None:
+                # Video windows are centered on the requested timestamp.
+                moment = row["audio_end_ms"] + SAMPLE_SECONDS * 1000 // 2
+            elif row["frame_ms"] is not None or row["evidence_ms"] is not None:
+                moment = max(row["frame_ms"] or 0, row["evidence_ms"] or 0) + SAMPLE_SECONDS * 1000
+        self._schedule_read(ticket, moment, resume)
+
     def _is_reading(self, share_id):
-        return bool(share_id in self.pending or self.job and self.job[0] == share_id)
+        return share_id in self.read_tickets
 
     def _queue_reply(self, share_id, position):
         ticket = (share_id, position)
         if ticket != self.replying and ticket not in self.reply_queue:
             self.reply_queue.append(ticket)
+            if position and self._is_reading(share_id):
+                # A request sent while the same clip is loading can share the result.
+                pending = self.read_tickets[share_id]
+                row = self.memory.get(share_id)
+                latest = self.memory.turns(share_id, before=position + 1, limit=1)[0]["text"]
+                moment = pending.moment if pending.moment is not None else row["start_ms"]
+                if (media_request(row["kind"], latest) and not explicit_task(latest)
+                        and not NEXT_CLIP.search(latest) and start_time("", latest) in (None, moment)):
+                    pending.tickets.append(ticket)
         self._start_reply()
 
     def retry_reply(self, share_id):
@@ -858,12 +902,36 @@ class FamilyShareController(QObject):
                     continue
                 root_message = row["text"] if row["kind"] == "text" else row["note"]
                 latest = turns[-1]["text"] if position else root_message or "（分享了这个作品）"
-                requested = explicit_task(latest) == VOICE_MESSAGE and not TEXT_ONLY.search(latest)
-                if requested and self._direct_voice(ticket, latest):
-                    continue
+                effect = explicit_task(latest)
+                requested = effect == VOICE_MESSAGE and not TEXT_ONLY.search(latest)
                 help_item = self.memory.help_for_turn(share_id, position) if position else None
                 if help_item:
                     self._reply_to_help(ticket, row, latest, turns[:-1], help_item)
+                    continue
+                if effect == SING:
+                    reply = "我现在能用语音说话，可还唱不出曲调。"
+                    if self.capabilities and self.capabilities.record(row, position, latest):
+                        reply += "我把学唱歌放进能力清单啦。"
+                        self.refresh_capabilities()
+                    self.memory.finish_turn(*ticket, reply)
+                    continue
+                action = media_request(row["kind"], latest)
+                reading = self.read_results.get(ticket)
+                if position and action and not effect and not reading:
+                    self.reply_queue.appendleft(ticket)
+                    self._read_followup(ticket, row, latest)
+                    continue
+                if reading and not effect:
+                    if not (reading.audio_summary or reading.jpeg or reading.evidence):
+                        if action or not row["note"]:
+                            self.memory.finish_turn(*ticket, reading.reply)
+                            continue
+                        # Do not use an earlier sample to answer a failed retry.
+                        row = dict(row, evidence="", jpeg=None, audio_summary="", audio_transcript="")
+                    elif action == "audio" and not reading.audio_summary:
+                        self.memory.finish_turn(*ticket, "这次读到了视频内容，但没取到声音。")
+                        continue
+                if requested and self._direct_voice(ticket, latest):
                     continue
                 if caption := answer_with_caption(row, latest):
                     self.memory.finish_turn(share_id, position, caption)
@@ -910,6 +978,12 @@ class FamilyShareController(QObject):
                         fallback = experience_reply
                     else:
                         fallback = fallback or experience_reply
+                if reading and (position or row["kind"] == "music"):
+                    fallback = reading.reply
+                if reading and action == "audio" and reading.audio_summary:
+                    start, end = timestamp_text(reading.audio_start_ms), timestamp_text(reading.audio_end_ms)
+                    if reading.jpeg or reading.evidence:
+                        fallback = f"我听了 {start} 到 {end} 这一段。{reading.audio_summary}"
                 if not secret:
                     if requested and self.voice.available and not fallback:
                         fallback = "这个问题我还得想想，先在聊天上方连上回复模型吧。"
@@ -925,6 +999,9 @@ class FamilyShareController(QObject):
                                     memories, related_memory, experience)
             except sqlite3.Error:
                 self.panel.show_error(SHARE_ERROR)
+            finally:
+                if ticket not in self.reply_queue:
+                    self.read_results.pop(ticket, None)
 
     def _reply_to_help(self, ticket, row, latest, history, item):
         origin, task_id = item
@@ -963,6 +1040,9 @@ class FamilyShareController(QObject):
                                       memories=memories,
                                       related_memory=related_memory, experience=experience,
                                       desktop_activity=self._desktop_activity())
+        if row["audio_summary"] and (not ticket[1] and row["kind"] == "music"
+                                     or media_request(row["kind"], latest) == "audio"):
+            context["requested_evidence"] = "audio"
         if self.capabilities and (tasks := self.capabilities.context(*ticket)):
             context["recent_capability_tasks"] = tasks
         if help_context:
@@ -986,7 +1066,7 @@ class FamilyShareController(QObject):
                 return
             self.replying = None
             try:
-                if reply := output or fallback:
+                if reply := output or fallback or (row["reply"] if row["kind"] != "text" else ""):
                     self.memory.finish_turn(*ticket, reply)
                     if (output and "voice" in context and self.is_active()
                             and (requested or wants_voice and self.voice.can_offer(self._desktop_activity(), latest))):
@@ -1018,9 +1098,17 @@ class FamilyShareController(QObject):
                 row = self.memory.begin_read(share_id)
             except sqlite3.Error:
                 self.panel.show_error(SHARE_ERROR)
-                continue
+                row = None
+            pending = self.read_tickets[share_id]
             if row is None:
+                self.read_tickets.pop(share_id)
+                for ticket in pending.tickets:
+                    self.read_results[ticket] = ShareReading(READ_FALLBACK)
                 continue
+            if pending.moment is not None:
+                row = dict(row, start_ms=pending.moment)
+            if pending.continue_ms is not None:
+                row = dict(row, continue_ms=pending.continue_ms)
             cancelled, results = Event(), SimpleQueue()
 
             def worker():
@@ -1046,7 +1134,7 @@ class FamilyShareController(QObject):
         except Empty:
             if monotonic() < deadline:
                 return
-            reading = ShareReading(READ_FALLBACK)
+            reading = ShareReading("这次等了好久也没读到片段，连接超时啦。")
         if reading.speech_sample and self.transcription_key and (secret := self.transcription_key()):
             self._transcribe_reading(reading, secret)
             return
@@ -1100,10 +1188,17 @@ class FamilyShareController(QObject):
         cancelled.set()
         self.job = None
         self.timer.stop()
+        pending = self.read_tickets.pop(share_id)
+        moment = pending.moment
+        if pending.continue_ms is not None and reading.audio_summary:
+            moment = (reading.audio_start_ms + reading.audio_end_ms) // 2
         try:
-            self.memory.finish_read(share_id, revision, reading)
+            self.memory.finish_read(share_id, revision, reading, moment=moment)
         except sqlite3.Error:
             self.panel.show_error(SHARE_ERROR)
+            reading = ShareReading(READ_FALLBACK)
+        for ticket in pending.tickets:
+            self.read_results[ticket] = reading
         self._start_read()
         self._start_reply()
         self._refresh()
@@ -1125,6 +1220,8 @@ class FamilyShareController(QObject):
             self.job[2].set()
             self.job = None
         self.pending.clear()
+        self.read_results.clear()
+        self.read_tickets.clear()
         if self.panel:
             self.panel.close()
         self.memory = None

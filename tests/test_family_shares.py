@@ -6,7 +6,9 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import sleep
@@ -32,10 +34,14 @@ from pet.explore.exploration import (
 from pet.explore.exploration_agents import DEEPSEEK_ASR_ENDPOINT
 from pet.explore.exploration_controller import ExplorationController
 from pet.explore.exploration_methods import ShareNeed
+from pet.explore import exploration_video
 from pet.explore.exploration_video import AudioSample, TimedText, VideoMaterial, _windows
+from pet.family.family_capabilities import explicit_task
 from pet.family.family_recall import recall_query, related_query
 from pet.family.family_share_memory import ShareReading, SharedMessage
-from pet.family.family_shares import parse_shared_message, public_landing, read_shared_media, read_track
+from pet.family.family_shares import (
+    media_request, music_page, parse_shared_message, public_landing, read_shared_media, read_track,
+)
 from pet.family.shared_audio import describe_audio
 from pet.family.voice import ARRIVAL, duration
 from pet.focus.pomodoro import PomodoroTimer
@@ -96,6 +102,48 @@ class FamilyShareMediaTests(unittest.TestCase):
         self.assertEqual((result.url, result.title, result.audio_end_ms), (track, "海边", 10_000))
         self.assertIn("120 拍", result.audio_summary)
         self.assertIsNone(result.speech_sample)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg is unavailable")
+    def test_mobile_m4a_without_codec_uses_a_second_stream_and_decodes_real_audio(self):
+        url = "https://c.y.qq.com/base/fcgi-bin/u?__=share"
+        landing = "https://i.y.qq.com/n2/m/share/details/song.html?songmid=001Sample"
+        stream = "https://dl.stream.qqmusic.qq.com/"
+        fmt = {"ext": "m4a", "protocol": "https", "vcodec": "none"}
+        formats = [dict(fmt, url="https://unrelated.test/audio.m4a"),
+                   dict(fmt, url=stream + "private", has_drm=True),
+                   dict(fmt, url=stream + "silent", acodec="none"),
+                   dict(fmt, url=stream + "one"), dict(fmt, url=stream + "one"), dict(fmt, url=stream + "two")]
+        self.assertFalse(music_page("https://y.qq.com.example.org/?songmid=001Sample", b""))
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / "fixture.m4a"
+            subprocess.run([shutil.which("ffmpeg"), "-nostdin", "-loglevel", "error",
+                            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000", "-t", "3",
+                            "-c:a", "aac", str(source)], check=True, timeout=15)
+            original = exploration_video._input
+            attempted = []
+
+            def local_input(ffmpeg, address, page, start, *, remote):
+                attempted.append(address)
+                path = source if address.endswith("two") else source.with_name("missing.m4a")
+                return original(ffmpeg, path, page, start, remote=False)
+
+            with patch("pet.family.family_shares.public_landing", return_value=(landing, b"")), \
+                    patch.object(exploration_video, "_metadata", return_value={"duration": 3, "formats": formats}), \
+                    patch.object(exploration_video, "_input", side_effect=local_input), \
+                    patch.object(exploration_video.importlib.util, "find_spec", return_value=True):
+                reading = read_shared_media(vars(parse_shared_message(url)), Event())
+        self.assertEqual(attempted, [stream + "one", stream + "two"])
+        self.assertEqual(reading.url, "https://y.qq.com/n/ryqq/songDetail/001Sample")
+        self.assertIn("音量", reading.audio_summary)
+        self.assertGreater(reading.audio_end_ms, 2800)
+
+    def test_media_intent_does_not_replay_or_sing_for_an_unrelated_message(self):
+        for message in ("先别听了", "听我说", "听听你的想法", "我想听你唱歌", "你去听了吗", "我喜欢听这首"):
+            self.assertFalse(media_request("music", message), message)
+        for message in ("你会唱歌吗", "我来唱一段", "不用唱了", "这首歌是谁唱的"):
+            self.assertFalse(explicit_task(message), message)
+        self.assertEqual(media_request("video", "你再看看 00:19 这里"), "video")
+        self.assertEqual(media_request("music", "鲸鲸，接着听听看"), "audio")
 
     def test_music_reads_copied_track_names_and_public_recording_metadata(self):
         original = parse_shared_message("分享陈奕迅的单曲《十年》 https://c.y.qq.com/share 我喜欢1:30")
@@ -833,6 +881,132 @@ class FamilyShareAppTests(unittest.TestCase):
         self.assertEqual(context["current_work"]["audio"]["end"], "00:18")
         self.assertIn("散步", panel.reply.text())
         self.assertIn("110 拍", panel.caption.text())
+
+    def test_music_followup_reads_again_and_answers_the_right_turn_without_another_prompt(self):
+        requests = self.configure_model([
+            (200, {"reply": "这几秒的节奏好稳，正好当散步的步子！", "basis": "audio"}),
+        ])
+        chat = self.exploration.family_share
+        chat.open()
+        failed = ShareReading("只读到了歌名，没有拿到公开音频。", "猫与过敏")
+        heard = ShareReading("这一段节奏很稳。", "猫与过敏", audio_summary="约 110 拍。",
+                             audio_start_ms=51000, audio_end_ms=69000)
+        with patch("pet.family.family_share_panel.read_shared_media", side_effect=[failed, heard]) as read:
+            panel = self.send("https://y.qq.com/n/ryqq/songDetail/001Sample")
+            self.wait_for_reply()
+            share_id = panel.selected_id
+            self.assertEqual(panel.reply.text(), failed.reply)
+            self.assertFalse(requests)
+            self.send("鲸鲸再听一下 01:00 的节奏适合散步吗")
+            self.assertIn("正在读取歌曲片段", panel.displayed_turns[-1][1])
+            self.assertEqual(panel.reply.text(), failed.reply)
+            panel._start_topic()
+            self.wait_for_reply()
+            self.assertIsNone(panel.selected_id)
+            chat.open(share_id=share_id)
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(read.call_args.args[0]["start_ms"], 60000)
+        self.assertEqual(chat.memory.root_reply(share_id), failed.reply)
+        self.assertIn("散步", panel.displayed_turns[-1][1])
+        context = json.loads(requests[-1]["messages"][-1]["content"])
+        self.assertEqual(context["current_work"]["audio"]["start"], "00:51")
+        self.assertEqual(context["latest_message"], panel.displayed_turns[-1][0])
+        self.assertEqual(context["requested_evidence"], "audio")
+        self.assertFalse(chat.read_results or chat.read_tickets)
+
+    def test_continue_then_repeat_then_seek_and_stop_at_the_end(self):
+        chat = self.exploration.family_share
+        chat.open()
+        page = "https://y.qq.com/n/ryqq/songDetail/001Sample"
+        capture = io.BytesIO()
+        with wave.open(capture, "wb") as stream:
+            stream.setparams((1, 2, 16000, 0, "NONE", ""))
+            stream.writeframes(b"\x00\x25" * 16000)
+        info = {"duration": 41, "formats": [{"url": "https://dl.stream.qqmusic.qq.com/sample",
+                                            "protocol": "https", "ext": "m4a", "vcodec": "none"}]}
+        windows = []
+
+        def decode(ffmpeg, url, page, start, length, *args):
+            windows.append((start, length))
+            return AudioSample(round(start * 1000), round((start + length) * 1000), capture.getvalue())
+
+        with patch("pet.family.family_shares.public_landing", return_value=(page, b"")), \
+                patch.object(exploration_video, "_metadata", return_value=info), \
+                patch.object(exploration_video, "_audio", side_effect=decode), \
+                patch.object(exploration_video.shutil, "which", return_value="ffmpeg"), \
+                patch.object(exploration_video.importlib.util, "find_spec", return_value=True):
+            panel = self.send(page)
+            self.wait_for_reply()
+            for prompt in ("接着听", "再听一遍", "听下一段", "继续听"):
+                self.send(prompt)
+                self.wait_for_reply()
+            self.assertIn("曲尾", panel.displayed_turns[-1][1])
+            self.send("听听 00:10")
+            self.wait_for_reply()
+        self.assertEqual(windows, [(0, 18), (18, 18), (18, 18), (36, 5), (1, 18)])
+
+    def test_video_followup_waits_for_the_new_clip_and_keeps_the_original_answer(self):
+        chat = self.exploration.family_share
+        chat.open()
+        with patch("pet.family.family_share_panel.read_shared_media", side_effect=[
+            ShareReading("开始时有海鸥。", evidence="海鸥", evidence_ms=2000),
+            ShareReading("后面是海浪。", evidence="海浪", evidence_ms=48000),
+        ]) as read:
+            panel = self.send("https://youtu.be/yXrYMkGzvh0")
+            self.wait_for_reply()
+            self.send("再看看 00:48 这段")
+            self.wait_for_reply()
+            self.assertEqual(read.call_args.args[0]["start_ms"], 48000)
+        self.assertEqual(panel.reply.text(), "开始时有海鸥。")
+        self.assertEqual(panel.displayed_turns[-1][1], "后面是海浪。")
+
+    def test_failed_reread_never_reuses_old_audio_or_promises_to_keep_listening(self):
+        chat = self.exploration.family_share
+        chat.open()
+        first = ShareReading("第一段很轻。", audio_summary="音量很轻。", audio_start_ms=0, audio_end_ms=18000)
+        with patch("pet.family.family_share_panel.read_shared_media",
+                   side_effect=[first, ShareReading("这次没取到音频。")]) as read:
+            panel = self.send("https://y.qq.com/n/ryqq/songDetail/001Sample")
+            self.wait_for_reply()
+            self.send("那再听听 01:23 呢")
+            self.wait_for_reply()
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(panel.displayed_turns[-1][1], "这次没取到音频。")
+            self.assertEqual(panel.reply.text(), first.reply)
+            self.assertIsNone(chat.memory.get(panel.selected_id)["start_ms"])
+
+    def test_concurrent_listening_requests_share_one_read_and_singing_is_not_speech(self):
+        chat = self.exploration.family_share
+        self.install_voice_pack()
+        chat.open()
+        failure = ShareReading("没找到可播放的公开音频。")
+        with patch("pet.family.family_share_panel.read_shared_media", return_value=failure) as read, \
+                patch.object(chat.voice, "send") as send:
+            panel = self.send("https://y.qq.com/n/ryqq/songDetail/001Sample 你去听听")
+            self.send("你听听看")
+            self.wait_for_reply()
+            self.assertEqual(panel.displayed_turns[-1][1], failure.reply)
+            read.assert_called_once()
+            self.send("鲸鲸 试着唱一段听听")
+            self.send("用语音发给我唱的内容噢")
+            self.wait_for_reply()
+            self.assertIn("唱不出曲调", panel.displayed_turns[-1][1])
+            task, = chat.capabilities.for_conversation(panel.selected_id)
+            self.assertEqual((task["effect"], task["state"]), ("singing", "unsupported"))
+            chat.capabilities.voice_sent()
+            self.assertEqual(chat.capabilities.get(task["id"])["state"], "unsupported")
+            send.assert_not_called()
+            read.assert_called_once()
+
+    def test_successful_read_replaces_a_model_promise_with_the_actual_findings(self):
+        self.configure_model([(200, {"reply": "那这歌我接着去听啦。", "basis": "audio"})])
+        chat = self.exploration.family_share
+        chat.open()
+        reading = ShareReading("这一小段音量很平稳。", audio_summary="音量平稳。", audio_start_ms=0, audio_end_ms=18000)
+        with patch("pet.family.family_share_panel.read_shared_media", return_value=reading):
+            panel = self.send("你去听听 https://y.qq.com/n/ryqq/songDetail/001Sample")
+            self.wait_for_reply()
+        self.assertEqual(panel.reply.text(), reading.reply)
 
     def test_video_share_waits_for_authorized_transcription_before_replying(self):
         requests = self.configure_model([

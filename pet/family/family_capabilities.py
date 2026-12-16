@@ -10,6 +10,13 @@ from pet.family.family_shares import CLOCK, LINK, compact, shared_video_page, st
 
 TRANSCRIBE = 'transcribe'
 VOICE_MESSAGE = 'voice_message'
+SING = 'singing'
+SING_REQUEST = re.compile(
+    r'(?:试着|试试|给我|帮我|想听你|你来|请你?|能不能|可不可以|可以|能|跟着|来|用语音|^)(?:小声)?(?:哼唱|唱|哼)(?:一?[段句首下遍]|两句|给我|这首|首歌|歌给我)'
+    r'|(?:唱|哼)(?:一?[段句首遍]|两句)(?:给我)?听|(?:发|给我).{0,8}你(?:刚才)?(?:唱|哼)的'
+    r'|(?:用语音|发语音).{0,10}(?:唱|哼)(?:的|给我|一|两)'
+)
+SING_GAP = '现在的语音只能朗读文字，还缺少按旋律和节奏演唱的工具。'
 REMINDER_HISTORY_LIMIT = 8
 TRANSCRIBE_WORDS = re.compile(r'转写|转成文字|转成文本|语音转文字')
 SPOKEN_CONTENT = re.compile(r'说(?:了|的|什么|啥)|在说|听清|念(?:了|的|什么|啥)|音频|声音|字幕|台词|对白|唱词|歌词')
@@ -35,7 +42,7 @@ REQUEST_EFFECTS = (
     (re.compile(f'{TRANSCRIBE_WORDS.pattern}|{SPOKEN_QUESTION.pattern}'), TRANSCRIBE),
     (re.compile(r'画(?:张|一张|个)图|画画|绘画|画一幅|绘制'), 'drawing'),
 )
-TASK_NAMES = {'motion': '做一张动图', 'comparison': '做一张前后对照图', TRANSCRIBE: '转写公开视频片段',
+TASK_NAMES = {SING: '用自己的声音唱一段', 'motion': '做一张动图', 'comparison': '做一张前后对照图', TRANSCRIBE: '转写公开视频片段',
               'drawing': '画一张图', VOICE_MESSAGE: '用自己的声音发语音'}
 VOICE_MESSAGE_GAP = '已选定鲸鲸的参考音色。请在「跟她聊聊 → 语音」中导入音色包并开启语音。'
 STATUS_TEXT = {
@@ -51,6 +58,9 @@ def explicit_task(message):
     message = LINK.sub(' ', message).strip()
     if CANCEL_REQUEST.search(message) or VOICE_CANCEL.search(message):
         return ''
+    if (SING_REQUEST.search(message) and not re.search(
+            r'不用|先别|别再|别唱|别哼|不想|不需要|如果|假如|我来|我在|我想唱|用语音说|朗读|谁唱的', message)):
+        return SING
     if (VOICE_REQUEST.fullmatch(message)
             or VOICE_REQUEST.search(message) and not VOICE_MENTION.search(message)
             and (ACTION.search(message) or VOICE_INTENT.search(message) or "用语音" in message)):
@@ -111,7 +121,7 @@ class ChatCapabilities:
         if not effect or (effect in (VOICE_MESSAGE, "tts", "语音合成", "发语音") and self.voice_available()):
             return None
         purpose = purpose or TASK_NAMES[effect]
-        gap = gap or (VOICE_MESSAGE_GAP if effect == VOICE_MESSAGE else '完成这次对话里提到的具体操作。')
+        gap = gap or {VOICE_MESSAGE: VOICE_MESSAGE_GAP, SING: SING_GAP}.get(effect, '完成这次对话里提到的具体操作。')
         supported = has_capability_tool(effect)
         target = shared_video_page(row['url']) if supported and row['kind'] == 'video' else None
         anchor = None
@@ -145,7 +155,7 @@ class ChatCapabilities:
                 candidates.pop((VOICE_MESSAGE, ''), None)
             effect = explicit_task(message)
             if effect and (effect != TRANSCRIBE or TRANSCRIBE_WORDS.search(message)):
-                reference = '' if effect in {VOICE_MESSAGE, 'drawing'} else compact(message, 1200)
+                reference = '' if effect in {VOICE_MESSAGE, SING, 'drawing'} else compact(message, 1200)
                 candidates[effect, reference] = position, message
         if len(candidates) != 1:
             return None

@@ -44,6 +44,8 @@ reaction 是当时的反应，不必等于现在的判断。preference 是由现
 评价当前作品时，标有 same_work 的笔记来自这部作品，其余笔记只能说明你以往的经历或口味。可以说自己的偏好和家人的不同；如果家人在问适不适合他，要根据他说过的要求判断，别默认他的口味跟你一样。
 作品的标题和歌手是元数据。评价当前画面只依据实际附带的画面或同一作品的旧画面笔记。多张图时，frame_times 按图片顺序给出截帧时刻，可以比较实际看到的变化。截帧之间发生的动作和整部作品的风格仍需更多证据。字幕可以用来回答内容和文字给你的感觉。
 current_work.audio 是实际公开片段的本地音量和节奏分析，有 start 和 end 表示对应范围。只谈它支持的感受，不能从它推断旋律、乐器、唱腔、歌词或整首歌。audio.transcript 是这段视频中听到的语音转写，可用来回答这段说了什么。引用分析或转写时用 audio 作为 basis。没有音频证据时，照实际情况说明。
+requested_evidence 为 audio 时，先根据这次音频里真实的起伏或节奏回答，用 audio 作为 basis。链接读取已经结束。不要用“那我去听听看”“等我看完再告诉你”来代替结果。没有开着的后续任务。只分享了歌名时可请家人贴链接。
+语音合成只会朗读，不会唱歌或哼曲子。不能许诺演唱，也不要假装已经哼过。即使旧对话里答应了也要解释清楚。
 messages_before_share 是家人在贴链接前最近说的话，用来理解他希望你留意什么。先回答他问的事；如果只是分享，就从你读到的内容里挑一个具体细节回应。只在需要时问一个问题。
 家人描述的感受归他，你可以回应或想象，
 别把他的说法说成你亲眼看见或听见。只有元数据或连标题也读不到时，就从他说的喜好聊。
@@ -75,6 +77,12 @@ HISTORY_TURNS = 3
 MEDIA_RETRY_STATUS = {400, 413, 415, 422}
 MISTAKEN_WHALE_ADDRESS = re.compile(r"(^|[。！？!?；;，,])(\s*(?:那\s*)?)鲸鲸[，,、：:\s]*(?=你)")
 REPLY_QUOTES = re.compile(r"(「[^」]*」|『[^』]*』|“[^”]*”|\"[^\"]*\")")
+MEDIA_PROMISE = re.compile(
+    r"(?:我|鲸鲸|那我|让我|等我)(?:这就|这次|马上|先|就|再|接着|继续|现在|正在|还在|去|来|好好|仔细|试着|打开|点开|回去|会|正|要|在)*"
+    r"(?:听听|听一(?:下|遍|段)|听[看啦咯了吧哦〜~！!。]|看看|看一(?:下|遍)|看[啦咯吧哦〜~！!。]|[听看]完(?:再|就|告诉|跟|了再))"
+    r"|(?:等|待会|回头|稍后|一会儿)[^。！？]{0,10}(?:听完|看完|去听|去看)"
+    r"|(?:我|鲸鲸)(?:也|想|先|给你|再|小声|偷偷|来|就|都|要|会|试着)*(?:哼|唱)(?:一|两|给|了|过|出来)"
+)
 HEARD = re.compile(r"我(?:也|刚才|刚刚|刚|还|又|确实|已经|真的|刚开始)*(?:听到|听见|听出|听过|听完|听了)")
 SAW = re.compile(r"我(?:也|刚才|刚刚|刚|还|又|确实|已经|真的)*(?:看到|看见|看完|看过|看了)(?![^，。！？\n]{0,5}(?:字幕|标题|链接|你说))")
 WATCHED_FULL = re.compile(r"(?:^|[，。！？；、\s])我(?:以前|上次|刚刚|刚|已经|也|确实|真的)*"
@@ -101,6 +109,11 @@ def wants_record(message):
 def local_reply(row, message, position):
     if not position and row["kind"] != "text":
         return row["reply"]
+    if row["kind"] == "music" and re.search(r"听了[没吗嘛么]|听完|听到|去听了|听过|听得见|听得到", message):
+        if row["audio_summary"]:
+            start, end = timestamp_text(row["audio_start_ms"]), timestamp_text(row["audio_end_ms"])
+            return f"我只听到 {start} 到 {end} 这一段。{row['audio_summary']}"
+        return "我还没听到这首歌的声音。你可以让我再听一次，或者换个公开链接。"
     message = compact(message, 1200)
     if DOUDIZHU.fullmatch(message):
         return "规则我懂呀！我没法自己上桌，你发一手牌过来，我们可以一起琢磨怎么出。"
@@ -259,7 +272,7 @@ def build_request(connection, context, frame):
     }
 
 
-def parse_reply(raw, provider, media, secret, *, recalling=False, experience=None, latest=""):
+def parse_reply(raw, provider, media, secret, *, recalling=False, experience=None, latest="", required=None):
     try:
         data = json.loads(raw)
         if provider == "deepseek":
@@ -298,6 +311,8 @@ def parse_reply(raw, provider, media, secret, *, recalling=False, experience=Non
     )
     no_visual = not media.get("frame_attached") and not has_visual_note
     if (not isinstance(basis, str) or basis not in allowed or secret and secret in reply
+            or required and basis != required
+            or (media["kind"] != "text" and MEDIA_PROMISE.search(reply))
             or (recalling or experience or media["kind"] != "text") and HEARD.search(reply)
             or (experience or media["kind"] == "video") and WATCHED_FULL.search(reply)
             or own_answer and no_visual and SAW.search(reply)
@@ -354,7 +369,8 @@ class FamilyChatClient(QObject):
                     output, need, voice = parse_reply(
                         bytes(reply.readAll()), connection.provider, context["current_work"], secret,
                         recalling="past_memories" in context or "related_memory" in context,
-                        experience=context.get("own_experience"), latest=context["latest_message"])
+                        experience=context.get("own_experience"), latest=context["latest_message"],
+                        required=context.get("requested_evidence"))
                 finished(output, bool(frame) and status in MEDIA_RETRY_STATUS, need, voice)
             finally:
                 reply.deleteLater()

@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, quote, urljoin
 
 from pet.explore.exploration import read_url, video_page, within_website
 from pet.explore.exploration_pictures import _PublicHTTPSConnection
-from pet.explore.exploration_video import collect_video, read_music_sample, timestamp_text
+from pet.explore.exploration_video import MusicUnavailable, collect_video, read_music_sample, timestamp_text
 from pet.family.family_share_memory import SharedMessage, ShareReading
 from pet.family.shared_audio import describe_audio
 
@@ -66,6 +66,28 @@ def start_time(url, note):
         hours, minutes, seconds = [int(value or 0) for value in clock.groups()]
         return min((hours * 3600 + minutes * 60 + seconds) * 1000, MAX_START_MS)
     return None
+
+
+NEXT_CLIP = re.compile(r"(?:继续|接着|往后|往下)(?:去)?[听看]|[听看](?:听|看)?(?:后面|下一段|下去)")
+
+
+def media_request(kind, text):
+    """Only replay an existing share for an action directed at this work."""
+    if kind not in {"video", "music"}:
+        return ""
+    text = re.sub(r"\s+", "", text)
+    if re.search(r"先别|不用|不必|别再|不要|不想|别去|别听|别看|如果|假如|我去|我来|我想听|我想看|我在|"
+                 r"听我说|听听你|听你|听我的|听听我|你去听了|你去看了|听过|看过|我喜欢|我也想|我再听|我再看", text):
+        return ""
+    if match := NEXT_CLIP.search(text):
+        return "audio" if "听" in match[0] else "video" if kind == "video" else ""
+    if re.search(r"(?:去|再|继续|重新|接着|帮我|请你?|麻烦你|你来|试着)听|听听(?:看)?|听一(?:下|遍|段)|听下|听这首", text):
+        return "audio"
+    if kind == "video" and re.search(r"(?:去|再|继续|重新|接着|帮我|请你?|麻烦你|你来|试着)看|看一(?:下|遍)|看看|看下", text):
+        return "video"
+    if CLOCK.search(text) and re.search(r"听|看|这段|这里|这一段", text):
+        return "audio" if kind == "music" or "听" in text else "video"
+    return ""
 
 
 def topic_from(text):
@@ -209,11 +231,17 @@ def read_shared_media(row, cancelled):
     if row["kind"] == "music":
         reading = read_track(row, url, body)
         track = music_page(url or row["url"], body)
-        if track:
-            sample = read_music_sample(track, cancelled, row["start_ms"])
-            if sample:
-                return with_audio(replace(reading, url=track), sample)
-        return reading
+        if not track:
+            return replace(reading, reply="这个链接没能定位到单曲，我没听到声音。能发一下 QQ 音乐的单曲详情链接吗？")
+        reading = replace(reading, url=track)
+        try:
+            if "continue_ms" in row.keys():
+                sample = read_music_sample(track, cancelled, row["start_ms"], continue_ms=row["continue_ms"])
+            else:
+                sample = read_music_sample(track, cancelled, row["start_ms"])
+        except MusicUnavailable as error:
+            return replace(reading, reply=str(error))
+        return with_audio(reading, sample) if sample else reading
     source = shared_video_page(url) if url else None
     if source is None:
         return ShareReading("视频链接收好啦，这次没读到公开画面或字幕。")
@@ -252,11 +280,17 @@ def read_shared_media(row, cancelled):
 def music_page(url, body):
     page = TrackPage()
     page.feed(body.decode("utf-8", errors="replace"))
-    for value in (url, urljoin(url, page.tags.get("og:url", ""))):
+    for value in (url, urljoin(url, page.tags.get("og:url", "")), urljoin(url, page.tags.get("twitter:url", ""))):
         parts = read_url(value)
         if (parts and parts.scheme == "https" and parts.port in (None, 443)
                 and parts.hostname == "y.qq.com" and QQ_TRACK.fullmatch(parts.path)):
             return "https://y.qq.com" + parts.path.rstrip("/")
+        if parts and parts.scheme == "https" and within_website(parts.hostname, "y.qq.com"):
+            # Mobile share pages can carry the song MID only in the query.
+            args = parse_qs(parts.query)
+            mid = (args.get("songmid") or args.get("songMid") or [""])[0]
+            if re.fullmatch(r"[A-Za-z0-9]{5,30}", mid):
+                return "https://y.qq.com/n/ryqq/songDetail/" + mid
     return ""
 
 
@@ -266,7 +300,7 @@ def with_audio(reading, sample, *, for_speech=False):
         return reading
     reply = reading.reply
     if not reading.evidence and not reading.jpeg:
-        reply = "我读到一小段公开音频啦。" + summary
+        reply = f"我听了 {timestamp_text(sample.start_ms)} 到 {timestamp_text(sample.end_ms)} 这一小段。" + summary
     return replace(reading, reply=reply, audio_summary=summary, audio_start_ms=sample.start_ms,
                    audio_end_ms=sample.end_ms, speech_sample=sample if for_speech else None)
 

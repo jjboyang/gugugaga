@@ -243,8 +243,20 @@ class FamilyShares:
                 RETURNING revision, kind, url, title, artist, start_ms
             """, (share_id,)).fetchone()
 
-    def finish_read(self, share_id, revision, reading):
+    def finish_read(self, share_id, revision, reading, *, moment=None):
         with self.db:
+            if reading.audio_summary or reading.evidence or reading.jpeg:
+                # Keep the displayed samples from one read together, even when the new
+                # clip has a different set of available tracks.
+                changed = self.db.execute("""
+                    UPDATE family_shares SET start_ms=COALESCE(?,start_ms),
+                        evidence='', evidence_ms=NULL, jpeg=NULL, frame_ms=NULL
+                    WHERE id=? AND revision=?
+                """, (moment, share_id, revision)).rowcount
+                if not changed:
+                    return
+                self.db.execute("DELETE FROM family_share_audio WHERE share_id=?", (share_id,))
+                self.db.execute("DELETE FROM family_share_frames WHERE share_id=?", (share_id,))
             updated = self.db.execute("""
                 UPDATE family_shares SET reply=?,
                     title=COALESCE(NULLIF(?,''), title), artist=COALESCE(NULLIF(?,''), artist),
@@ -256,7 +268,6 @@ class FamilyShares:
                   reading.evidence_ms, reading.jpeg, reading.frame_ms, share_id, revision)).rowcount
             if updated:
                 if reading.jpeg:
-                    self.db.execute("DELETE FROM family_share_frames WHERE share_id=?", (share_id,))
                     self.db.executemany("INSERT OR IGNORE INTO family_share_frames VALUES (?,?,?)",
                                         ((share_id, ms, jpeg) for ms, jpeg in reading.extra_frames))
                 if reading.audio_summary and reading.audio_start_ms is not None and reading.audio_end_ms is not None:
