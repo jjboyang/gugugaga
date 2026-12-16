@@ -10,13 +10,18 @@ from pet.family.family_shares import CLOCK, LINK, compact, shared_video_page, st
 
 TRANSCRIBE = 'transcribe'
 VOICE_MESSAGE = 'voice_message'
+HUM = 'humming'
+HUM_REQUEST = re.compile(
+    r'哼唱?(?:一?[段句遍下点首]|几句|两句|给我|这[首段个]|刚才|旋律|副歌|听听|出来)|模仿.{0,6}(?:旋律|曲调)|'
+    r'想听你哼|你哼[吧呀嘛呗]|(?:帮我|试着|试试|跟着|请你?|你来|再)哼|发.{0,8}你哼的'
+)
 SING = 'singing'
 SING_REQUEST = re.compile(
     r'(?:试着|试试|给我|帮我|想听你|你来|请你?|能不能|可不可以|可以|能|跟着|来|用语音|^)(?:小声)?(?:哼唱|唱|哼)(?:一?[段句首下遍]|两句|给我|这首|首歌|歌给我)'
     r'|(?:唱|哼)(?:一?[段句首遍]|两句)(?:给我)?听|(?:发|给我).{0,8}你(?:刚才)?(?:唱|哼)的'
     r'|(?:用语音|发语音).{0,10}(?:唱|哼)(?:的|给我|一|两)'
 )
-SING_GAP = '现在的语音只能朗读文字，还缺少按旋律和节奏演唱的工具。'
+SING_GAP = '可以试着模仿清晰的短旋律，还缺少按歌词和曲调演唱的工具。'
 REMINDER_HISTORY_LIMIT = 8
 TRANSCRIBE_WORDS = re.compile(r'转写|转成文字|转成文本|语音转文字')
 SPOKEN_CONTENT = re.compile(r'说(?:了|的|什么|啥)|在说|听清|念(?:了|的|什么|啥)|音频|声音|字幕|台词|对白|唱词|歌词')
@@ -58,6 +63,9 @@ def explicit_task(message):
     message = LINK.sub(' ', message).strip()
     if CANCEL_REQUEST.search(message) or VOICE_CANCEL.search(message):
         return ''
+    if HUM_REQUEST.search(message) and not re.search(
+            r'别哼|别给我哼|不想|不需要|如果|假如|我来|我在|我想哼|用语音说|朗读|只是|谁哼|你哼的.{0,5}吗', message):
+        return HUM
     if (SING_REQUEST.search(message) and not re.search(
             r'不用|先别|别再|别唱|别哼|不想|不需要|如果|假如|我来|我在|我想唱|用语音说|朗读|谁唱的', message)):
         return SING
@@ -90,6 +98,8 @@ class ChatCapabilities:
         with db:
             db.execute("""UPDATE family_capability_tasks SET gap=? WHERE effect=? AND state='unsupported'
                           AND gap LIKE '还没有选定参考音色%'""", (VOICE_MESSAGE_GAP, VOICE_MESSAGE))
+            db.execute("""UPDATE family_capability_tasks SET gap=? WHERE effect=? AND state='unsupported'
+                          AND gap LIKE '现在的语音只能朗读文字%'""", (SING_GAP, SING))
 
     def voice_sent(self):
         with self.db:
@@ -99,6 +109,8 @@ class ChatCapabilities:
 
     def record(self, row, position, latest, suggestion=None):
         effect = explicit_task(latest)
+        if effect == HUM:
+            return None
         purpose = gap = ''
         if not effect and not suggestion and row["kind"] == "video" and CLOCK.fullmatch(latest.strip()):
             missing = self.db.execute('''SELECT effect, purpose, gap FROM family_capability_tasks
@@ -154,7 +166,7 @@ class ChatCapabilities:
             if VOICE_CANCEL.search(message):
                 candidates.pop((VOICE_MESSAGE, ''), None)
             effect = explicit_task(message)
-            if effect and (effect != TRANSCRIBE or TRANSCRIBE_WORDS.search(message)):
+            if effect and effect != HUM and (effect != TRANSCRIBE or TRANSCRIBE_WORDS.search(message)):
                 reference = '' if effect in {VOICE_MESSAGE, SING, 'drawing'} else compact(message, 1200)
                 candidates[effect, reference] = position, message
         if len(candidates) != 1:

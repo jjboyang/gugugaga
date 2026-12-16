@@ -85,6 +85,8 @@ def media_request(kind, text):
         return "audio"
     if kind == "video" and re.search(r"(?:去|再|继续|重新|接着|帮我|请你?|麻烦你|你来|试着)看|看一(?:下|遍)|看看|看下", text):
         return "video"
+    if CLOCK.search(text) and re.search(r"旋律|曲调|配乐|调子", text):
+        return "audio"
     if CLOCK.search(text) and re.search(r"听|看|这段|这里|这一段", text):
         return "audio" if kind == "music" or "听" in text else "video"
     return ""
@@ -241,7 +243,8 @@ def read_shared_media(row, cancelled):
                 sample = read_music_sample(track, cancelled, row["start_ms"])
         except MusicUnavailable as error:
             return replace(reading, reply=str(error))
-        return with_audio(reading, sample) if sample else reading
+        target = None if "continue_ms" in row.keys() else row["start_ms"]
+        return with_audio(reading, sample, music=True, target_ms=target) if sample else reading
     source = shared_video_page(url) if url else None
     if source is None:
         return ShareReading("视频链接收好啦，这次没读到公开画面或字幕。")
@@ -273,7 +276,8 @@ def read_shared_media(row, cancelled):
     if material.audio:
         center = start if start is not None else material.audio[0].start_ms
         sample = min(material.audio, key=lambda audio: max(audio.start_ms - center, center - audio.end_ms, 0))
-        return with_audio(reading, sample, for_speech=not caption)
+        return with_audio(reading, sample, for_speech=not caption,
+                          music="music_requested" in row.keys() and row["music_requested"], target_ms=start)
     return reading
 
 
@@ -294,15 +298,26 @@ def music_page(url, body):
     return ""
 
 
-def with_audio(reading, sample, *, for_speech=False):
+def with_audio(reading, sample, *, for_speech=False, music=False, target_ms=None):
     summary = describe_audio(sample)
     if not summary:
         return reading
     reply = reading.reply
     if not reading.evidence and not reading.jpeg:
         reply = f"我听了 {timestamp_text(sample.start_ms)} 到 {timestamp_text(sample.end_ms)} 这一小段。" + summary
-    return replace(reading, reply=reply, audio_summary=summary, audio_start_ms=sample.start_ms,
+    melody = None
+    if music and sample.end_ms - sample.start_ms >= 1400:
+        from pet.family.melody import analyze
+        melody = analyze(sample, target_ms)
+        if melody:
+            reply = melody_reply(melody)
+    return replace(reading, reply=reply, melody=melody, audio_summary=summary, audio_start_ms=sample.start_ms,
                    audio_end_ms=sample.end_ms, speech_sample=sample if for_speech else None)
+
+
+def melody_reply(melody):
+    return (f"{timestamp_text(melody['start_ms'])} 那几秒，{melody['observation']}。"
+            f"我听着，{melody['impression']}。")
 
 
 def read_track(row, url, body):
@@ -312,7 +327,7 @@ def read_track(row, url, body):
     title, artist = row["title"] or title, row["artist"] or artist
     if title:
         track = f"{artist}的《{title}》" if artist else f"《{title}》"
-        reply = f"鲸鲸，{track}我收好啦！"
+        reply = f"{track}我收好啦！"
         if row["start_ms"] is not None:
             reply += f"你提到的 {timestamp_text(row['start_ms'])} 我也记下了。"
         return ShareReading(reply + "这次只读到了曲目信息，没拿到可分析的公开音频。", title, artist, url)

@@ -46,6 +46,7 @@ from pet.family.shared_audio import describe_audio
 from pet.family.voice import ARRIVAL, duration
 from pet.focus.pomodoro import PomodoroTimer
 from pet.window import PetWindow
+from test_melody import phrase_sample, synthetic_voice
 
 
 class FamilyShareMediaTests(unittest.TestCase):
@@ -343,7 +344,9 @@ class FamilyShareAppTests(unittest.TestCase):
         for _ in range(150):
             if not (controller.job or controller.replying or controller.reply_queue or controller.pending):
                 break
-            QTest.qWait(20)
+            # Release the GIL between event passes so the local audio reader can run.
+            self.app.processEvents()
+            sleep(0.02)
         self.assertFalse(controller.job or controller.replying or controller.reply_queue or controller.pending)
 
     def wait_for_trial(self):
@@ -1007,6 +1010,95 @@ class FamilyShareAppTests(unittest.TestCase):
             panel = self.send("你去听听 https://y.qq.com/n/ryqq/songDetail/001Sample")
             self.wait_for_reply()
         self.assertEqual(panel.reply.text(), reading.reply)
+
+    def test_musical_feeling_and_real_hum_follow_a_share_and_survive_restart(self):
+        model = self.configure_model([
+            (200, {"reply": "调子扬起来我还有点期待，收尾时倒舍不得了。", "basis": "audio", "delivery": "hum"}),
+            (200, {"reply": "最后那一个音轻下来，又拖了好久。", "basis": "audio"}),
+        ])
+        chat = self.exploration.family_share
+        self.install_voice_pack()
+        chat.open()
+        page = "https://y.qq.com/n/ryqq/songDetail/001Sample"
+        with patch("pet.family.family_shares.public_landing", return_value=(page, b"")), \
+                patch("pet.family.family_shares.read_music_sample", return_value=phrase_sample()) as reader, \
+                patch.object(chat.voice, "clip", return_value=synthetic_voice()), \
+                patch.object(chat.voice, "send") as tts:
+            panel = self.send(page + " 你觉得这段旋律是什么感觉")
+            self.wait_for_reply()
+            share_id = panel.selected_id
+            context = json.loads(model[0]["messages"][-1]["content"])
+            phrase = context["current_work"]["audio"]["melody"]
+            self.assertTrue(context["can_hum"])
+            self.assertIn("先扬", phrase["observation"])
+            self.assertIn("舍不得", phrase["impression"])
+            self.assertNotIn("notes", phrase)
+            self.assertNotIn("RIFF", str(context))
+            self.assertIn("旋律", panel.caption.text())
+            self.assertTrue(panel.reply.isVisible())
+            self.assertIn("哼唱", panel.received.voice_bar.play.text())
+            self.send("你为什么这么觉得？")
+            self.wait_for_reply()
+            self.assertIn("最后", panel.displayed_turns[-1][1])
+            self.send("鲸鲸，给我哼一段听听")
+            self.wait_for_reply()
+            self.assertEqual(chat.memory.hum_positions(share_id), {0, 2})
+            data = chat.memory.audio((share_id, 2))
+            self.assertGreater(duration(data), 3000)
+            reader.assert_called_once()
+            tts.assert_not_called()
+            chat.voice.set_enabled(False)
+            self.send("再哼一遍")
+            self.wait_for_reply()
+            self.assertFalse(chat.memory.audio((share_id, 3)))
+            self.assertIn("语音关着", panel.displayed_turns[-1][1])
+        self.close_pet(self.exploration, self.window)
+        self.make_pet()
+        chat = self.exploration.family_share
+        chat.open(share_id=share_id)
+        self.assertEqual(chat.memory.audio((share_id, 2)), data)
+        self.assertIn("先扬", chat.memory.get(share_id)["melody"])
+        self.assertEqual(chat.memory.hum_positions(share_id), {0, 2})
+
+    def test_unclear_melody_does_not_invent_a_feeling_or_read_out_a_fake_hum(self):
+        chat = self.exploration.family_share
+        self.install_voice_pack()
+        chat.open()
+        reading = ShareReading("只有声音的起伏。", "快乐的歌", audio_summary="音量平稳。",
+                               audio_start_ms=0, audio_end_ms=18000)
+        with patch("pet.family.family_share_panel.read_shared_media", return_value=reading), \
+                patch.object(chat.voice, "send") as tts:
+            panel = self.send("https://y.qq.com/n/ryqq/songDetail/001Sample 这首歌的旋律有什么情感")
+            self.wait_for_reply()
+            self.assertIn("没分辨清楚", panel.reply.text())
+            self.send("哼两句")
+            self.wait_for_reply()
+            self.assertIn("没分清", panel.displayed_turns[-1][1])
+            self.assertFalse(chat.memory.voice_lengths(panel.selected_id))
+            tts.assert_not_called()
+
+    def test_video_music_request_and_quiet_mode_keep_the_observation_without_voice(self):
+        requests = self.configure_model([
+            (200, {"reply": "这段往下落的时候我有点舍不得。", "basis": "audio", "delivery": "hum"}),
+            (200, {"reply": "要不要我陪你一会儿？", "basis": "message"}),
+        ])
+        chat = self.exploration.family_share
+        self.install_voice_pack()
+        chat.open()
+        self.window.work_mode_active = True
+        material = VideoMaterial(audio=[phrase_sample()])
+        with patch("pet.family.family_shares.collect_video", return_value=material) as collect:
+            panel = self.send("这段配乐的旋律是什么感觉 https://youtu.be/yXrYMkGzvh0")
+            self.wait_for_reply()
+            self.send("我今天有点难过")
+            self.wait_for_reply()
+            collect.assert_called_once()
+        contexts = [json.loads(body["messages"][-1]["content"]) for body in requests]
+        self.assertIn("melody", contexts[0]["current_work"]["audio"])
+        self.assertNotIn("can_hum", contexts[0])
+        self.assertNotIn("requested_evidence", contexts[1])
+        self.assertFalse(chat.memory.voice_lengths(panel.selected_id))
+        self.assertIn("陪你", panel.displayed_turns[-1][1])
 
     def test_video_share_waits_for_authorized_transcription_before_replying(self):
         requests = self.configure_model([

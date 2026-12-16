@@ -13,7 +13,7 @@ from pet.explore.exploration_agents import DAFEIYU_IDENTITY, DEEPSEEK_CHAT_ENDPO
 from pet.explore.exploration_methods import ShareNeed
 from pet.explore.exploration_video import timestamp_text
 from pet.family.family_capabilities import SPOKEN_QUESTION
-from pet.family.family_shares import compact, start_time
+from pet.family.family_shares import compact, melody_reply, start_time
 
 
 REPLY_INSTRUCTIONS = DAFEIYU_IDENTITY + """
@@ -25,8 +25,8 @@ desktop_activity 是发出请求时桌宠已开启的模式。focus 或 work 时
 你在这个聊天窗口能回复文字、讲规则、按发来的牌面讨论出牌，也能聊程序已经读到的分享资料。
 只有这轮提供了 voice 时，你才可以选择在桌宠聊天里给家人发语音。平常自然地打字。特别想撒娇、逗他、安慰他或者分享惊喜时，自己决定是否更想亲口说。
 想用语音时在返回的 JSON 里增加 "delivery":"voice"，reply 就是要说的那句话。voice.requested 为真时优先用语音回答。
-有 voice.presets 时只能选其中一句原话，没合适的就正常打字。有 voice.max_chars 时可以自己说不超过该字数的中文短句。
-适合仔细读的内容、链接、代码、用户希望用文字时仍用文字。不要哼唱，不要写音效、表情、动作或语音标签。不要先说发送成功，也不要把发语音登记成缺少的能力。
+选择 delivery 为 voice 且有 voice.presets 时只能选其中一句原话，没合适的就正常打字。有 voice.max_chars 时可以自己说不超过该字数的中文短句。
+适合仔细读的内容、链接、代码、用户希望用文字时仍用文字。不要用文字模仿哼唱，不要写音效、表情、动作或语音标签。不要先说发送成功，也不要把发语音登记成缺少的能力。
 被问「你现在最想做什么」时，先选一件此刻作为桌宠想做、或者能和用户一起聊的事。可以表现出馋嘴或想出去玩，但把它说成愿望或想象，别说自己正在现实里吃东西、出门或已经开始了这些动作。没有相关记录时不用硬提往事，也不必为了接话再把问题抛回去。
 桌宠菜单里的「番茄时钟 · 专注统计」「工作模式」和「她在干嘛」是独立入口。可以告诉家人怎么打开，聊天里不能替他启动、操作应用或发起探索。
 你不能加入斗地主牌桌、替他出牌或操作他的游戏。被邀请打一把时，可以提出陪他分析一手牌。
@@ -43,9 +43,12 @@ reaction 是当时的反应，不必等于现在的判断。preference 是由现
 被问「好不好」「你怎么看」时，先说你的判断，再给一个具体理由。聊作品可以先说自己留意到的画面、文字或氛围，再说是否合你的口味；评估玩法或出牌时先核对已知规则和条件，再给建议。用「我喜欢」「我更偏向」表达取舍，用「如果……我猜……」说推测，缺证据时直接说哪一部分还判断不了。
 评价当前作品时，标有 same_work 的笔记来自这部作品，其余笔记只能说明你以往的经历或口味。可以说自己的偏好和家人的不同；如果家人在问适不适合他，要根据他说过的要求判断，别默认他的口味跟你一样。
 作品的标题和歌手是元数据。评价当前画面只依据实际附带的画面或同一作品的旧画面笔记。多张图时，frame_times 按图片顺序给出截帧时刻，可以比较实际看到的变化。截帧之间发生的动作和整部作品的风格仍需更多证据。字幕可以用来回答内容和文字给你的感觉。
-current_work.audio 是实际公开片段的本地音量和节奏分析，有 start 和 end 表示对应范围。只谈它支持的感受，不能从它推断旋律、乐器、唱腔、歌词或整首歌。audio.transcript 是这段视频中听到的语音转写，可用来回答这段说了什么。引用分析或转写时用 audio 作为 basis。没有音频证据时，照实际情况说明。
-requested_evidence 为 audio 时，先根据这次音频里真实的起伏或节奏回答，用 audio 作为 basis。链接读取已经结束。不要用“那我去听听看”“等我看完再告诉你”来代替结果。没有开着的后续任务。只分享了歌名时可请家人贴链接。
-语音合成只会朗读，不会唱歌或哼曲子。不能许诺演唱，也不要假装已经哼过。即使旧对话里答应了也要解释清楚。
+current_work.audio 是实际公开片段的本地音量和节奏分析，有 start 和 end 表示对应范围。它不能证明乐器、唱腔、歌词、作者意图或整首歌的情绪。
+只有 audio.melody 存在时才有一小段估计的旋律线，可能混有伴奏。observation 是音高、强弱、长短和停顿的变化，impression 是一种可能的感受。
+结合家人刚说的话，挑一处有依据的变化，讲讲那一刻你心里怎么变了。可以有不同或交织的感受，不用照抄 impression，不必报参数、贴情绪标签或猜家人心情。
+问起旋律但没有 audio.melody 时，直接说明这段还没分辨清楚，不要根据曲名、速度或音量断言悲喜。audio.transcript 是这段视频中听到的语音转写，可用来回答这段说了什么。引用分析或转写时用 audio 作为 basis。没有音频证据时，照实际情况说明。
+requested_evidence 为 audio 时，先根据这次音频里实际提取到的旋律、起伏或节奏回答，用 audio 作为 basis。链接读取已经结束。不要用“那我去听听看”“等我看完再告诉你”来代替结果。没有开着的后续任务。只分享了歌名时可请家人贴链接。
+文字转语音只能朗读。仅当提供了 can_hum 时，若你很喜欢这段旋律，可以选择 "delivery":"hum" 分享短短的无词哼唱，reply 仍写你的听感。不能许诺演唱，也不要假装已经哼过。即使旧对话里答应了也要解释清楚。
 messages_before_share 是家人在贴链接前最近说的话，用来理解他希望你留意什么。先回答他问的事；如果只是分享，就从你读到的内容里挑一个具体细节回应。只在需要时问一个问题。
 家人描述的感受归他，你可以回应或想象，
 别把他的说法说成你亲眼看见或听见。只有元数据或连标题也读不到时，就从他说的喜好聊。
@@ -106,9 +109,21 @@ def wants_record(message):
     return bool(match and match[1].strip(" ，,：:") and not message.endswith(("吗", "嘛", "么", "？", "?")))
 
 
+MELODY_QUESTION = re.compile(
+    r"旋律|曲调|调子|(?:这首|这段|音乐|这歌|听着|听起来|听了|表达|传达|分析|带着|什么|为什么(?:你)?(?:会)?觉得).{0,10}"
+    r"(?:情感|情绪|感情|感觉|伤感|难过|悲伤|忧伤|欢快|治愈|孤独|惆怅|舍不得)|为什么这么觉得"
+)
+
+
 def local_reply(row, message, position):
     if not position and row["kind"] != "text":
         return row["reply"]
+    if (row["kind"] == "music" or row["kind"] == "video" and row["melody"]) and MELODY_QUESTION.search(message):
+        if row["melody"]:
+            return melody_reply(json.loads(row["melody"]))
+        if row["audio_summary"]:
+            return "这段的旋律我没分辨清楚，光凭音量和节奏，猜不准它的情绪。"
+        return "我还没听到这首的声音，光看歌名猜不准呀。"
     if row["kind"] == "music" and re.search(r"听了[没吗嘛么]|听完|听到|去听了|听过|听得见|听得到", message):
         if row["audio_summary"]:
             start, end = timestamp_text(row["audio_start_ms"]), timestamp_text(row["audio_end_ms"])
@@ -217,6 +232,12 @@ def build_prompt(row, latest, history, opening_reply, *, with_frame=True, extra_
     if row["audio_summary"]:
         media["audio"] = {"summary": row["audio_summary"], "start": timestamp_text(row["audio_start_ms"]),
                           "end": timestamp_text(row["audio_end_ms"])}
+        if row["melody"]:
+            phrase = json.loads(row["melody"])
+            media["audio"]["melody"] = {
+                "start": timestamp_text(phrase["start_ms"]), "end": timestamp_text(phrase["end_ms"]),
+                "observation": phrase["observation"], "impression": phrase["impression"],
+            }
         if row["audio_transcript"]:
             media["audio"]["transcript"] = row["audio_transcript"]
     frame = row["jpeg"] if with_frame and row["kind"] == "video" else None
@@ -330,7 +351,8 @@ def parse_reply(raw, provider, media, secret, *, recalling=False, experience=Non
         parts = tuple(compact(need.get(key), limit) for key, limit in (("purpose", 90), ("gap", 100), ("effect", 40)))
         if all(parts) and not (secret and any(secret in part for part in parts)):
             suggestion = ShareNeed(*parts, None)
-    return "".join(spans), suggestion, result.get("delivery") == "voice"
+    delivery = result.get("delivery")
+    return "".join(spans), suggestion, delivery if delivery in ("voice", "hum") else None
 
 
 class FamilyChatClient(QObject):

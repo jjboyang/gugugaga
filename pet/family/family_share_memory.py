@@ -39,6 +39,7 @@ class ShareReading:
     audio_start_ms: int | None = None
     audio_end_ms: int | None = None
     transcript: str = ""
+    melody: dict | None = None
     speech_sample: AudioSample | None = None
     extra_frames: tuple[tuple[int, bytes], ...] = ()
 
@@ -89,6 +90,8 @@ class FamilyShares:
                 share_id INTEGER UNIQUE NOT NULL REFERENCES family_shares(id)
             );
         """)
+        if not any(c["name"] == "is_hum" for c in db.execute("PRAGMA table_info(family_voice_messages)")):
+            db.execute("ALTER TABLE family_voice_messages ADD COLUMN is_hum INTEGER NOT NULL DEFAULT 0")
         if not any(column["name"] == "created" for column in db.execute("PRAGMA table_info(family_chat_turns)")):
             db.execute("ALTER TABLE family_chat_turns ADD COLUMN created REAL")
         db.execute("""CREATE TABLE IF NOT EXISTS family_share_audio (
@@ -96,6 +99,8 @@ class FamilyShares:
             summary TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
             transcript TEXT NOT NULL
         )""")
+        if not any(c["name"] == "melody" for c in db.execute("PRAGMA table_info(family_share_audio)")):
+            db.execute("ALTER TABLE family_share_audio ADD COLUMN melody TEXT")
         db.execute("""CREATE TABLE IF NOT EXISTS family_share_context (
             share_id INTEGER PRIMARY KEY REFERENCES family_shares(id), messages TEXT NOT NULL
         )""")
@@ -154,7 +159,7 @@ class FamilyShares:
 
     def get(self, share_id):
         return self.db.execute("""SELECT s.*, a.summary AS audio_summary, a.start_ms AS audio_start_ms,
-            a.end_ms AS audio_end_ms, a.transcript AS audio_transcript FROM family_shares s
+            a.end_ms AS audio_end_ms, a.transcript AS audio_transcript, a.melody FROM family_shares s
             LEFT JOIN family_share_audio a ON a.share_id=s.id WHERE s.id=?""", (share_id,)).fetchone()
 
     def append_turn(self, share_id, text, help_item=None):
@@ -216,21 +221,25 @@ class FamilyShares:
             """, (time(), text[:40] or "鲸鲸的小发现", text)).lastrowid
             self.db.execute("INSERT INTO family_chat_turns(share_id,position,text,reply) VALUES (?,0,'',?)",
                             (share_id, line))
-            self.db.execute("INSERT INTO family_voice_messages VALUES (?,0,?,?)", (share_id, duration_ms, audio))
+            self.db.execute("INSERT INTO family_voice_messages(share_id,position,duration_ms,audio) VALUES (?,0,?,?)", (share_id, duration_ms, audio))
         return share_id, 0
 
-    def attach_voice(self, ticket, reply, duration_ms, audio):
+    def attach_voice(self, ticket, reply, duration_ms, audio, *, is_hum=False):
         # A reread can replace the opening reply during inference.
         with self.db:
             return self.db.execute("""
-                INSERT OR REPLACE INTO family_voice_messages(share_id,position,duration_ms,audio)
-                SELECT share_id,position,?,? FROM family_chat_turns
+                INSERT OR REPLACE INTO family_voice_messages(share_id,position,duration_ms,audio,is_hum)
+                SELECT share_id,position,?,?,? FROM family_chat_turns
                 WHERE share_id=? AND position=? AND reply=?
-            """, (duration_ms, audio, *ticket, reply)).rowcount
+            """, (duration_ms, audio, is_hum, *ticket, reply)).rowcount
 
     def voice_lengths(self, share_id):
         return dict(self.db.execute(
             "SELECT position,duration_ms FROM family_voice_messages WHERE share_id=?", (share_id,)))
+
+    def hum_positions(self, share_id):
+        return {row[0] for row in self.db.execute(
+            "SELECT position FROM family_voice_messages WHERE share_id=? AND is_hum=1", (share_id,))}
 
     def audio(self, ticket):
         row = self.db.execute("SELECT audio FROM family_voice_messages WHERE share_id=? AND position=?", ticket).fetchone()
@@ -271,9 +280,11 @@ class FamilyShares:
                     self.db.executemany("INSERT OR IGNORE INTO family_share_frames VALUES (?,?,?)",
                                         ((share_id, ms, jpeg) for ms, jpeg in reading.extra_frames))
                 if reading.audio_summary and reading.audio_start_ms is not None and reading.audio_end_ms is not None:
-                    self.db.execute("""INSERT OR REPLACE INTO family_share_audio VALUES (?,?,?,?,?)""",
+                    self.db.execute("""INSERT OR REPLACE INTO family_share_audio
+                                    (share_id,summary,start_ms,end_ms,transcript,melody) VALUES (?,?,?,?,?,?)""",
                                     (share_id, reading.audio_summary, reading.audio_start_ms,
-                                     reading.audio_end_ms, reading.transcript))
+                                     reading.audio_end_ms, reading.transcript,
+                                     json.dumps(reading.melody, ensure_ascii=False) if reading.melody else None))
                 self.recall.index_share(share_id, replace=True)
 
     def set_use(self, share_id, enabled):

@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, replace
 from datetime import datetime
+import json
 from math import ceil
 from queue import Empty, SimpleQueue
 import re
@@ -23,10 +24,10 @@ from pet.explore.exploration_panel import MemoryImage
 from pet.explore.exploration_ui import Toggle, add_card, button, card_list, character, label, surface, themed_layout
 from pet.explore.exploration_video import SAMPLE_SECONDS, VIDEO_TIMEOUT, playback_url, timestamp_text
 from pet.family.family_capabilities import (
-    CAPABILITY_REMINDER, REMINDER_HISTORY_LIMIT, SING, STATUS_TEXT, VOICE_MESSAGE, explicit_task,
+    CAPABILITY_REMINDER, HUM, REMINDER_HISTORY_LIMIT, SING, STATUS_TEXT, VOICE_MESSAGE, explicit_task,
 )
 from pet.family.family_chat import (
-    FamilyChatClient, HISTORY_TURNS, answer_with_caption, build_prompt, local_experience_reply, local_recall_reply,
+    FamilyChatClient, HISTORY_TURNS, MELODY_QUESTION, answer_with_caption, build_prompt, local_experience_reply, local_recall_reply,
     local_reply,
 )
 from pet.family.family_recall import recall_query, related_query
@@ -158,7 +159,7 @@ class ChatMessage(QWidget):
             row.addWidget(self.bubble, 0, Qt.AlignTop)
             row.addStretch()
 
-    def set_voice(self, controller, ticket, ms):
+    def set_voice(self, controller, ticket, ms, *, is_hum=False):
         if ms is None:
             if self.voice_bar:
                 self.voice_bar.ticket = None
@@ -168,7 +169,7 @@ class ChatMessage(QWidget):
         if self.voice_bar is None:
             self.voice_bar = VoiceBar(controller, self.text)
             self.content.insertWidget(0, self.voice_bar)
-        self.voice_bar.bind(ticket, ms)
+        self.voice_bar.bind(ticket, ms, is_hum=is_hum)
         self.voice_bar.show()
 
     def resizeEvent(self, event):
@@ -405,7 +406,8 @@ class FamilySharePanel(QDialog):
         self.model_status.setToolTip(f"用 {agent.model} 回复当前对话和公开作品片段。" if agent
                                     else "连接 DeepSeek 或 OpenAI 后，她可以根据对话接话。")
 
-    def show_message(self, row, *, reading=False, root_reply="", waiting=(), turns=(), tasks=(), voices=None):
+    def show_message(self, row, *, reading=False, root_reply="", waiting=(), turns=(), tasks=(),
+                     voices=None, hums=()):
         voices = voices or {}
         bar = self.scroll.verticalScrollBar()
         row_id = row["id"] if row else None
@@ -438,7 +440,7 @@ class FamilySharePanel(QDialog):
         else:
             reply = root_reply or (row["reply"] if row else "")
         self.reply.setText(reply)
-        self.received.set_voice(self.controller, (row_id, 0), voices.get(0))
+        self.received.set_voice(self.controller, (row_id, 0), voices.get(0), is_hum=0 in hums)
         discovery = bool(row and not row["text"])
         evidence = row["reply"] if discovery else row["evidence"] if row else ""
         show_caption = bool(evidence and evidence not in reply)
@@ -461,6 +463,9 @@ class FamilySharePanel(QDialog):
         if row and row["audio_summary"] and not reading:
             start, end = timestamp_text(row["audio_start_ms"]), timestamp_text(row["audio_end_ms"])
             audio = f"音频片段 · {start}–{end}　{row['audio_summary']}"
+            if row["melody"]:
+                phrase = json.loads(row["melody"])
+                audio += f"\n旋律 · {timestamp_text(phrase['start_ms'])}–{timestamp_text(phrase['end_ms'])}　{phrase['observation']}"
             if row["audio_transcript"]:
                 audio += "\n转写　" + row["audio_transcript"]
             self.caption.setText(self.caption.text() + "\n" + audio if show_caption else audio)
@@ -488,7 +493,8 @@ class FamilySharePanel(QDialog):
             self.displayed_turns = display
         for index, turn in enumerate(turns):
             key = row_id, turn["position"]
-            self.turn_layout.itemAt(index * 2 + 1).widget().set_voice(self.controller, key, voices.get(key[1]))
+            self.turn_layout.itemAt(index * 2 + 1).widget().set_voice(
+                self.controller, key, voices.get(key[1]), is_hum=key[1] in hums)
         self.retry_reply.setVisible(missing_opening or any(not turn["reply"] and turn["position"] not in waiting
                                                          for turn in turns))
         self.show_capabilities(tasks)
@@ -572,6 +578,7 @@ class PendingRead:
     tickets: list[tuple[int, int]]
     moment: int | None
     continue_ms: int | None = None
+    music_requested: bool = False
 
 
 class FamilyShareController(QObject):
@@ -678,6 +685,36 @@ class FamilyShareController(QObject):
             self.refresh_capabilities()
         self._refresh()
         return lambda: self.play_voice(ticket)
+
+    def _hum(self, ticket, row, latest, *, reaction=None):
+        """An actual tune is required. Never route a humming request to speech."""
+        if TEXT_ONLY.search(latest):
+            reply = "好，这次只用文字聊。"
+        elif not self.voice.enabled:
+            reply = "语音关着呢，打开聊天上方的「语音」就能听啦。"
+        elif not self.voice.installed:
+            reply = "得先在聊天上方的「语音」里导入鲸鲸音色包，我才能哼给你听。"
+        elif not row["audio_summary"]:
+            reply = "我还没听到曲调，能发个能试听的 QQ 音乐单曲链接吗？"
+        elif not row["melody"]:
+            reply = "这段我还没分清调子，换一段旋律清楚点的试试？"
+        elif self.is_active():
+            from pet.family.melody import hum
+            phrase = json.loads(row["melody"])
+            voice = self.voice.clip("arrival")
+            data = hum(phrase, voice) if voice else b""
+            if ms := duration(data):
+                reply = reaction or f"我试着学了 {timestamp_text(phrase['start_ms'])} 那几秒，听着{phrase['impression']}。"
+                if not reaction:
+                    self.memory.finish_turn(*ticket, reply)
+                if self.memory.attach_voice(ticket, reply, ms, data, is_hum=True):
+                    self.voice.note_sent()
+                return
+            reply = "这段我没能哼出来，换一小段试试？"
+        else:
+            return
+        if not reaction:
+            self.memory.finish_turn(*ticket, reply)
 
     def _direct_voice(self, ticket, latest):
         if not self.voice.enabled:
@@ -797,7 +834,8 @@ class FamilyShareController(QObject):
             voices = self.memory.voice_lengths(share_id)
             voices.update({key[1]: 0 for key, _ in self.voice.queue if key[0] == share_id})
             self.panel.show_message(row, reading=self._is_reading(share_id), waiting=waiting,
-                                    root_reply=self.memory.root_reply(share_id), turns=turns, tasks=tasks, voices=voices)
+                                    root_reply=self.memory.root_reply(share_id), turns=turns, tasks=tasks, voices=voices,
+                                    hums=self.memory.hum_positions(share_id))
         except sqlite3.Error:
             self.panel.show_error(SHARE_ERROR)
 
@@ -831,9 +869,15 @@ class FamilyShareController(QObject):
         self._queue_reply(*ticket)
         self._refresh()
 
-    def _schedule_read(self, ticket, moment, continue_ms=None):
+    def _schedule_read(self, ticket, moment, continue_ms=None, latest=""):
         share_id = ticket[0]
-        self.read_tickets[share_id] = PendingRead([ticket], moment, continue_ms)
+        if not ticket[1]:
+            row = self.memory.get(share_id)
+            latest = row["note"] if row else ""
+            if not latest:
+                latest = " ".join(self.memory.share_context(share_id))
+        music = bool(re.search(r"旋律|曲调|调子|这首歌|哼|配乐|音乐|BGM", latest, re.I))
+        self.read_tickets[share_id] = PendingRead([ticket], moment, continue_ms, music)
         self.pending.append(share_id)
         self._start_read()
 
@@ -848,7 +892,9 @@ class FamilyShareController(QObject):
                 moment = row["audio_end_ms"] + SAMPLE_SECONDS * 1000 // 2
             elif row["frame_ms"] is not None or row["evidence_ms"] is not None:
                 moment = max(row["frame_ms"] or 0, row["evidence_ms"] or 0) + SAMPLE_SECONDS * 1000
-        self._schedule_read(ticket, moment, resume)
+        if row["melody"] and media_request(row["kind"], latest) == "audio":
+            latest = "旋律"
+        self._schedule_read(ticket, moment, resume, latest)
 
     def _is_reading(self, share_id):
         return share_id in self.read_tickets
@@ -908,8 +954,22 @@ class FamilyShareController(QObject):
                 if help_item:
                     self._reply_to_help(ticket, row, latest, turns[:-1], help_item)
                     continue
+                if effect == HUM:
+                    moment = start_time("", latest)
+                    if (position and row["url"] and ticket not in self.read_results
+                            and (moment is not None or row["kind"] == "video" and not row["melody"])):
+                        self.reply_queue.appendleft(ticket)
+                        self._read_followup(ticket, row, latest)
+                        continue
+                    if ticket in self.read_results and not self.read_results[ticket].audio_summary:
+                        self.memory.finish_turn(*ticket, self.read_results[ticket].reply)
+                    else:
+                        self._hum(ticket, row, latest)
+                    continue
                 if effect == SING:
-                    reply = "我现在能用语音说话，可还唱不出曲调。"
+                    reply = "我还不能带着歌词唱，没听清的地方也唱不出曲调。"
+                    if row["melody"]:
+                        reply = "我可以哼一小段，不过还不能跟着曲调唱歌词。"
                     if self.capabilities and self.capabilities.record(row, position, latest):
                         reply += "我把学唱歌放进能力清单啦。"
                         self.refresh_capabilities()
@@ -917,7 +977,8 @@ class FamilyShareController(QObject):
                     continue
                 action = media_request(row["kind"], latest)
                 reading = self.read_results.get(ticket)
-                if position and action and not effect and not reading:
+                if (position and not effect and not reading and (action or
+                        row["kind"] == "video" and not row["melody"] and re.search(r"旋律|曲调|配乐", latest))):
                     self.reply_queue.appendleft(ticket)
                     self._read_followup(ticket, row, latest)
                     continue
@@ -927,10 +988,16 @@ class FamilyShareController(QObject):
                             self.memory.finish_turn(*ticket, reading.reply)
                             continue
                         # Do not use an earlier sample to answer a failed retry.
-                        row = dict(row, evidence="", jpeg=None, audio_summary="", audio_transcript="")
+                        row = dict(row, evidence="", jpeg=None, audio_summary="", audio_transcript="", melody=None)
                     elif action == "audio" and not reading.audio_summary:
                         self.memory.finish_turn(*ticket, "这次读到了视频内容，但没取到声音。")
                         continue
+                if (row["url"] and not effect and not row["melody"] and
+                        (re.search(r"旋律|曲调", latest) or row["kind"] == "music" and MELODY_QUESTION.search(latest))):
+                    reply = ("这段的旋律我没分辨清楚，光凭音量和节奏，猜不准它的情绪。" if row["audio_summary"]
+                             else "我没读到声音，还听不出旋律。" if row["kind"] == "video" else row["reply"])
+                    self.memory.finish_turn(*ticket, reply)
+                    continue
                 if requested and self._direct_voice(ticket, latest):
                     continue
                 if caption := answer_with_caption(row, latest):
@@ -980,7 +1047,7 @@ class FamilyShareController(QObject):
                         fallback = fallback or experience_reply
                 if reading and (position or row["kind"] == "music"):
                     fallback = reading.reply
-                if reading and action == "audio" and reading.audio_summary:
+                if reading and action == "audio" and reading.audio_summary and not reading.melody:
                     start, end = timestamp_text(reading.audio_start_ms), timestamp_text(reading.audio_end_ms)
                     if reading.jpeg or reading.evidence:
                         fallback = f"我听了 {start} 到 {end} 这一段。{reading.audio_summary}"
@@ -1041,7 +1108,8 @@ class FamilyShareController(QObject):
                                       related_memory=related_memory, experience=experience,
                                       desktop_activity=self._desktop_activity())
         if row["audio_summary"] and (not ticket[1] and row["kind"] == "music"
-                                     or media_request(row["kind"], latest) == "audio"):
+                                     or media_request(row["kind"], latest) == "audio"
+                                     or row["melody"] and MELODY_QUESTION.search(latest)):
             context["requested_evidence"] = "audio"
         if self.capabilities and (tasks := self.capabilities.context(*ticket)):
             context["recent_capability_tasks"] = tasks
@@ -1053,10 +1121,14 @@ class FamilyShareController(QObject):
         if not help_context and (self.voice.available and requested
                                  or self.voice.can_offer(self._desktop_activity(), latest)):
             context["voice"] = self.voice.options(requested)
+            if row["melody"] and not requested and not ticket[1]:
+                intent = " ".join([*context.get("messages_before_share", []), latest])
+                if not (TEXT_ONLY.search(intent) or re.search(r"别哼|不要哼|不用哼|不想听你哼", intent)):
+                    context["can_hum"] = True
         if not row["text"] and row["reply"]:
             context["shared_by_dafeiyu"] = LINK.sub(" ", row["reply"])[:260]
 
-        def finished(output, retry_without_frame, need, wants_voice):
+        def finished(output, retry_without_frame, need, delivery):
             if self.memory is None or self.replying != ticket:
                 return
             if retry_without_frame and frame:
@@ -1068,8 +1140,11 @@ class FamilyShareController(QObject):
             try:
                 if reply := output or fallback or (row["reply"] if row["kind"] != "text" else ""):
                     self.memory.finish_turn(*ticket, reply)
-                    if (output and "voice" in context and self.is_active()
-                            and (requested or wants_voice and self.voice.can_offer(self._desktop_activity(), latest))):
+                    if (output and delivery == "hum" and context.get("can_hum")
+                            and self.voice.can_offer(self._desktop_activity(), latest)):
+                        self._hum(ticket, row, latest, reaction=reply)
+                    elif (output and "voice" in context and self.is_active()
+                            and (requested or delivery == "voice" and self.voice.can_offer(self._desktop_activity(), latest))):
                         if not self.voice.send(ticket, reply) and requested:
                             self.panel.show_error("这句暂时只能用文字回复。新句子需要在「语音」里安装本地合成。")
                 if (need and self.capabilities and not help_context and not CAPABILITY_REMINDER.fullmatch(latest.strip())
@@ -1105,6 +1180,8 @@ class FamilyShareController(QObject):
                 for ticket in pending.tickets:
                     self.read_results[ticket] = ShareReading(READ_FALLBACK)
                 continue
+            if pending.music_requested and row["kind"] == "video":
+                row = dict(row, music_requested=True)
             if pending.moment is not None:
                 row = dict(row, start_ms=pending.moment)
             if pending.continue_ms is not None:

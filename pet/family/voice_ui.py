@@ -116,12 +116,14 @@ class VoiceBar(QWidget):
         self.transcript.setVisible(show)
         self.show_text.setText("收起" if show else "文字")
 
-    def bind(self, ticket, ms):
-        if self.ticket != ticket:
+    def bind(self, ticket, ms, *, is_hum=False):
+        self.is_hum = is_hum
+        self.show_text.setVisible(not is_hum)
+        if self.ticket != ticket or is_hum:
             self.show_text.setChecked(False)
         self.ticket = ticket
         self.seconds = max(1, round(ms / 1000)) if ms else 0
-        self._toggle(self.show_text.isChecked())
+        self._toggle(is_hum or self.show_text.isChecked())
         self._update()
 
     def _update(self):
@@ -130,8 +132,9 @@ class VoiceBar(QWidget):
         active = self.ticket == self.controller.player.current
         self.play.setEnabled(self.seconds > 0)
         self.play.setIcon(voice_icon(active))
-        self.play.setText(f"  {self.seconds}″" if self.seconds else "  正在合成…")
-        self.play.setAccessibleName(("停止" if active else "播放") + f"鲸鲸的语音，{self.seconds}秒"
+        prefix = "哼唱 " if self.is_hum else ""
+        self.play.setText(f"  {prefix}{self.seconds}″" if self.seconds else "  正在合成…")
+        self.play.setAccessibleName(("停止" if active else "播放") + f"鲸鲸的{prefix or '语音'}，{self.seconds}秒"
                                     if self.seconds else "鲸鲸正在合成语音")
 
 
