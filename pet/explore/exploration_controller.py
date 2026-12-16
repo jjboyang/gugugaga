@@ -1135,7 +1135,8 @@ class ExplorationController(QObject):
         if not image.isNull():
             def reveal():
                 caption = answer or (artifact["purpose"] if artifact else picture.reason)
-                self._share_invited_note(entry["id"], "\n".join([*intro, caption]), image, animation)
+                self._share_invited_note(entry["id"], "\n".join([*intro, caption]), image, animation,
+                                         familiar=entry["familiar"], excited="！" in entry["reaction"])
 
             style = "eager" if answer or entry["familiar"] else (
                 "peek" if self.rng.random() < 0.30 else "normal")
@@ -1147,9 +1148,10 @@ class ExplorationController(QObject):
 
         reaction, observation = entry["reaction"], entry["observation"]
         text = reaction if reaction == observation else "\n".join(filter(None, (reaction, observation)))
-        self._share_invited_note(entry["id"], "\n".join([*intro, answer or text]), QImage())
+        self._share_invited_note(entry["id"], "\n".join([*intro, answer or text]), QImage(),
+                                 familiar=entry["familiar"], excited="！" in reaction)
 
-    def _share_invited_note(self, entry_id, text, image, animation=None):
+    def _share_invited_note(self, entry_id, text, image, animation=None, *, familiar=False, excited=False):
         if (self.closing or not self.is_active() or self.diary is None or not self.window.isVisible()
                 or (self.panel is not None and self.panel.isVisible())):
             return
@@ -1163,9 +1165,13 @@ class ExplorationController(QObject):
                 reminder = f"你之前提过「{topic}」，我这回也逛到相关的了。" if topic else "这让我想起你之前分享的东西。"
                 text = f"{reminder}\n{text}"
             if self.diary.mark_shared(entry_id):
+                try:
+                    voice = self.family_share.offer_discovery(text, familiar=familiar, excited=excited)
+                except sqlite3.Error:
+                    voice = None
                 self.window.share_exploration_note(
                     text, image, on_question=lambda question: self._remember_question(entry_id, question, previous_id),
-                    replacing=pending is not None, animation=animation,
+                    replacing=pending is not None, animation=animation, on_voice=voice,
                 )
         except sqlite3.Error:
             self.status = DIARY_ERROR

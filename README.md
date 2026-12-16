@@ -28,6 +28,7 @@ python pet_app.py
 
 - [大肥鱼互动](docs/dafeiyu.md) · 叫过来、戳脸、投喂、连点回复
 - [工作和番茄时钟](docs/focus.md) · 输入计数、专注统计、提醒及数据保存
+- [鲸鲸的语音消息](docs/exploration.md#鲸鲸的语音消息) · 导入音色包、安装可选的本地合成、点按回放
 - [聊天、探索和听歌记忆](docs/exploration.md) · 分享内容、网站访问、模型连接与本地记录
 - [企鹅和外部脚本](docs/integration.md) · 状态切换、提问、环境变量及联调
 - [骨骼动画](docs/rig.md) · 旧版渲染器、动作参数和离线预览

@@ -2,6 +2,7 @@
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,9 @@ from threading import Event, Thread
 from time import sleep
 from types import SimpleNamespace
 import unittest
+import wave
+import zipfile
+import hashlib
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -32,6 +36,7 @@ from pet.explore.exploration_video import AudioSample, TimedText, VideoMaterial,
 from pet.family.family_recall import recall_query, related_query
 from pet.family.family_share_memory import ShareReading, SharedMessage
 from pet.family.family_shares import parse_shared_message, public_landing, read_shared_media, read_track
+from pet.family.voice import ARRIVAL, duration
 from pet.focus.pomodoro import PomodoroTimer
 from pet.window import PetWindow
 
@@ -188,6 +193,9 @@ class FamilyShareAppTests(unittest.TestCase):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.path = Path(folder.name) / "diary.sqlite3"
+        voice_dir = patch.dict(os.environ, DESKTOP_PET_VOICE_DIR=str(self.path.parent / "voice"))
+        voice_dir.start()
+        self.addCleanup(voice_dir.stop)
         self.make_pet()
 
     def make_pet(self):
@@ -391,6 +399,135 @@ class FamilyShareAppTests(unittest.TestCase):
             self.wait_for_reply()
         self.assertIn("字幕：「海鸥在等风。", panel.reply.text())
         self.assertFalse(self.exploration.chat_capabilities.for_conversation(panel.selected_id))
+
+    def install_voice_pack(self):
+        raw = io.BytesIO()
+        with wave.open(raw, "wb") as wav:
+            wav.setparams((1, 2, 32000, 0, "NONE", ""))
+            wav.writeframes(b"\x00\x03" * 32000)
+        audio = raw.getvalue()
+        pack = self.path.with_name("voice.zip")
+        with zipfile.ZipFile(pack, "w") as files:
+            for name in ("arrival", "reference", "hi", "night", "fun", "found", "miss"):
+                files.writestr(name + ".wav", audio)
+        with patch("pet.family.voice.PACK_SHA256", hashlib.sha256(pack.read_bytes()).hexdigest()):
+            self.exploration.family_share.voice.import_pack(pack)
+        return audio
+
+    def test_voice_is_click_to_play_and_its_transcript_and_audio_survive_restart(self):
+        chat = self.exploration.family_share
+        chat.open()
+        panel = self.send("给我发一条语音")
+        share_id = panel.selected_id
+        task, = chat.capabilities.for_conversation(share_id)
+        self.assertEqual(task["state"], "unsupported")
+        audio = self.install_voice_pack()
+        with patch.object(chat.player, "toggle") as play:
+            self.send("给我发条语音")
+            self.app.processEvents()
+            play.assert_not_called()
+            key = share_id, 1
+            reply = panel.turn_layout.itemAt(1).widget()
+            self.assertTrue(reply.text.isHidden())
+            self.assertEqual(reply.text.text(), ARRIVAL)
+            reply.voice_bar.show_text.click()
+            self.assertTrue(reply.text.isVisible())
+            reply.voice_bar.play.click()
+            play.assert_called_once_with(key, audio)
+        self.assertEqual(chat.capabilities.get(task["id"])["state"], "done")
+        self.close_pet(self.exploration, self.window)
+        self.make_pet()
+        chat = self.exploration.family_share
+        chat.open()
+        self.assertEqual(chat.memory.audio(key), audio)
+        self.assertEqual(chat.memory.voice_lengths(share_id), {1: 1000})
+        self.assertTrue(chat.panel.turn_layout.itemAt(1).widget().voice_bar.isVisible())
+
+    def test_model_can_choose_voice_but_cannot_override_quiet_time_or_a_text_request(self):
+        reply = {"reply": "嘿嘿，我也想你啦！", "basis": "message", "delivery": "voice"}
+        requests = self.configure_model([(200, reply)] * 4)
+        chat = self.exploration.family_share
+        self.install_voice_pack()
+        chat.open()
+        panel = self.send("我想你了")
+        self.wait_for_reply()
+        key = panel.selected_id
+        self.assertEqual(chat.memory.voice_lengths(key), {0: 1000})
+        self.assertIsNotNone(panel.received.voice_bar)
+        self.send("再说一次")
+        self.wait_for_reply()
+        chat.voice.cooldown = 0
+        self.window.work_mode_active = True
+        self.send("再说一次")
+        self.wait_for_reply()
+        self.window.work_mode_active = False
+        self.send("只发文字就好")
+        self.wait_for_reply()
+        self.assertEqual(chat.memory.voice_lengths(key), {0: 1000})
+        contexts = [json.loads(body["messages"][-1]["content"]) for body in requests]
+        self.assertIn(reply["reply"], contexts[0]["voice"]["presets"])
+        self.assertTrue(all("voice" not in context for context in contexts[1:]))
+        self.assertNotIn("reference.wav", json.dumps(requests))
+
+    def test_model_voice_choice_on_new_sentence_uses_validated_reply_and_keeps_text_on_failure(self):
+        line = "我刚刚想到了一个好玩的事情。"
+        reply = {"reply": line, "delivery": "voice", "basis": "message", "voice_text": "不要读这个字段"}
+        self.configure_model([(200, reply)], provider="openai")
+        chat = self.exploration.family_share
+        self.install_voice_pack()
+        chat.voice.python.parent.mkdir(parents=True)
+        chat.voice.python.touch()
+        (chat.voice.home / "v2.ready").touch()
+        chat.open()
+        with patch.object(chat.voice, "_start"):
+            panel = self.send("今天怎么样？")
+            self.wait_for_reply()
+            key = panel.selected_id
+            self.assertEqual(list(chat.voice.queue), [((key, 0), line)])
+            self.assertFalse(panel.received.voice_bar.play.isEnabled())
+            chat.voice._expired()
+        self.assertFalse(chat.memory.voice_lengths(key))
+        self.assertEqual(panel.reply.text(), line)
+        self.assertTrue(panel.reply.isVisible())
+        self.assertIn("先发文字", panel.error.text())
+
+    def test_voice_pack_disabled_or_invalid_and_stale_generation(self):
+        chat = self.exploration.family_share
+        bad = self.path.with_name("wrong.zip")
+        bad.write_bytes(b"not a voice pack")
+        with self.assertRaises(ValueError):
+            chat.voice.import_pack(bad)
+        self.assertFalse(chat.voice.available)
+        self.assertFalse(duration(b"RIFF"))
+        audio = self.install_voice_pack()
+        chat.open()
+        chat.voice.set_enabled(False)
+        panel = self.send("给我发条语音")
+        self.app.processEvents()
+        self.assertFalse(chat.memory.voice_lengths(panel.selected_id))
+        chat.voice.set_enabled(True)
+        self.send("用语音说「嗨，我在呢！」")
+        self.assertEqual(chat.memory.voice_lengths(panel.selected_id), {1: 1000})
+        chat._voice_ready((panel.selected_id, 0), "过期的回复", audio)
+        self.assertEqual(chat.memory.voice_lengths(panel.selected_id), {1: 1000})
+        self.assertFalse(chat.voice.send((1, 3), "https://example.org/"))
+        self.assertFalse(chat.voice.send((1, 3), "哈" * 65))
+
+    def test_discovery_voice_has_no_fake_user_turn_and_keeps_the_followup_button(self):
+        chat = self.exploration.family_share
+        audio = self.install_voice_pack()
+        self.assertIsNone(chat.offer_discovery("普通发现", familiar=False, excited=False))
+        play = chat.offer_discovery("海鸥站得好稳！", familiar=True, excited=False)
+        row, = chat.memory.recent()
+        self.assertEqual(row["text"], "")
+        self.assertFalse(row["use_for_exploration"])
+        chat.open()
+        self.assertTrue(chat.panel.sent.isHidden())
+        self.assertIn("海鸥", chat.panel.caption.text())
+        with patch.object(chat.player, "toggle") as toggle:
+            play()
+            toggle.assert_called_once_with((row["id"], 0), audio)
+        self.assertIsNone(chat.offer_discovery("还有一个！", familiar=True, excited=True))
 
     def test_reminder_registers_the_existing_voice_request_without_a_model(self):
         diary = self.exploration.diary

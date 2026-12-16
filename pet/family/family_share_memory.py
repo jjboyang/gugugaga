@@ -55,6 +55,12 @@ class FamilyShares:
                 created REAL,
                 PRIMARY KEY (share_id, position)
             );
+            CREATE TABLE IF NOT EXISTS family_voice_messages (
+                share_id INTEGER NOT NULL, position INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL, audio BLOB NOT NULL,
+                PRIMARY KEY (share_id, position),
+                FOREIGN KEY (share_id, position) REFERENCES family_chat_turns(share_id, position)
+            );
             CREATE TABLE IF NOT EXISTS family_capability_help (
                 share_id INTEGER NOT NULL, position INTEGER NOT NULL,
                 origin TEXT NOT NULL, task_id INTEGER NOT NULL,
@@ -154,6 +160,7 @@ class FamilyShares:
     def finish_turn(self, share_id, position, reply):
         with self.db:
             if position == 0:
+                self.db.execute("DELETE FROM family_voice_messages WHERE share_id=? AND position=0", (share_id,))
                 self.db.execute("""
                     INSERT INTO family_chat_turns(share_id,position,text,reply) VALUES (?,0,'',?)
                     ON CONFLICT(share_id,position) DO UPDATE SET reply=excluded.reply
@@ -162,6 +169,35 @@ class FamilyShares:
                 self.db.execute("""
                     UPDATE family_chat_turns SET reply=? WHERE share_id=? AND position=? AND reply=''
                 """, (reply, share_id, position))
+
+    def save_discovery_voice(self, text, line, duration_ms, audio):
+        # No invented user turn, preference or exploration clue.
+        with self.db:
+            share_id = self.db.execute("""
+                INSERT INTO family_shares(created,text,kind,url,note,topic,title,artist,use_for_exploration,reply)
+                VALUES (?,'','text','','','',?,'',0,?)
+            """, (time(), text[:40] or "鲸鲸的小发现", text)).lastrowid
+            self.db.execute("INSERT INTO family_chat_turns(share_id,position,text,reply) VALUES (?,0,'',?)",
+                            (share_id, line))
+            self.db.execute("INSERT INTO family_voice_messages VALUES (?,0,?,?)", (share_id, duration_ms, audio))
+        return share_id, 0
+
+    def attach_voice(self, ticket, reply, duration_ms, audio):
+        # A reread can replace the opening reply during inference.
+        with self.db:
+            return self.db.execute("""
+                INSERT OR REPLACE INTO family_voice_messages(share_id,position,duration_ms,audio)
+                SELECT share_id,position,?,? FROM family_chat_turns
+                WHERE share_id=? AND position=? AND reply=?
+            """, (duration_ms, audio, *ticket, reply)).rowcount
+
+    def voice_lengths(self, share_id):
+        return dict(self.db.execute(
+            "SELECT position,duration_ms FROM family_voice_messages WHERE share_id=?", (share_id,)))
+
+    def audio(self, ticket):
+        row = self.db.execute("SELECT audio FROM family_voice_messages WHERE share_id=? AND position=?", ticket).fetchone()
+        return row[0] if row else b""
 
     def begin_read(self, share_id):
         with self.db:

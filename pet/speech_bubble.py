@@ -303,13 +303,23 @@ class DiscoveryBubble(SpeechBubble):
     TEXT_FLAGS = Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap | Qt.TextWrapAnywhere
     INSET = 12
 
-    def __init__(self, text, image, pet_size, parent, *, on_question=None, replacing=False, animation=None):
+    def __init__(self, text, image, pet_size, parent, *, on_question=None, replacing=False, animation=None, on_voice=None):
         hold_ms = max(11_000 if not image.isNull() else 8_000, min(28_000, 4_000 + len(text) * 80))
         label = ("换个问题…" if replacing else "我还想知道…") if on_question else ""
         super().__init__(Reply(text, "whale"), pet_size=pet_size, parent=parent, hold_ms=hold_ms,
                          answer=label, answer_accessible_name=label)
         self._on_question = on_question
         self.question_edit = None
+        self.voice_button = None
+        if on_voice:
+            self.voice_button = QPushButton("▶  听语音", self)
+            self.voice_button.setAccessibleName("听鲸鲸的语音")
+            self.voice_button.setCursor(Qt.PointingHandCursor)
+            self.voice_button.setStyleSheet("QPushButton {background:#e1eeff;color:#235da7;border:none;"
+                                            "border-radius:8px;padding:4px 9px;font-size:14px;}"
+                                            "QPushButton:hover {background:#caddfa;}")
+            self.voice_button.adjustSize()
+            self.voice_button.clicked.connect(on_voice)
         if self.answer_button:
             self.answer_button.clicked.disconnect(self.accept_answer)
             self.answer_button.clicked.connect(self._edit_or_send)
@@ -349,6 +359,8 @@ class DiscoveryBubble(SpeechBubble):
                 else:
                     self.parentWidget().say("记住啦，我下次逛的时候找找！", "whale")
             return
+        if self.voice_button:
+            self.voice_button.hide()
         self.question_edit = QLineEdit(self)
         self.question_edit.setMaxLength(QUESTION_LIMIT)
         self.question_edit.setFont(self.answer_button.font())
@@ -401,6 +413,8 @@ class DiscoveryBubble(SpeechBubble):
                 self.cancel_button.setGeometry(right - 22, bottom - button.height(), 22, button.height())
                 right -= 24
             button.move(right - button.width(), bottom - button.height())
+            if self.voice_button:
+                self.voice_button.move(8 + self.INSET, bottom - self.voice_button.height())
             if self.question_edit is not None:
                 left = 8 + self.INSET
                 self.question_edit.setGeometry(left, button.y(), max(1, button.x() - left - 5), button.height())
@@ -410,7 +424,7 @@ class DiscoveryBubble(SpeechBubble):
         text = self.reply.text
         line_width = max((metrics.horizontalAdvance(line) for line in text.splitlines()), default=0)
         preferred_width = max(284 if self.question_edit is not None else 150, line_width + 40)
-        if not self.image.isNull():
+        if not self.image.isNull() or self.voice_button:
             preferred_width = max(preferred_width, 284)
         max_width = 420 if len(text) > 240 else 344
         width = min(preferred_width, max_width, bounds.width() - 8)

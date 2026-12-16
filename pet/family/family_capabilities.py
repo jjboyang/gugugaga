@@ -17,12 +17,13 @@ ACTION = re.compile(r'帮我|给我|能不能|可以|想让你|请|我想看|我
 CANCEL_REQUEST = re.compile(r'不用|不必|别(?:做|帮|转写|画)|先不|不要|只是问|会不会|会.*[吗嘛么][？?。]*$')
 SPOKEN_QUESTION = re.compile(r'(?:这段|这里|这句)(?:他|她|它|他们|她们)?(?:说了|在说)(?:什么|啥)')
 VOICE_REQUEST = re.compile(
-    r'(?:发|回)(?:一[条段句]|个)?语音(?:消息)?给我|给我(?:发|回)(?:一[条段句]|个)?语音'
-    r'|^(?:请[你她]?|[你她]|试试|记得|别忘了)?(?:发|回)(?:一[条段句]|个)?语音(?:消息)?(?:吧|嘛|咯|呗)?[。！？!?]*$'
+    r'(?:发|回)(?:一?[条段句个])?语音(?:消息)?给我|给我(?:发|回)(?:一?[条段句个])?语音'
+    r'|^(?:请[你她]?|[你她]|试试|记得|别忘了)?(?:发|回)(?:一?[条段句个])?语音(?:消息)?(?:吧|嘛|咯|呗)?[。！？!?]*$'
+    r'|用语音(?:回|跟我说|说)|想听听?你的声音'
 )
 VOICE_INTENT = re.compile(r'试试|记得|别忘了|以后[你她]|想听你的声音|想听听你的声音')
 VOICE_MENTION = re.compile(r'我(?:很|最|挺|也)?喜欢|如果|假如|比如')
-VOICE_CANCEL = re.compile(r'(?:别|别再|先别|先不|不用|不必|不要)(?:给我)?(?:发|回)(?:一[条段句]|个)?语音')
+VOICE_CANCEL = re.compile(r'(?:别|别再|先别|先不|不用|不必|不要|不想听)(?:给我)?(?:发|回|用)?(?:一?[条段句个])?语音')
 CAPABILITY_REMINDER = re.compile(
     r'(?:好[的呀吧]?[，,。\s]*)?(?:可)?(?:别忘了?|记得)'
     r'(?:[刚方]才(?:说的)?)?(?:那件事|这件事)?[啊呀哦噢喔啦哈]*'
@@ -36,7 +37,7 @@ REQUEST_EFFECTS = (
 )
 TASK_NAMES = {'motion': '做一张动图', 'comparison': '做一张前后对照图', TRANSCRIBE: '转写公开视频片段',
               'drawing': '画一张图', VOICE_MESSAGE: '用自己的声音发语音'}
-VOICE_MESSAGE_GAP = '还没有选定参考音色，聊天暂时也没有合成并发送语音的能力。'
+VOICE_MESSAGE_GAP = '已选定鲸鲸的参考音色。请在「跟她聊聊 → 语音」中导入音色包并开启语音。'
 STATUS_TEXT = {
     'queued': '准备试做', 'running': '正在试做', 'install': '一级 · 安装 FFmpeg 需要你确认',
     'permission': '二级 · 公共视频音频转写需要你在设置里授权', 'connection': '需要可用的 Agent 连接',
@@ -52,7 +53,7 @@ def explicit_task(message):
         return ''
     if (VOICE_REQUEST.fullmatch(message)
             or VOICE_REQUEST.search(message) and not VOICE_MENTION.search(message)
-            and (ACTION.search(message) or VOICE_INTENT.search(message))):
+            and (ACTION.search(message) or VOICE_INTENT.search(message) or "用语音" in message)):
         return VOICE_MESSAGE
     if ACTION.search(message) or SPOKEN_QUESTION.search(message):
         return next((effect for pattern, effect in REQUEST_EFFECTS if pattern.search(message)), '')
@@ -66,6 +67,7 @@ def has_capability_tool(effect):
 class ChatCapabilities:
     def __init__(self, db):
         self.db = db
+        self.voice_available = lambda: False
         db.execute('''CREATE TABLE IF NOT EXISTS family_capability_tasks (
             id INTEGER PRIMARY KEY, share_id INTEGER NOT NULL REFERENCES family_shares(id),
             position INTEGER NOT NULL, effect TEXT NOT NULL, purpose TEXT NOT NULL, gap TEXT NOT NULL,
@@ -75,6 +77,15 @@ class ChatCapabilities:
             UNIQUE(share_id,effect,source,anchor_ms)
         )''')
         db.execute('CREATE INDEX IF NOT EXISTS family_capability_by_state ON family_capability_tasks(state, id)')
+        with db:
+            db.execute("""UPDATE family_capability_tasks SET gap=? WHERE effect=? AND state='unsupported'
+                          AND gap LIKE '还没有选定参考音色%'""", (VOICE_MESSAGE_GAP, VOICE_MESSAGE))
+
+    def voice_sent(self):
+        with self.db:
+            self.db.execute("""UPDATE family_capability_tasks SET state='done',gap='',result_text=?
+                             WHERE effect=? AND state='unsupported'""",
+                            ("已经用鲸鲸的音色发过语音啦，可以在聊天记录里点开听。", VOICE_MESSAGE))
 
     def record(self, row, position, latest, suggestion=None):
         effect = explicit_task(latest)
@@ -97,7 +108,7 @@ class ChatCapabilities:
                 return None
             if not (purpose and gap and goal_key(effect)):
                 return None
-        if not effect:
+        if not effect or (effect in (VOICE_MESSAGE, "tts", "语音合成", "发语音") and self.voice_available()):
             return None
         purpose = purpose or TASK_NAMES[effect]
         gap = gap or (VOICE_MESSAGE_GAP if effect == VOICE_MESSAGE else '完成这次对话里提到的具体操作。')

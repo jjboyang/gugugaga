@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import datetime
 from math import ceil
 from queue import Empty, SimpleQueue
+import re
 import sqlite3
 from threading import Event, Thread
 from time import monotonic, time
@@ -27,6 +28,8 @@ from pet.family.family_chat import (
 from pet.family.family_recall import recall_query, related_query
 from pet.family.family_share_memory import ShareReading
 from pet.family.family_shares import LINK, classify_link, parse_shared_message, read_shared_media
+from pet.family.voice import ARRIVAL, PRESETS, TEXT_ONLY, VoiceMessages, duration, preset
+from pet.family.voice_ui import VoiceBar, VoicePlayer, VoiceSettings
 
 
 SHARE_NAMES = {"text": "聊聊喜好", "video": "视频", "music": "音乐"}
@@ -66,6 +69,11 @@ QPlainTextEdit#chatInput {
     selection-background-color: #cfe2fc;
 }
 QPlainTextEdit#chatInput:focus { background: #ffffff; border-color: #a4bce2; }
+QPushButton#listenVoice {
+    background: #eff6ff; border-color: #daeaff; color: #235da7; padding: 6px 13px;
+}
+QPushButton#listenVoice:hover { background: #dfedff; }
+QPushButton#voiceText { border: none; padding: 5px 6px; color: #526e94; }
 """
 
 
@@ -126,6 +134,7 @@ class ChatMessage(QWidget):
         self.text = ChatText()
         self.text.setText(text)
         self.content.addWidget(self.text)
+        self.voice_bar = None
 
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
@@ -142,6 +151,19 @@ class ChatMessage(QWidget):
             row.addWidget(avatar, 0, Qt.AlignTop)
             row.addWidget(self.bubble, 0, Qt.AlignTop)
             row.addStretch()
+
+    def set_voice(self, controller, ticket, ms):
+        if ms is None:
+            if self.voice_bar:
+                self.voice_bar.ticket = None
+                self.voice_bar.hide()
+            self.text.setVisible(bool(self.text.text()))
+            return
+        if self.voice_bar is None:
+            self.voice_bar = VoiceBar(controller, self.text)
+            self.content.insertWidget(0, self.voice_bar)
+        self.voice_bar.bind(ticket, ms)
+        self.voice_bar.show()
 
     def resizeEvent(self, event):
         self.bubble.setMaximumWidth(min(480, event.size().width() * 4 // 5))
@@ -196,6 +218,10 @@ class FamilySharePanel(QDialog):
         heading.addWidget(character("avatar", 36))
         heading.addWidget(label("大肥鱼", "chatTitle"))
         heading.addStretch()
+        voice = button("语音")
+        voice.setToolTip("导入鲸鲸音色包、试听或设置本地合成")
+        voice.clicked.connect(controller.open_voice)
+        heading.addWidget(voice)
         self.model_status = button("")
         self.model_status.clicked.connect(controller.open_settings)
         heading.addWidget(self.model_status)
@@ -221,7 +247,7 @@ class FamilySharePanel(QDialog):
         self.opened_at = label(role="chatTime")
         self.opened_at.setAlignment(Qt.AlignCenter)
         messages.addWidget(self.opened_at)
-        sent = ChatMessage(sent=True)
+        self.sent = sent = ChatMessage(sent=True)
         self.message = sent.text
         messages.addWidget(sent)
         controls = QHBoxLayout()
@@ -312,7 +338,8 @@ class FamilySharePanel(QDialog):
         for i, row in enumerate(rows):
             summary = row["title"] or " ".join(row["text"].split())[:80]
             extra = " · " + row["artist"] if row["artist"] else ""
-            add_card(self.history, summary, SHARE_NAMES[row["kind"]] + extra, value=row["id"])
+            kind = "来自鲸鲸的语音" if not row["text"] else SHARE_NAMES[row["kind"]]
+            add_card(self.history, summary, kind + extra, value=row["id"])
             if row["id"] == selected_id:
                 index = i
         self.history.setCurrentRow(index)
@@ -331,7 +358,12 @@ class FamilySharePanel(QDialog):
             self.scroll_timer.start(0)
 
     def _select(self, item):
-        self.selected_id = item.data(Qt.UserRole) if item else None
+        next_id = item.data(Qt.UserRole) if item else None
+        if next_id != self.selected_id:
+            self.show_error("")
+            if self.controller.player.current:
+                self.controller.player.stop()
+        self.selected_id = next_id
         if self.help_item and self.selected_id != self.help_share_id:
             self.set_help(None)
         if item:
@@ -367,7 +399,8 @@ class FamilySharePanel(QDialog):
         self.model_status.setToolTip(f"用 {agent.model} 回复当前对话和公开作品片段。" if agent
                                     else "连接 DeepSeek 或 OpenAI 后，她可以根据对话接话。")
 
-    def show_message(self, row, *, reading=False, root_reply="", waiting=(), turns=(), tasks=()):
+    def show_message(self, row, *, reading=False, root_reply="", waiting=(), turns=(), tasks=(), voices=None):
+        voices = voices or {}
         bar = self.scroll.verticalScrollBar()
         row_id = row["id"] if row else None
         follow_latest = row_id != self.displayed_id or bar.maximum() - bar.value() <= 8
@@ -387,6 +420,7 @@ class FamilySharePanel(QDialog):
         elif row:
             message = row["text"]
         self.message.setText(message)
+        self.sent.setVisible(bool(message))
         missing_opening = bool(row and row["kind"] == "text" and not (root_reply or row["reply"]) and 0 not in waiting)
         if reading:
             reply = "我在读你发的链接…"
@@ -397,12 +431,13 @@ class FamilySharePanel(QDialog):
         else:
             reply = root_reply or (row["reply"] if row else "")
         self.reply.setText(reply)
-        self.reply.setVisible(bool(reply))
-        evidence = row["evidence"] if row else ""
+        self.received.set_voice(self.controller, (row_id, 0), voices.get(0))
+        discovery = bool(row and not row["text"])
+        evidence = row["reply"] if discovery else row["evidence"] if row else ""
         show_caption = bool(evidence and evidence not in reply)
         if show_caption:
             time_label = f" · {timestamp_text(row['evidence_ms'])}" if row["evidence_ms"] is not None else ""
-            self.caption.setText(f"字幕{time_label}　{evidence}")
+            self.caption.setText(evidence if discovery else f"字幕{time_label}　{evidence}")
         self.caption.setVisible(show_caption)
         self.open_source.setVisible(bool(row and row["url"]))
         self.retry.setVisible(bool(row and row["url"] and not reading and not row["evidence"]
@@ -416,7 +451,7 @@ class FamilySharePanel(QDialog):
         frame_ms = row["frame_ms"] if row else None
         self.frame.setToolTip(f"视频画面 · {timestamp_text(frame_ms)}" if frame_ms is not None else "")
         self.received.setVisible(bool(reply or show_caption or not image.isNull()))
-        self.keep.setVisible(row is not None)
+        self.keep.setVisible(bool(row and row["text"]))
         self.keep.blockSignals(True)
         self.keep.setChecked(bool(row and row["use_for_exploration"]))
         self.keep.blockSignals(False)
@@ -435,6 +470,9 @@ class FamilySharePanel(QDialog):
                 old.hide()
                 old.deleteLater()
             self.displayed_turns = display
+        for index, turn in enumerate(turns):
+            key = row_id, turn["position"]
+            self.turn_layout.itemAt(index * 2 + 1).widget().set_voice(self.controller, key, voices.get(key[1]))
         self.retry_reply.setVisible(missing_opening or any(not turn["reply"] and turn["position"] not in waiting
                                                          for turn in turns))
         self.show_capabilities(tasks)
@@ -483,6 +521,10 @@ class FamilySharePanel(QDialog):
             action.setVisible(state in {"install", "permission", "connection", "unsupported", "paused", "failed"})
             help_button.setVisible(state not in {"queued", "running", "done"})
 
+    def hideEvent(self, event):
+        self.controller.player.stop()
+        super().hideEvent(event)
+
     def _scroll_to_latest(self):
         self.follow_latest = True
         bar = self.scroll.verticalScrollBar()
@@ -529,6 +571,14 @@ class FamilyShareController(QObject):
         self.help_details = help_details
         self.use_help = use_help
         self.chat = FamilyChatClient(self)
+        self.player = VoicePlayer(self)
+        self.player.error.connect(self._voice_error)
+        self.voice_settings = None
+        self.voice = VoiceMessages(self)
+        self.voice.completed.connect(self._voice_ready)
+        self.voice.changed.connect(self._refresh)
+        if capabilities:
+            capabilities.voice_available = lambda: self.voice.available
         self.reply_queue = deque()
         self.replying = None
         self.pending = deque()
@@ -545,6 +595,84 @@ class FamilyShareController(QObject):
     def open_settings(self):
         self._open_agent_settings()
         self._refresh()
+
+    def open_voice(self):
+        if self.voice_settings is None:
+            self.voice_settings = VoiceSettings(self)
+        self.voice_settings.show()
+        self.voice_settings.raise_()
+
+    def _voice_error(self, message):
+        if self.voice_settings and self.voice_settings.isVisible():
+            self.voice_settings.status.setText(message)
+        elif self.is_open():
+            self.panel.show_error(message)
+        elif self.is_active():
+            self.window.say("暂时播放不了，语音保存在聊天里啦。", "whale")
+
+    def play_voice(self, ticket):
+        try:
+            if self.memory and ticket:
+                if self.panel:
+                    self.panel.show_error("")
+                self.player.toggle(ticket, self.memory.audio(ticket))
+        except sqlite3.Error:
+            self._voice_error(SHARE_ERROR)
+
+    def _voice_ready(self, ticket, text, data):
+        if self.memory is None:
+            return
+        try:
+            ms = duration(data)
+            if ms and self.memory.attach_voice(ticket, text, ms, data):
+                if self.capabilities:
+                    self.capabilities.voice_sent()
+                    self.refresh_capabilities()
+            elif not ms and self.is_open() and self.panel.selected_id == ticket[0]:
+                self.panel.show_error("这句语音没合成好，先发文字啦。")
+            if self.panel and self.panel.selected_id == ticket[0]:
+                self.show_message(ticket[0])
+        except sqlite3.Error:
+            self._voice_error(SHARE_ERROR)
+
+    def offer_discovery(self, text, *, familiar, excited):
+        """Attach an invitation only to discoveries the user has already accepted."""
+        if not (familiar or excited) or not self.voice.can_offer(self._desktop_activity()):
+            return None
+        line = "我有个小发现，想讲给你听！" if familiar else "我发现了一个好玩的，快来看！"
+        data = self.voice.clip(PRESETS[line])
+        if not data:
+            return None
+        ticket = self.memory.save_discovery_voice(text, line, duration(data), data)
+        self.voice.note_sent()
+        if self.capabilities:
+            self.capabilities.voice_sent()
+            self.refresh_capabilities()
+        self._refresh()
+        return lambda: self.play_voice(ticket)
+
+    def _direct_voice(self, ticket, latest):
+        if not self.voice.enabled:
+            self.memory.finish_turn(*ticket, "语音关着呢，打开聊天上方的「语音」就能让我发啦。")
+            return True
+        if not self.voice.installed:
+            return False
+        quoted = re.search(r'[「“"](.+?)[」”"]|[：:]\s*(.+)$|(?:用语音|语音[，, ]*)说(?!说|一下)(.+)$', latest)
+        if quoted:
+            line = (quoted[1] or quoted[2] or quoted[3]).strip(' 「」“”"')
+            if not self.voice.dynamic and not preset(line):
+                self.memory.finish_turn(*ticket, "这句还需要本地合成，在聊天上方的「语音」里可以安装。")
+                return True
+        elif re.search(r"回答|回复|说说|讲讲|告诉|介绍|聊聊|用语音说", latest):
+            return False
+        else:
+            line = ARRIVAL
+        if not line:
+            return False
+        self.memory.finish_turn(*ticket, line)
+        if not self.voice.send(ticket, line):
+            self.panel.show_error("这次没能发出语音，先保留文字。请使用不超过 64 字的中文短句。")
+        return True
 
     def open(self, *, share_id=None, help_item=None, title=""):
         if not self.is_active():
@@ -624,8 +752,10 @@ class FamilyShareController(QObject):
                 if self._record_reminder(row, turns[-1]["position"], recovering=True):
                     tasks = self.capabilities.for_conversation(share_id)
                     QTimer.singleShot(0, self, self.refresh_capabilities)
+            voices = self.memory.voice_lengths(share_id)
+            voices.update({key[1]: 0 for key, _ in self.voice.queue if key[0] == share_id})
             self.panel.show_message(row, reading=self._is_reading(share_id), waiting=waiting,
-                                    root_reply=self.memory.root_reply(share_id), turns=turns, tasks=tasks)
+                                    root_reply=self.memory.root_reply(share_id), turns=turns, tasks=tasks, voices=voices)
         except sqlite3.Error:
             self.panel.show_error(SHARE_ERROR)
 
@@ -700,6 +830,9 @@ class FamilyShareController(QObject):
                     continue
                 root_message = row["text"] if row["kind"] == "text" else row["note"]
                 latest = turns[-1]["text"] if position else root_message or "（分享了这个作品）"
+                requested = explicit_task(latest) == VOICE_MESSAGE and not TEXT_ONLY.search(latest)
+                if requested and self._direct_voice(ticket, latest):
+                    continue
                 help_item = self.memory.help_for_turn(share_id, position) if position else None
                 if help_item:
                     self._reply_to_help(ticket, row, latest, turns[:-1], help_item)
@@ -716,7 +849,7 @@ class FamilyShareController(QObject):
                         self.refresh_capabilities()
                         continue
                 if self.capabilities and self.capabilities.record(row, position, latest):
-                    reply = ("我也想让你听听我的声音呢。这件事我先放进能力清单。"
+                    reply = ("在聊天上方的「语音」里导入鲸鲸音色包，就能听见我啦！"
                              if explicit_task(latest) == VOICE_MESSAGE else "好呀，我看看手边有什么能帮上忙。")
                     self.memory.finish_turn(share_id, position, reply)
                     self.refresh_capabilities()
@@ -750,8 +883,12 @@ class FamilyShareController(QObject):
                     else:
                         fallback = fallback or experience_reply
                 if not secret:
+                    if requested and self.voice.available and not fallback:
+                        fallback = "这个问题我还得想想，先在聊天上方连上回复模型吧。"
                     if fallback:
                         self.memory.finish_turn(share_id, position, fallback)
+                        if self.voice.can_offer(self._desktop_activity(), latest) and preset(fallback):
+                            self.voice.send(ticket, fallback)
                     continue
                 opening = (self.memory.root_reply(share_id) or row["reply"]) if position else ""
                 history = turns[:-1]
@@ -800,8 +937,14 @@ class FamilyShareController(QObject):
             context["recent_capability_tasks"] = tasks
         if help_context:
             context["capability_help"] = help_context
+        requested = explicit_task(latest) == VOICE_MESSAGE and not TEXT_ONLY.search(latest)
+        if not help_context and (self.voice.available and requested
+                                 or self.voice.can_offer(self._desktop_activity(), latest)):
+            context["voice"] = self.voice.options(requested)
+        if not row["text"] and row["reply"]:
+            context["shared_by_dafeiyu"] = LINK.sub(" ", row["reply"])[:260]
 
-        def finished(output, retry_without_frame, need):
+        def finished(output, retry_without_frame, need, wants_voice):
             if self.memory is None or self.replying != ticket:
                 return
             if retry_without_frame and frame:
@@ -813,6 +956,10 @@ class FamilyShareController(QObject):
             try:
                 if reply := output or fallback:
                     self.memory.finish_turn(*ticket, reply)
+                    if (output and "voice" in context and self.is_active()
+                            and (requested or wants_voice and self.voice.can_offer(self._desktop_activity(), latest))):
+                        if not self.voice.send(ticket, reply) and requested:
+                            self.panel.show_error("这句暂时只能用文字回复。新句子需要在「语音」里安装本地合成。")
                 if (need and self.capabilities and not help_context and not CAPABILITY_REMINDER.fullmatch(latest.strip())
                         and self.capabilities.record(row, ticket[1], latest, need)):
                     self.refresh_capabilities()
@@ -878,6 +1025,10 @@ class FamilyShareController(QObject):
         self._refresh()
 
     def shutdown(self):
+        self.voice.stop()
+        self.player.stop()
+        if self.voice_settings:
+            self.voice_settings.shutdown()
         self.chat.shutdown()
         self.replying = None
         self.reply_queue.clear()

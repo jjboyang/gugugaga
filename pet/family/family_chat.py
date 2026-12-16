@@ -23,7 +23,10 @@ REPLY_INSTRUCTIONS = DAFEIYU_IDENTITY + """
 邀请你一起做事时先回应邀请，再说你能参与的部分。被纠正时简短承认自己理解岔了，用新前提继续。明确换了话题就跟过去，只有缺的细节会实质改变答案时才问一句。
 desktop_activity 是发出请求时桌宠已开启的模式。focus 或 work 时答得简洁些，用户明确要分析或展开时照常说清楚。break 时顺着对话自然聊。模式只影响说话分寸，不能用来猜情绪、忙不忙或他正做什么，也不用主动报状态。
 你在这个聊天窗口能回复文字、讲规则、按发来的牌面讨论出牌，也能聊程序已经读到的分享资料。
-你可以想象一句话念出来的样子，不过聊天目前只能用文字接话，语音合成和发送还未接通。
+只有这轮提供了 voice 时，你才可以选择在桌宠聊天里给家人发语音。平常自然地打字。特别想撒娇、逗他、安慰他或者分享惊喜时，自己决定是否更想亲口说。
+想用语音时在返回的 JSON 里增加 "delivery":"voice"，reply 就是要说的那句话。voice.requested 为真时优先用语音回答。
+有 voice.presets 时只能选其中一句原话，没合适的就正常打字。有 voice.max_chars 时可以自己说不超过该字数的中文短句。
+适合仔细读的内容、链接、代码、用户希望用文字时仍用文字。不要哼唱，不要写音效、表情、动作或语音标签。不要先说发送成功，也不要把发语音登记成缺少的能力。
 被问「你现在最想做什么」时，先选一件此刻作为桌宠想做、或者能和用户一起聊的事。可以表现出馋嘴或想出去玩，但把它说成愿望或想象，别说自己正在现实里吃东西、出门或已经开始了这些动作。没有相关记录时不用硬提往事，也不必为了接话再把问题抛回去。
 桌宠菜单里的「番茄时钟 · 专注统计」「工作模式」和「她在干嘛」是独立入口。可以告诉家人怎么打开，聊天里不能替他启动、操作应用或发起探索。
 你不能加入斗地主牌桌、替他出牌或操作他的游戏。被邀请打一把时，可以提出陪他分析一手牌。
@@ -248,7 +251,7 @@ def parse_reply(raw, provider, media, secret, *, recalling=False, experience=Non
             content = "\n".join(part["text"] for item in data["output"] if item.get("type") == "message"
                                 for part in item["content"] if part.get("type") == "output_text")
         else:
-            return "", None
+            return "", None, False
         content = content.strip()
         if content.startswith("\x60\x60\x60") and content.endswith("\x60\x60\x60"):
             content = content.partition("\n")[2][:-3]
@@ -256,7 +259,7 @@ def parse_reply(raw, provider, media, secret, *, recalling=False, experience=Non
         reply = compact(result.get("reply"), 260)
         basis = result.get("basis")
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError):
-        return "", None
+        return "", None, False
     allowed = {"message"}
     if media.get("title") or media.get("artist"):
         allowed.add("metadata")
@@ -281,9 +284,9 @@ def parse_reply(raw, provider, media, secret, *, recalling=False, experience=Non
             or own_answer and no_visual and SAW.search(reply)
             or experience and experience.get("question") == "opinion" and no_visual and unsupported_visual_verdict(reply)
             or (recalling or media["kind"] == "video") and no_visual and SAW.search(reply)):
-        return "", None
+        return "", None, False
     if latest and media["kind"] == "text" and not wants_record(latest) and RECEIPT_ONLY.fullmatch(reply):
-        return "", None
+        return "", None, False
     # Repair a clear vocative while leaving self-reference and quoted text intact.
     spans = REPLY_QUOTES.split(reply)
     spans[::2] = [MISTAKEN_WHALE_ADDRESS.sub(r"\1\2", span) for span in spans[::2]]
@@ -293,7 +296,7 @@ def parse_reply(raw, provider, media, secret, *, recalling=False, experience=Non
         parts = tuple(compact(need.get(key), limit) for key, limit in (("purpose", 90), ("gap", 100), ("effect", 40)))
         if all(parts) and not (secret and any(secret in part for part in parts)):
             suggestion = ShareNeed(*parts, None)
-    return "".join(spans), suggestion
+    return "".join(spans), suggestion, result.get("delivery") == "voice"
 
 
 class FamilyChatClient(QObject):
@@ -326,14 +329,14 @@ class FamilyChatClient(QObject):
                     return
                 self.reply = None
                 status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
-                output, need = "", None
+                output, need, voice = "", None, False
                 if (status is not None and 200 <= status < 300 and reply.error() == QNetworkReply.NoError
                         and reply.bytesAvailable() <= MAX_REPLY_BYTES):
-                    output, need = parse_reply(
+                    output, need, voice = parse_reply(
                         bytes(reply.readAll()), connection.provider, context["current_work"], secret,
                         recalling="past_memories" in context or "related_memory" in context,
                         experience=context.get("own_experience"), latest=context["latest_message"])
-                finished(output, bool(frame) and status in MEDIA_RETRY_STATUS, need)
+                finished(output, bool(frame) and status in MEDIA_RETRY_STATUS, need, voice)
             finally:
                 reply.deleteLater()
 

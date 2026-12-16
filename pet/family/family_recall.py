@@ -184,6 +184,8 @@ class FamilyRecall:
         self._index_share(row)
 
     def _index_share(self, row):
+        if not row["text"]:
+            return
         message = row["text"] if row["kind"] == "text" else row["note"]
         self._index(row["id"], 0, message, row["title"], row["artist"], row["evidence"])
 

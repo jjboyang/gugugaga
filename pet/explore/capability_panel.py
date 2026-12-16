@@ -31,7 +31,7 @@ def capability_details(origin, row):
         "unsupported": "可以先和她聊一个能试的办法，等工具就绪后再继续。",
     }[state]
     if row["effect"] == VOICE_MESSAGE:
-        next_step = "可以先聊希望她怎么说话、用哪句试音。等语音工具接入后，她才能合成和试听。"
+        next_step = "打开「跟她聊聊 → 语音」，导入鲸鲸音色包后，发一句「给我发条语音」试试。"
     elif origin == "exploration" and state == "unsupported" and row["effect"] in available_results():
         next_step = "可以告诉她原视频该从哪里截，例如 00:12。"
     return {"purpose": row["purpose"], "status": status, "blocker": row["gap"], "next_step": next_step}
