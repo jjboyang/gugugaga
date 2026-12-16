@@ -150,6 +150,8 @@ def _media_address(value, extractor, *, captions=False):
             domains += ("hdslb.com", "bilibili.com", "biliapi.net")
         if host.startswith("upos-") and within_website(host, "akamaized.net"):
             return parts
+    elif extractor == "qqmusic":
+        domains = ("stream.qqmusic.qq.com", "ws.stream.qqmusic.qq.com")
     else:
         domains = ("googlevideo.com",)
         if captions:
@@ -161,7 +163,7 @@ def _streams(info, extractor):
     media = [
         fmt for fmt in info.get("formats", [])
         if isinstance(fmt, dict) and not fmt.get("has_drm") and fmt.get("protocol") == "https"
-        and fmt.get("ext") in {"mp4", "m4a", "webm"}
+        and fmt.get("ext") in {"mp4", "m4a", "webm", "mp3", "flac"}
         and _media_address(fmt.get("url"), extractor)
     ]
     videos = [fmt for fmt in media if fmt.get("vcodec") not in {None, "none"}
@@ -256,7 +258,7 @@ def _input(ffmpeg, url, referer, start, *, remote):
     command = [ffmpeg, "-nostdin", "-loglevel", "error", "-y"]
     if remote:
         command += [
-            "-protocol_whitelist", "https,tls,tcp", "-format_whitelist", "mov,matroska,webm",
+            "-protocol_whitelist", "https,tls,tcp", "-format_whitelist", "mov,matroska,webm,mp3,flac",
             "-tls_verify", "1", "-max_redirects", "0", "-rw_timeout", "6000000",
             "-referer", referer, "-user_agent", MEDIA_USER_AGENT,
         ]
@@ -338,6 +340,23 @@ def collect_video(source, cancelled, *, timestamp_ms=None, include_audio=True):
     if not (material.frames or material.captions or material.audio):
         material.status = "这次没读到可公开播放的视频片段。"
     return material
+
+
+def read_music_sample(page, cancelled, timestamp_ms):
+    """Read one short window of the public stream exposed by the QQ Music extractor."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or importlib.util.find_spec("yt_dlp") is None:
+        return None
+    deadline = monotonic() + 27
+    info = _metadata("qqmusic", page, cancelled, deadline)
+    _, stream = _streams(info, "qqmusic")
+    duration = info.get("duration")
+    windows = _windows(duration, 0 if timestamp_ms is None else timestamp_ms)
+    if not stream or not windows:
+        return None
+    start, length = windows[0]
+    with TemporaryDirectory(prefix="dafeiyu-music-") as folder:
+        return _audio(ffmpeg, stream["url"], page, start, min(length, SAMPLE_SECONDS), Path(folder), cancelled, deadline)
 
 
 def read_motion_frames(source, cancelled):

@@ -2,10 +2,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from time import time
+from typing import TYPE_CHECKING
 
 from pet.explore.exploration_growth import goal_key
 from pet.family.family_recall import FamilyRecall
+
+if TYPE_CHECKING:
+    from pet.explore.exploration_video import AudioSample
 
 
 @dataclass(frozen=True)
@@ -30,6 +35,12 @@ class ShareReading:
     evidence_ms: int | None = None
     jpeg: bytes | None = None
     frame_ms: int | None = None
+    audio_summary: str = ""
+    audio_start_ms: int | None = None
+    audio_end_ms: int | None = None
+    transcript: str = ""
+    speech_sample: AudioSample | None = None
+    extra_frames: tuple[tuple[int, bytes], ...] = ()
 
 
 class FamilyShares:
@@ -80,11 +91,35 @@ class FamilyShares:
         """)
         if not any(column["name"] == "created" for column in db.execute("PRAGMA table_info(family_chat_turns)")):
             db.execute("ALTER TABLE family_chat_turns ADD COLUMN created REAL")
+        db.execute("""CREATE TABLE IF NOT EXISTS family_share_audio (
+            share_id INTEGER PRIMARY KEY REFERENCES family_shares(id),
+            summary TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+            transcript TEXT NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS family_share_context (
+            share_id INTEGER PRIMARY KEY REFERENCES family_shares(id), messages TEXT NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS family_share_frames (
+            share_id INTEGER NOT NULL REFERENCES family_shares(id), time_ms INTEGER NOT NULL, jpeg BLOB NOT NULL,
+            PRIMARY KEY(share_id, time_ms)
+        )""")
         self.recall = FamilyRecall(db)
 
-    def save(self, message, use_for_exploration, now):
+    def save(self, message, use_for_exploration, now, *, context=()):
         with self.db:
-            return self._insert(message, use_for_exploration, now)
+            share_id = self._insert(message, use_for_exploration, now)
+            if context:
+                self.db.execute("INSERT INTO family_share_context VALUES (?,?)",
+                                (share_id, json.dumps(context, ensure_ascii=False)))
+            return share_id
+
+    def share_context(self, share_id):
+        row = self.db.execute("SELECT messages FROM family_share_context WHERE share_id=?", (share_id,)).fetchone()
+        return json.loads(row["messages"]) if row else []
+
+    def extra_frames(self, share_id):
+        return self.db.execute("SELECT time_ms, jpeg FROM family_share_frames WHERE share_id=? ORDER BY time_ms",
+                               (share_id,)).fetchall()
 
     def _insert(self, message, use_for_exploration, now):
         reply = "" if message.kind == "text" else "链接收下啦。"
@@ -118,7 +153,9 @@ class FamilyShares:
         """, (include_id,)).fetchall()
 
     def get(self, share_id):
-        return self.db.execute("SELECT * FROM family_shares WHERE id=?", (share_id,)).fetchone()
+        return self.db.execute("""SELECT s.*, a.summary AS audio_summary, a.start_ms AS audio_start_ms,
+            a.end_ms AS audio_end_ms, a.transcript AS audio_transcript FROM family_shares s
+            LEFT JOIN family_share_audio a ON a.share_id=s.id WHERE s.id=?""", (share_id,)).fetchone()
 
     def append_turn(self, share_id, text, help_item=None):
         with self.db:
@@ -218,6 +255,14 @@ class FamilyShares:
             """, (reading.reply, reading.title, reading.artist, reading.url, reading.evidence,
                   reading.evidence_ms, reading.jpeg, reading.frame_ms, share_id, revision)).rowcount
             if updated:
+                if reading.jpeg:
+                    self.db.execute("DELETE FROM family_share_frames WHERE share_id=?", (share_id,))
+                    self.db.executemany("INSERT OR IGNORE INTO family_share_frames VALUES (?,?,?)",
+                                        ((share_id, ms, jpeg) for ms, jpeg in reading.extra_frames))
+                if reading.audio_summary and reading.audio_start_ms is not None and reading.audio_end_ms is not None:
+                    self.db.execute("""INSERT OR REPLACE INTO family_share_audio VALUES (?,?,?,?,?)""",
+                                    (share_id, reading.audio_summary, reading.audio_start_ms,
+                                     reading.audio_end_ms, reading.transcript))
                 self.recall.index_share(share_id, replace=True)
 
     def set_use(self, share_id, enabled):

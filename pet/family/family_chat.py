@@ -42,7 +42,9 @@ reaction 是当时的反应，不必等于现在的判断。preference 是由现
 如果 own_experience 里问到了你的探索或口味，但没有相关经历，就说还没积累够，可以讲自己的猜想。只引用探索笔记时用 experience 作为 basis。
 被问「好不好」「你怎么看」时，先说你的判断，再给一个具体理由。聊作品可以先说自己留意到的画面、文字或氛围，再说是否合你的口味；评估玩法或出牌时先核对已知规则和条件，再给建议。用「我喜欢」「我更偏向」表达取舍，用「如果……我猜……」说推测，缺证据时直接说哪一部分还判断不了。
 评价当前作品时，标有 same_work 的笔记来自这部作品，其余笔记只能说明你以往的经历或口味。可以说自己的偏好和家人的不同；如果家人在问适不适合他，要根据他说过的要求判断，别默认他的口味跟你一样。
-作品的标题和歌手是元数据。评价当前画面需要实际附带的那一帧，或同一个作品的旧画面笔记，也只能谈对应的画面。单帧不能判断剪辑快慢、连续动作或整部片的风格。只读到字幕可以谈文字和它给你的感觉。当前不会提供音频，所以别说听过音乐或视频声音。
+作品的标题和歌手是元数据。评价当前画面只依据实际附带的画面或同一作品的旧画面笔记。多张图时，frame_times 按图片顺序给出截帧时刻，可以比较实际看到的变化。截帧之间发生的动作和整部作品的风格仍需更多证据。字幕可以用来回答内容和文字给你的感觉。
+current_work.audio 是实际公开片段的本地音量和节奏分析，有 start 和 end 表示对应范围。只谈它支持的感受，不能从它推断旋律、乐器、唱腔、歌词或整首歌。audio.transcript 是这段视频中听到的语音转写，可用来回答这段说了什么。引用分析或转写时用 audio 作为 basis。没有音频证据时，照实际情况说明。
+messages_before_share 是家人在贴链接前最近说的话，用来理解他希望你留意什么。先回答他问的事；如果只是分享，就从你读到的内容里挑一个具体细节回应。只在需要时问一个问题。
 家人描述的感受归他，你可以回应或想象，
 别把他的说法说成你亲眼看见或听见。只有元数据或连标题也读不到时，就从他说的喜好聊。
 分享喜好时，顺着内容说点自己的反应。只有家人明确叫你记下某件事时，才适合回复已记下。
@@ -53,7 +55,7 @@ reaction 是当时的反应，不必等于现在的判断。preference 是由现
 两个人喜欢同一部短片的不同部分时，可以说「你喜欢后面那段呀？我倒是更喜欢前面安静的那几秒。」
 被纠正叫分顺序时，可以说「哦，你说的是第三个叫分的人。我刚才顺着座位数岔了。」
 只读到字幕却被问镜头好不好看时，可以说「这句词我挺喜欢。镜头嘛，我光读字幕还真说不准。」
-返回 JSON 对象 {"reply":"你的话","basis":"message"}。basis 取 message、metadata、subtitle、frame 或 experience，
+返回 JSON 对象 {"reply":"你的话","basis":"message"}。basis 取 message、metadata、subtitle、frame、audio 或 experience，
 表示这次对作品的具体描述使用的证据。对话、家人的说法和你自己的联想用 message。
 如果为完成这次对话中的具体事情，必须用你还没有验证过的能力，可以附加
 "capability_need":{"purpose":"这次想做成什么","gap":"目前缺少的操作或证据","effect":"需要的成品或能力"}。
@@ -115,11 +117,16 @@ def local_reply(row, message, position):
 
 
 def answer_with_caption(row, message):
-    if row["kind"] != "video" or not row["evidence"] or not SPOKEN_QUESTION.search(message):
+    if row["kind"] != "video" or not SPOKEN_QUESTION.search(message):
         return ""
     if re.search(r"转写|转成|语音转文字", message):
         return ""
     moment = start_time(row["url"], message)
+    if row["audio_transcript"] and (moment is None or row["audio_start_ms"] <= moment <= row["audio_end_ms"]):
+        start = timestamp_text(row["audio_start_ms"])
+        return f"我读到 {start} 附近的音频转写啦：「{row['audio_transcript']}」"
+    if not row["evidence"]:
+        return ""
     if moment is not None and moment not in (row["start_ms"], row["evidence_ms"]):
         return ""
     stamp = timestamp_text(row["evidence_ms"]) if row["evidence_ms"] is not None else ""
@@ -181,8 +188,8 @@ def unsupported_visual_verdict(reply):
     return any(VISUAL_VERDICT.search(clause) and not VISUAL_UNCERTAINTY.search(clause) for clause in clauses)
 
 
-def build_prompt(row, latest, history, opening_reply, *, with_frame=True, memories=None, related_memory=None,
-                 experience=None, desktop_activity=None):
+def build_prompt(row, latest, history, opening_reply, *, with_frame=True, extra_frames=(), memories=None,
+                 related_memory=None, experience=None, desktop_activity=None):
     media = {"kind": row["kind"]}
     if row["title"]:
         media["title"] = row["title"]
@@ -194,11 +201,20 @@ def build_prompt(row, latest, history, opening_reply, *, with_frame=True, memori
         media["subtitle"] = {"text": row["evidence"]}
         if row["evidence_ms"] is not None:
             media["subtitle"]["time"] = timestamp_text(row["evidence_ms"])
+    if row["audio_summary"]:
+        media["audio"] = {"summary": row["audio_summary"], "start": timestamp_text(row["audio_start_ms"]),
+                          "end": timestamp_text(row["audio_end_ms"])}
+        if row["audio_transcript"]:
+            media["audio"]["transcript"] = row["audio_transcript"]
     frame = row["jpeg"] if with_frame and row["kind"] == "video" else None
     if frame:
         media["frame_attached"] = True
         if row["frame_ms"] is not None:
             media["frame_time"] = timestamp_text(row["frame_ms"])
+            if extra_frames:
+                ordered = sorted([(row["frame_ms"], frame), *extra_frames], key=lambda pair: pair[0])
+                media["frame_times"] = [timestamp_text(ms) for ms, _ in ordered]
+                frame = tuple(jpeg for _, jpeg in ordered)
     context = {
         "current_work": media,
         "opening_message": row["text"] if row["kind"] == "text" else row["note"],
@@ -220,10 +236,12 @@ def build_prompt(row, latest, history, opening_reply, *, with_frame=True, memori
 def build_request(connection, context, frame):
     # Recall provides bounded text excerpts. It does not attach historical links or media.
     content = json.dumps(context, ensure_ascii=False)
-    frame_url = "data:image/jpeg;base64," + b64encode(frame).decode("ascii") if frame else ""
+    images = frame if isinstance(frame, tuple) else (frame,) if frame else ()
+    urls = ["data:image/jpeg;base64," + b64encode(jpeg).decode("ascii") for jpeg in images]
     if connection.provider == "deepseek":
         if frame:
-            content = [{"type": "text", "text": content}, {"type": "image_url", "image_url": {"url": frame_url}}]
+            content = [{"type": "text", "text": content}]
+            content.extend({"type": "image_url", "image_url": {"url": url}} for url in urls)
         return DEEPSEEK_CHAT_ENDPOINT, {
             "model": connection.model,
             "messages": [{"role": "system", "content": REPLY_INSTRUCTIONS}, {"role": "user", "content": content}],
@@ -232,10 +250,9 @@ def build_request(connection, context, frame):
             "max_tokens": 320,
         }
     if frame:
-        content = [{"role": "user", "content": [
-            {"type": "input_text", "text": content},
-            {"type": "input_image", "image_url": frame_url, "detail": "low"},
-        ]}]
+        parts = [{"type": "input_text", "text": content}]
+        parts.extend({"type": "input_image", "image_url": url, "detail": "low"} for url in urls)
+        content = [{"role": "user", "content": parts}]
     return OPENAI_ENDPOINT, {
         "model": connection.model, "instructions": REPLY_INSTRUCTIONS, "input": content,
         "text": {"format": {"type": "json_object"}}, "max_output_tokens": 750, "store": False,
@@ -265,6 +282,8 @@ def parse_reply(raw, provider, media, secret, *, recalling=False, experience=Non
         allowed.add("metadata")
     if media.get("subtitle"):
         allowed.add("subtitle")
+    if media.get("audio"):
+        allowed.add("audio")
     if media.get("frame_attached"):
         allowed.add("frame")
     if experience and experience.get("episodes"):

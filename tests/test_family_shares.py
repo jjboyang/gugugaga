@@ -36,6 +36,7 @@ from pet.explore.exploration_video import AudioSample, TimedText, VideoMaterial,
 from pet.family.family_recall import recall_query, related_query
 from pet.family.family_share_memory import ShareReading, SharedMessage
 from pet.family.family_shares import parse_shared_message, public_landing, read_shared_media, read_track
+from pet.family.shared_audio import describe_audio
 from pet.family.voice import ARRIVAL, duration
 from pet.focus.pomodoro import PomodoroTimer
 from pet.window import PetWindow
@@ -71,9 +72,30 @@ class FamilyShareMediaTests(unittest.TestCase):
         with patch("pet.family.family_shares.public_landing", return_value=(url, b"")), \
                 patch("pet.family.family_shares.collect_video", return_value=material) as collect:
             result = read_shared_media(vars(short), cancelled)
-        collect.assert_called_once_with(("BiliBili", url), cancelled, timestamp_ms=83_000, include_audio=False)
+        collect.assert_called_once_with(("BiliBili", url), cancelled, timestamp_ms=83_000, include_audio=True)
         self.assertEqual((result.title, result.evidence_ms), ("海边的一天", 73_000))
         self.assertIn("海鸥一直迎着风", result.reply)
+
+    def test_music_reader_samples_the_public_track_and_describes_its_real_audio(self):
+        track = "https://y.qq.com/n/ryqq/songDetail/001Sample"
+        landing = "https://c.y.qq.com/share"
+        row = vars(parse_shared_message("分享鲸鲸的歌曲《海边》 " + landing))
+        cancelled = Event()
+        pcm = b"\x00\x21" * 1600 + b"\x00\x00" * 6400
+        output = io.BytesIO()
+        with wave.open(output, "wb") as stream:
+            stream.setparams((1, 2, 16000, 0, "NONE", ""))
+            stream.writeframes(pcm * 20)
+        sample = AudioSample(0, 10_000, output.getvalue())
+        self.assertIn("120 拍", describe_audio(sample))
+        html = f'<meta property="og:url" content="{track}?from=share">'.encode()
+        with patch("pet.family.family_shares.public_landing", return_value=(landing, html)), \
+                patch("pet.family.family_shares.read_music_sample", return_value=sample) as read:
+            result = read_shared_media(row, cancelled)
+        read.assert_called_once_with(track, cancelled, None)
+        self.assertEqual((result.url, result.title, result.audio_end_ms), (track, "海边", 10_000))
+        self.assertIn("120 拍", result.audio_summary)
+        self.assertIsNone(result.speech_sample)
 
     def test_music_reads_copied_track_names_and_public_recording_metadata(self):
         original = parse_shared_message("分享陈奕迅的单曲《十年》 https://c.y.qq.com/share 我喜欢1:30")
@@ -791,6 +813,76 @@ class FamilyShareAppTests(unittest.TestCase):
         self.assertEqual((row["title"], row["artist"], panel.reply.text()), ("十年", "陈奕迅", "收到啦！"))
         self.assertEqual(controller.memory.topics(), [("十年 陈奕迅", "music", 4)])
 
+    def test_music_link_alone_answers_the_question_before_the_link_after_audio_is_read(self):
+        requests = self.configure_model([
+            (200, {"reply": "好呀，把链接发给我。", "basis": "message"}),
+            (200, {"reply": "这段节奏比较规律，我觉得挺适合散步时听。", "basis": "audio"}),
+        ])
+        self.window.family_share_requested.emit()
+        panel = self.send("帮我听一下这首 00:12 的节奏适不适合散步")
+        self.wait_for_reply()
+        reading = ShareReading("读到一小段。", "猫与过敏", "蘑菇帝国",
+                               audio_summary="检测到约每分钟 110 拍的重复节奏。",
+                               audio_start_ms=0, audio_end_ms=18_000)
+        with patch("pet.family.family_share_panel.read_shared_media", return_value=reading):
+            self.send("https://y.qq.com/n/ryqq/songDetail/001Sample")
+            self.wait_for_reply()
+        context = json.loads(requests[-1]["messages"][-1]["content"])
+        self.assertEqual(context["messages_before_share"], ["帮我听一下这首 00:12 的节奏适不适合散步"])
+        self.assertEqual(context["current_work"]["requested_time"], "00:12")
+        self.assertEqual(context["current_work"]["audio"]["end"], "00:18")
+        self.assertIn("散步", panel.reply.text())
+        self.assertIn("110 拍", panel.caption.text())
+
+    def test_video_share_waits_for_authorized_transcription_before_replying(self):
+        requests = self.configure_model([
+            (200, {"reply": "先听到一句提醒，可以留意她接下来怎么解释。", "basis": "audio"}),
+            (200, {"reply": "我读到一小段声音的分析。", "basis": "audio"}),
+        ])
+        posted = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                posted.append(self.rfile.read(int(self.headers["Content-Length"])))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write('{"text":"别忘了带伞。"}'.encode())
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        controller = self.exploration.family_share
+        post = controller.transcription_network.post
+
+        def redirect(request, body):
+            self.assertEqual(request.url().toString(), DEEPSEEK_ASR_ENDPOINT)
+            request.setUrl(QUrl(f"http://127.0.0.1:{server.server_port}/asr"))
+            return post(request, body)
+
+        reading = ShareReading("读到音频。", audio_summary="片段音量起伏比较明显。", audio_start_ms=0,
+                               audio_end_ms=8000, speech_sample=AudioSample(0, 8000, b"RIFFtest"))
+        controller.open()
+        with patch("pet.family.family_share_panel.read_shared_media", return_value=reading), \
+                patch.object(controller.transcription_network, "post", side_effect=redirect):
+            settings = self.exploration.diary.settings()
+            self.exploration.save_settings(replace(settings, transcribe_public_video=True))
+            panel = self.send("看完说说你注意到什么 https://youtu.be/yXrYMkGzvh0")
+            self.wait_for_reply()
+            self.assertIn("带伞", panel.caption.text())
+            context = json.loads(requests[0]["messages"][-1]["content"])
+            self.assertEqual(context["current_work"]["audio"]["transcript"], "别忘了带伞。")
+            self.assertIn(b"RIFFtest", posted[0])
+            self.exploration.save_settings(settings)
+            self.send("这个你去看看 https://youtu.be/yXrYMkGzvh0")
+            self.wait_for_reply()
+        self.assertEqual(len(posted), 1)
+        context = json.loads(requests[1]["messages"][-1]["content"])
+        self.assertNotIn("transcript", context["current_work"]["audio"])
+
     def test_followup_corrects_the_reply_and_a_new_work_starts_with_its_own_evidence(self):
         requests = self.configure_model([
             (200, {"reply": "海鸥迎着风站得真稳。", "basis": "subtitle"}),
@@ -840,12 +932,15 @@ class FamilyShareAppTests(unittest.TestCase):
         ], provider="openai")
         self.window.family_share_requested.emit()
         with patch("pet.family.family_share_panel.read_shared_media",
-                   return_value=ShareReading("留了一帧。", "海边", jpeg=b"test-frame", frame_ms=83_000)):
+                   return_value=ShareReading("留了几帧。", "海边", jpeg=b"test-frame", frame_ms=83_000,
+                                             extra_frames=((85_000, b"next-frame"),))):
             panel = self.send("我喜欢这段安静的感觉 https://youtu.be/yXrYMkGzvh0?t=83")
             self.wait_for_reply()
         visual_input = requests[0]["input"][0]["content"]
         self.assertEqual(visual_input[1]["type"], "input_image")
+        self.assertEqual(visual_input[2]["type"], "input_image")
         self.assertEqual(json.loads(visual_input[0]["text"])["current_work"]["frame_time"], "01:23")
+        self.assertEqual(json.loads(visual_input[0]["text"])["current_work"]["frame_times"], ["01:23", "01:25"])
         text_input = json.loads(requests[1]["input"])
         self.assertNotIn("frame_attached", text_input["current_work"])
         self.assertNotIn("tools", requests[1])

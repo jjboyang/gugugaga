@@ -1,6 +1,7 @@
 """Parse an explicit share and read public video or music information."""
 from __future__ import annotations
 
+from dataclasses import replace
 from html.parser import HTMLParser
 from http.client import HTTPException
 import json
@@ -9,13 +10,15 @@ from urllib.parse import parse_qs, quote, urljoin
 
 from pet.explore.exploration import read_url, video_page, within_website
 from pet.explore.exploration_pictures import _PublicHTTPSConnection
-from pet.explore.exploration_video import collect_video, timestamp_text
+from pet.explore.exploration_video import collect_video, read_music_sample, timestamp_text
 from pet.family.family_share_memory import SharedMessage, ShareReading
+from pet.family.shared_audio import describe_audio
 
 
 LINK = re.compile(r"https?://[^\s<>「」『』【】。，“”！、；]+", re.IGNORECASE)
 CLOCK = re.compile(r"(?<![\d:])(\d{1,3}):([0-5]\d)(?::([0-5]\d))?(?![\d:])")
 MUSIC_LINE = re.compile(r"(?:分享\s*)?([^《\r\n]{1,80}?)\s*的(?:单曲|歌曲|音乐)\s*《([^》]{1,120})》")
+QQ_TRACK = re.compile(r"/n/ryqq/songDetail/[A-Za-z0-9]{5,30}/?")
 MAX_MESSAGE = 1200
 MAX_PAGE = 768 * 1024
 MAX_START_MS = 24 * 3600 * 1000
@@ -204,14 +207,20 @@ def public_landing(url, kind, cancelled):
 def read_shared_media(row, cancelled):
     url, body = public_landing(row["url"], row["kind"], cancelled)
     if row["kind"] == "music":
-        return read_track(row, url, body)
+        reading = read_track(row, url, body)
+        track = music_page(url or row["url"], body)
+        if track:
+            sample = read_music_sample(track, cancelled, row["start_ms"])
+            if sample:
+                return with_audio(replace(reading, url=track), sample)
+        return reading
     source = shared_video_page(url) if url else None
     if source is None:
         return ShareReading("视频链接收好啦，这次没读到公开画面或字幕。")
     start = row["start_ms"]
     if start is None:
         start = start_time(url, "")
-    material = collect_video(source, cancelled, timestamp_ms=start, include_audio=False)
+    material = collect_video(source, cancelled, timestamp_ms=start, include_audio=True)
     position = start if start is not None else 0
     caption = min(material.captions, default=None,
                   key=lambda cue: max(cue.start_ms - position, position - cue.end_ms, 0))
@@ -219,14 +228,47 @@ def read_shared_media(row, cancelled):
     if caption:
         excerpt = compact(caption.text, 130)
         reply = f"我读到 {timestamp_text(caption.start_ms)} 的字幕啦：「{excerpt}」"
-        return ShareReading(reply, material.title, url=source[1], evidence=excerpt, evidence_ms=caption.start_ms,
-                            jpeg=frame.jpeg if frame else None, frame_ms=frame.timestamp_ms if frame else None)
-    if frame:
+        reading = ShareReading(reply, material.title, url=source[1], evidence=excerpt, evidence_ms=caption.start_ms,
+                               jpeg=frame.jpeg if frame else None, frame_ms=frame.timestamp_ms if frame else None)
+    elif frame:
         moment = frame.timestamp_ms or 0
-        return ShareReading(f"我翻到 {timestamp_text(moment)} 这一帧啦，留了一张给你。", material.title, url=source[1],
-                            jpeg=frame.jpeg, frame_ms=moment)
-    return ShareReading(material.status or "视频链接收好啦，这次没读到公开画面或字幕。",
-                        material.title, url=source[1])
+        reading = ShareReading(f"我翻到 {timestamp_text(moment)} 这一帧啦，留了一张给你。", material.title, url=source[1],
+                               jpeg=frame.jpeg, frame_ms=moment)
+    else:
+        reading = ShareReading(material.status or "视频链接收好啦，这次没读到公开画面或字幕。",
+                               material.title, url=source[1])
+    if frame and frame.timestamp_ms is not None:
+        nearby = [picture for picture in material.frames if picture.timestamp_ms is not None
+                  and 0 < abs(picture.timestamp_ms - frame.timestamp_ms) <= 12_000]
+        nearby.sort(key=lambda picture: abs(picture.timestamp_ms - frame.timestamp_ms))
+        reading = replace(reading, extra_frames=tuple((picture.timestamp_ms, picture.jpeg) for picture in nearby[:2]))
+    if material.audio:
+        center = start if start is not None else material.audio[0].start_ms
+        sample = min(material.audio, key=lambda audio: max(audio.start_ms - center, center - audio.end_ms, 0))
+        return with_audio(reading, sample, for_speech=not caption)
+    return reading
+
+
+def music_page(url, body):
+    page = TrackPage()
+    page.feed(body.decode("utf-8", errors="replace"))
+    for value in (url, urljoin(url, page.tags.get("og:url", ""))):
+        parts = read_url(value)
+        if (parts and parts.scheme == "https" and parts.port in (None, 443)
+                and parts.hostname == "y.qq.com" and QQ_TRACK.fullmatch(parts.path)):
+            return "https://y.qq.com" + parts.path.rstrip("/")
+    return ""
+
+
+def with_audio(reading, sample, *, for_speech=False):
+    summary = describe_audio(sample)
+    if not summary:
+        return reading
+    reply = reading.reply
+    if not reading.evidence and not reading.jpeg:
+        reply = "我读到一小段公开音频啦。" + summary
+    return replace(reading, reply=reply, audio_summary=summary, audio_start_ms=sample.start_ms,
+                   audio_end_ms=sample.end_ms, speech_sample=sample if for_speech else None)
 
 
 def read_track(row, url, body):
@@ -239,5 +281,5 @@ def read_track(row, url, body):
         reply = f"鲸鲸，{track}我收好啦！"
         if row["start_ms"] is not None:
             reply += f"你提到的 {timestamp_text(row['start_ms'])} 我也记下了。"
-        return ShareReading(reply + "这次读到了曲目信息，留着以后再听。", title, artist, url)
+        return ShareReading(reply + "这次只读到了曲目信息，没拿到可分析的公开音频。", title, artist, url)
     return ShareReading("歌曲链接收好啦。这次没读到曲名，你分享时写的感想还在。", url=url)

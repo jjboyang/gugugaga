@@ -168,6 +168,7 @@ class ExplorationController(QObject):
             capabilities=self.chat_capabilities, refresh_capabilities=self.refresh_chat_capabilities,
             act_on_task=self.act_on_chat_capability, chat_about_task=self.chat_about_capability,
             help_details=self.capability_help_context,
+            transcription_key=self._family_transcription_key,
             use_help=self.apply_capability_help,
         )
 
@@ -557,6 +558,7 @@ class ExplorationController(QObject):
             self._cancel(TRANSCRIPTION_DISABLED)
         if not settings.invite_to_share:
             self._cancel_invitation()
+        self.family_share.check_transcription_access()
         if self.chat_trials and self.is_active():
             self.chat_trials.tick()
         self._automatic_quota_wait = None
@@ -617,6 +619,14 @@ class ExplorationController(QObject):
         agents = self._available_agents() if self.diary else []
         return next((agent for provider in ("deepseek", "openai") for agent in agents
                      if agent.provider == provider), None)
+
+    def _family_transcription_key(self):
+        if not self.diary or not self.diary.growth.transcription_allowed():
+            return None
+        for agent in self._available_agents():
+            if agent.provider == "deepseek" and (key := self._read_key(agent)):
+                return key
+        return None
 
     def start_exploring(self, *, automatic=False):
         if self.outing is not None or not self.is_active() or self.diary is None or self.closing:

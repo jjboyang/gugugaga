@@ -13,10 +13,12 @@ from time import monotonic, time
 
 from PySide6.QtCore import QObject, QSize, QTimer, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QImage, QPixmap, QTextDocument, QTextOption
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
     QDialog, QHBoxLayout, QPlainTextEdit, QScrollArea, QSizePolicy, QStackedWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
+from pet.explore.exploration_agents import DEEPSEEK_ASR_ENDPOINT, build_audio_request, read_audio_transcript
 from pet.explore.exploration_panel import MemoryImage
 from pet.explore.exploration_ui import Toggle, add_card, button, card_list, character, label, surface, themed_layout
 from pet.explore.exploration_video import VIDEO_TIMEOUT, playback_url, timestamp_text
@@ -27,7 +29,7 @@ from pet.family.family_chat import (
 )
 from pet.family.family_recall import recall_query, related_query
 from pet.family.family_share_memory import ShareReading
-from pet.family.family_shares import LINK, classify_link, parse_shared_message, read_shared_media
+from pet.family.family_shares import LINK, classify_link, compact, parse_shared_message, read_shared_media, start_time
 from pet.family.voice import ARRIVAL, PRESETS, TEXT_ONLY, VoiceMessages, duration, preset
 from pet.family.voice_ui import VoiceBar, VoicePlayer, VoiceSettings
 
@@ -440,8 +442,9 @@ class FamilySharePanel(QDialog):
             self.caption.setText(evidence if discovery else f"字幕{time_label}　{evidence}")
         self.caption.setVisible(show_caption)
         self.open_source.setVisible(bool(row and row["url"]))
-        self.retry.setVisible(bool(row and row["url"] and not reading and not row["evidence"]
-                                   and not row["jpeg"] and (row["kind"] == "video" or not row["title"])))
+        self.retry.setVisible(bool(row and row["url"] and not reading and
+                                   (not row["audio_summary"] if row["kind"] == "music"
+                                    else not (row["evidence"] or row["audio_transcript"]) or not row["jpeg"])))
         image = QImage.fromData(row["jpeg"], "JPEG") if row and row["jpeg"] else QImage()
         self.frame.setVisible(not image.isNull())
         if not image.isNull():
@@ -450,6 +453,14 @@ class FamilySharePanel(QDialog):
             self.frame.clear()
         frame_ms = row["frame_ms"] if row else None
         self.frame.setToolTip(f"视频画面 · {timestamp_text(frame_ms)}" if frame_ms is not None else "")
+        if row and row["audio_summary"] and not reading:
+            start, end = timestamp_text(row["audio_start_ms"]), timestamp_text(row["audio_end_ms"])
+            audio = f"音频片段 · {start}–{end}　{row['audio_summary']}"
+            if row["audio_transcript"]:
+                audio += "\n转写　" + row["audio_transcript"]
+            self.caption.setText(self.caption.text() + "\n" + audio if show_caption else audio)
+            self.caption.show()
+            show_caption = True
         self.received.setVisible(bool(reply or show_caption or not image.isNull()))
         self.keep.setVisible(bool(row and row["text"]))
         self.keep.blockSignals(True)
@@ -554,7 +565,7 @@ class FamilySharePanel(QDialog):
 class FamilyShareController(QObject):
     def __init__(self, window, memory, is_active, *, chat_agent, read_key, open_settings, chat_experience=None,
                  capabilities=None, refresh_capabilities=None, act_on_task=None, chat_about_task=None,
-                 help_details=None, use_help=None):
+                 help_details=None, use_help=None, transcription_key=None):
         super().__init__(window)
         self.window = window
         self.memory = memory
@@ -570,6 +581,9 @@ class FamilyShareController(QObject):
         self.chat_about_task = chat_about_task
         self.help_details = help_details
         self.use_help = use_help
+        self.transcription_key = transcription_key
+        self.transcription_network = QNetworkAccessManager(self)
+        self.transcription_reply = None
         self.chat = FamilyChatClient(self)
         self.player = VoicePlayer(self)
         self.player.error.connect(self._voice_error)
@@ -716,7 +730,12 @@ class FamilyShareController(QObject):
             elif (message := parse_shared_message(text)).url or share_id is None:
                 if explicit_task(message.note or message.text):
                     message = replace(message, topic="")
-                share_id = self.memory.save(message, use_for_exploration, time())
+                context = self._share_context(share_id) if message.url and share_id is not None else ()
+                if context and not message.note and message.start_ms is None:
+                    timestamp = next((ms for text in reversed(context) if (ms := start_time("", text)) is not None), None)
+                    if timestamp is not None:
+                        message = replace(message, start_ms=timestamp)
+                share_id = self.memory.save(message, use_for_exploration, time(), context=context)
                 position = 0
             else:
                 position = self.memory.append_turn(share_id, message.text)
@@ -734,6 +753,15 @@ class FamilyShareController(QObject):
             self._queue_reply(share_id, position)
         self._refresh(share_id)
         return True
+
+    def _share_context(self, share_id):
+        row = self.memory.get(share_id)
+        if not row:
+            return ()
+        turns = self.memory.turns(share_id, limit=2)
+        opening = row["text"] if row["kind"] == "text" else row["note"]
+        return [compact(LINK.sub(" ", message), 240) for message in (opening, *(turn["text"] for turn in turns))
+                if LINK.sub(" ", message).strip()]
 
     def show_message(self, share_id):
         try:
@@ -930,13 +958,17 @@ class FamilyShareController(QObject):
 
     def _request_reply(self, ticket, row, latest, history, opening, agent, secret, fallback, memories, related_memory,
                        experience, *, with_frame=True, help_context=None):
-        context, frame = build_prompt(row, latest, history, opening, with_frame=with_frame, memories=memories,
+        context, frame = build_prompt(row, latest, history, opening, with_frame=with_frame,
+                                      extra_frames=self.memory.extra_frames(ticket[0]) if with_frame and row["jpeg"] else (),
+                                      memories=memories,
                                       related_memory=related_memory, experience=experience,
                                       desktop_activity=self._desktop_activity())
         if self.capabilities and (tasks := self.capabilities.context(*ticket)):
             context["recent_capability_tasks"] = tasks
         if help_context:
             context["capability_help"] = help_context
+        if row["url"] and (lead_in := self.memory.share_context(ticket[0])):
+            context["messages_before_share"] = lead_in
         requested = explicit_task(latest) == VOICE_MESSAGE and not TEXT_ONLY.search(latest)
         if not help_context and (self.voice.available and requested
                                  or self.voice.can_offer(self._desktop_activity(), latest)):
@@ -1006,6 +1038,8 @@ class FamilyShareController(QObject):
     def _check_read(self):
         if self.job is None or self.memory is None:
             return
+        if self.transcription_reply is not None:
+            return
         share_id, revision, cancelled, results, deadline = self.job
         try:
             reading = results.get_nowait()
@@ -1013,6 +1047,56 @@ class FamilyShareController(QObject):
             if monotonic() < deadline:
                 return
             reading = ShareReading(READ_FALLBACK)
+        if reading.speech_sample and self.transcription_key and (secret := self.transcription_key()):
+            self._transcribe_reading(reading, secret)
+            return
+        self._finish_read(reading)
+
+    def _transcribe_reading(self, reading, secret):
+        content_type, body = build_audio_request(reading.speech_sample)
+        request = QNetworkRequest(QUrl(DEEPSEEK_ASR_ENDPOINT))
+        request.setRawHeader(b"Content-Type", content_type.encode("ascii"))
+        request.setRawHeader(b"Authorization", ("Bearer " + secret).encode("ascii"))
+        request.setAttribute(QNetworkRequest.RedirectPolicyAttribute, QNetworkRequest.ManualRedirectPolicy)
+        reply = self.transcription_network.post(request, body)
+        self.transcription_reply = reply
+        limit = 64 * 1024
+        reply.setReadBufferSize(limit + 1)
+        reply.readyRead.connect(lambda: reply.abort() if reply.bytesAvailable() > limit else None)
+        timeout = QTimer(reply)
+        timeout.setSingleShot(True)
+        timeout.timeout.connect(reply.abort)
+        timeout.start(18_000)
+
+        def done():
+            try:
+                timeout.stop()
+                if self.transcription_reply is not reply:
+                    return
+                self.transcription_reply = None
+                result = reading
+                if (reply.error() == QNetworkReply.NoError and 200 <=
+                        (reply.attribute(QNetworkRequest.HttpStatusCodeAttribute) or 0) < 300
+                        and reply.bytesAvailable() <= limit and self.transcription_key() == secret):
+                    try:
+                        transcript = read_audio_transcript(bytes(reply.readAll()), reading.speech_sample)
+                    except ValueError:
+                        transcript = None
+                    if transcript and secret not in transcript.text:
+                        result = replace(reading, transcript=transcript.text,
+                                         reply=reading.reply + f"这段的语音转写是「{compact(transcript.text, 130)}」。")
+                self._finish_read(result)
+            finally:
+                reply.deleteLater()
+
+        reply.finished.connect(done)
+
+    def check_transcription_access(self):
+        if self.transcription_reply is not None and not self.transcription_key():
+            self.transcription_reply.abort()
+
+    def _finish_read(self, reading):
+        share_id, revision, cancelled, _, _ = self.job
         cancelled.set()
         self.job = None
         self.timer.stop()
@@ -1034,6 +1118,9 @@ class FamilyShareController(QObject):
         self.reply_queue.clear()
         self.timer.stop()
         self.recall_timer.stop()
+        reply, self.transcription_reply = self.transcription_reply, None
+        if reply is not None:
+            reply.abort()
         if self.job:
             self.job[2].set()
             self.job = None
