@@ -10,15 +10,15 @@ from urllib.parse import parse_qs, quote, urljoin
 
 from pet.explore.exploration import read_url, video_page, within_website
 from pet.explore.exploration_pictures import _PublicHTTPSConnection
-from pet.explore.exploration_video import MusicUnavailable, collect_video, read_music_sample, timestamp_text
+from pet.explore.exploration_video import MEDIA_USER_AGENT, MusicUnavailable, collect_video, read_music_sample, timestamp_text
 from pet.family.family_share_memory import SharedMessage, ShareReading
+from pet.family.qq_music import lookup_track, song_key, track_url
 from pet.family.shared_audio import describe_audio
 
 
 LINK = re.compile(r"https?://[^\s<>「」『』【】。，“”！、；]+", re.IGNORECASE)
 CLOCK = re.compile(r"(?<![\d:])(\d{1,3}):([0-5]\d)(?::([0-5]\d))?(?![\d:])")
-MUSIC_LINE = re.compile(r"(?:分享\s*)?([^《\r\n]{1,80}?)\s*的(?:单曲|歌曲|音乐)\s*《([^》]{1,120})》")
-QQ_TRACK = re.compile(r"/n/ryqq/songDetail/[A-Za-z0-9]{5,30}/?")
+MUSIC_LINE = re.compile(r"(?:分享\s*|^)([^《\r\n]{1,80}?)\s*的(?:单曲|歌曲|音乐)\s*《([^》]{1,120})》")
 MAX_MESSAGE = 1200
 MAX_PAGE = 768 * 1024
 MAX_START_MS = 24 * 3600 * 1000
@@ -120,7 +120,8 @@ def parse_shared_message(text):
         if media:
             url = media[1]
     else:
-        song = MUSIC_LINE.search(note)
+        # Keep text before the share out of the artist field and catalogue query.
+        song = MUSIC_LINE.search(note, max(0, note.find("分享")))
         if song:
             artist, title = map(lambda value: compact(value, 100), song.groups())
             note = (note[:song.start()] + note[song.end():]).strip(" \n：:，。")
@@ -141,6 +142,8 @@ class TrackPage(HTMLParser):
         data = dict(attrs)
         if tag == "title":
             self.in_title = True
+        elif tag == "link" and (data.get("rel") or "").casefold() == "canonical":
+            self.tags["canonical"] = data.get("href") or ""
         elif tag == "meta":
             prop = data.get("property") or data.get("name") or data.get("itemprop")
             if prop:
@@ -195,6 +198,7 @@ def song_data(data):
 
 def public_landing(url, kind, cancelled):
     """Follow a short link only between supported public HTTPS sites."""
+    identified = ""
     for _ in range(4):
         if cancelled.is_set() or classify_link(url) != kind:
             break
@@ -203,38 +207,55 @@ def public_landing(url, kind, cancelled):
         parts = read_url(url)
         if parts.scheme != "https" or parts.port not in (None, 443):
             break
+        if kind == "music" and song_key(url):
+            identified = url
         connection = _PublicHTTPSConnection(parts.hostname, 443, timeout=3)
         path = parts.path or "/"
         if parts.query:
             path += "?" + parts.query
         try:
             connection.request("GET", quote(path, safe="/%?&=:+,;@!$'()*[]-._~"), headers={
-                "User-Agent": "Mozilla/5.0 DaFeiYu-Share/1.0", "Accept": "text/html",
+                "User-Agent": MEDIA_USER_AGENT if kind == "music" else "Mozilla/5.0 DaFeiYu-Share/1.0",
+                "Accept": "text/html",
             })
             response = connection.getresponse()
             if response.status in {301, 302, 303, 307, 308}:
                 target = response.getheader("Location")
                 if target:
                     url = urljoin(url, target)
+                    if kind == "music" and classify_link(url) == kind:
+                        # Some mobile shares advertise an HTTP redirect. Only request HTTPS.
+                        destination = read_url(url)
+                        url = destination._replace(scheme="https", netloc=destination.hostname).geturl()
+                        if song_key(url):
+                            identified = url
                     continue
             if kind == "music" and response.status == 200 and "text/html" in response.getheader("Content-Type", ""):
                 data = response.read(MAX_PAGE + 1)
+                if identified and not song_key(url):
+                    return identified, b""
                 return url, data if len(data) <= MAX_PAGE else b""
         except (OSError, HTTPException, UnicodeError, ValueError):
             break
         finally:
             connection.close()
         break
-    return "", b""
+    return identified, b""
 
 
 def read_shared_media(row, cancelled):
     url, body = public_landing(row["url"], row["kind"], cancelled)
     if row["kind"] == "music":
         reading = read_track(row, url, body)
-        track = music_page(url or row["url"], body)
+        track = music_page(url or row["url"], body, original=row["url"], reading=reading, cancelled=cancelled)
         if not track:
-            return replace(reading, reply="这个链接没能定位到单曲，我没听到声音。能发一下 QQ 音乐的单曲详情链接吗？")
+            if not url:
+                reply = "这次没能打开 QQ 音乐的分享链接，还没听到声音。"
+            elif song_key(url):
+                reply = "找到了歌曲编号，但这次没查到对应的播放信息，还没听到声音。"
+            else:
+                reply = "我打开了分享页，还没确认是哪一首，怕听错了。"
+            return replace(reading, url=row["url"], reply=reply + "可以点「再试着读」。")
         reading = replace(reading, url=track)
         try:
             if "continue_ms" in row.keys():
@@ -281,21 +302,28 @@ def read_shared_media(row, cancelled):
     return reading
 
 
-def music_page(url, body):
+def music_page(url, body, *, original="", reading=None, cancelled=None):
+    """Keep explicit MIDs even if a redirect lands on a new numeric detail page."""
     page = TrackPage()
     page.feed(body.decode("utf-8", errors="replace"))
-    for value in (url, urljoin(url, page.tags.get("og:url", "")), urljoin(url, page.tags.get("twitter:url", ""))):
-        parts = read_url(value)
-        if (parts and parts.scheme == "https" and parts.port in (None, 443)
-                and parts.hostname == "y.qq.com" and QQ_TRACK.fullmatch(parts.path)):
-            return "https://y.qq.com" + parts.path.rstrip("/")
-        if parts and parts.scheme == "https" and within_website(parts.hostname, "y.qq.com"):
-            # Mobile share pages can carry the song MID only in the query.
-            args = parse_qs(parts.query)
-            mid = (args.get("songmid") or args.get("songMid") or [""])[0]
-            if re.fullmatch(r"[A-Za-z0-9]{5,30}", mid):
-                return "https://y.qq.com/n/ryqq/songDetail/" + mid
-    return ""
+    keys = [song_key(original), song_key(url)]
+    for key in keys:
+        if track := track_url(key):
+            return track
+    song_id = next((key for key in keys if key.isdigit()), "")
+    for tag in ("canonical", "og:url", "twitter:url"):
+        if value := page.tags.get(tag):
+            try:
+                key = song_key(urljoin(url, value))
+            except ValueError:
+                continue
+            if not song_id and (track := track_url(key)):
+                return track
+            if not song_id and key.isdigit():
+                song_id = key
+    if cancelled is None or cancelled.is_set() or not reading:
+        return ""
+    return lookup_track(song_id, reading.title, reading.artist, cancelled)
 
 
 def with_audio(reading, sample, *, for_speech=False, music=False, target_ms=None):

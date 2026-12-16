@@ -1,6 +1,7 @@
 """Exercise explicit shares, timestamped media, and reuse in exploration."""
 from dataclasses import replace
 from datetime import date, datetime, timedelta
+import gc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -103,6 +104,91 @@ class FamilyShareMediaTests(unittest.TestCase):
         self.assertEqual((result.url, result.title, result.audio_end_ms), (track, "海边", 10_000))
         self.assertIn("120 拍", result.audio_summary)
         self.assertIsNone(result.speech_sample)
+
+    def test_v2_numeric_redirect_resolves_a_mid_before_sampling_the_song(self):
+        short = "https://c6.y.qq.com/base/fcgi-bin/u?__=example"
+        landing = ("https://y.qq.com/n/ryqq_v2/songDetail/217143030?ADTAG=h5_play_song"
+                   "&songtype=0&redirecttag=mn.redirect.custom&mnst=1.77#wechat_redirect")
+        row = vars(parse_shared_message("你再听下这首 00:32\n" + short))
+        redirect = Mock(status=302)
+        redirect.getheader.return_value = landing
+        html = Mock(status=200)
+        html.getheader.return_value = "text/html"
+        html.read.return_value = "<title>傘 - きのこ帝国 (蘑菇帝国) - QQ音乐</title>".encode()
+        catalog = Mock(status=200)
+        catalog.read.return_value = json.dumps({"req_0": {"code": 0, "data": {
+            "track_info": {"id": 217143030, "mid": "001Sample"}}}}).encode()
+        stop = Event()
+        with patch("pet.family.family_shares._PublicHTTPSConnection") as public, \
+                patch("pet.family.qq_music._PublicHTTPSConnection") as api, \
+                patch("pet.family.family_shares.read_music_sample", return_value=phrase_sample()) as read:
+            public.return_value.getresponse.side_effect = [redirect, html]
+            api.return_value.getresponse.return_value = catalog
+            result = read_shared_media(row, stop)
+        api.assert_called_once_with("u.y.qq.com", 443, timeout=4)
+        sent = json.loads(api.return_value.request.call_args.kwargs["body"])
+        self.assertEqual(sent["req_0"]["param"]["song_id"], 217143030)
+        self.assertNotIn("你再听", str(sent))
+        self.assertEqual((result.title, result.artist), ("傘", "きのこ帝国 (蘑菇帝国)"))
+        read.assert_called_once_with("https://y.qq.com/n/ryqq/songDetail/001Sample", stop, 32000)
+        self.assertTrue(result.audio_summary)
+        self.assertTrue(result.melody)
+
+    def test_song_identifier_survives_a_failed_landing_and_is_not_taken_from_an_album(self):
+        stop = Event()
+        original = "https://c6.y.qq.com/base/fcgi-bin/u?__=example"
+        redirect = Mock(status=302)
+        redirect.getheader.return_value = "http://i.y.qq.com/v8/playsong.html?songid=217143030"
+        with patch("pet.family.family_shares._PublicHTTPSConnection") as connection, \
+                patch("pet.family.qq_music._catalog", return_value={"track_info": {
+                    "id": "217143030", "mid": "001Sample"}}), \
+                patch("pet.family.family_shares.read_music_sample", return_value=None) as read:
+            connection.return_value.getresponse.side_effect = [redirect, TimeoutError()]
+            result = read_shared_media(vars(parse_shared_message(original)), stop)
+        self.assertEqual(result.url, "https://y.qq.com/n/ryqq/songDetail/001Sample")
+        read.assert_called_once_with(result.url, stop, None)
+        self.assertFalse(music_page("https://i.y.qq.com/album.html?id=217143030", b""))
+        self.assertFalse(music_page("https://i.y.qq.com:999/share?songmid=001Sample", b""))
+        for url in ("https://y.qq.com/n/ryqq_v2/songDetail/001Sample",
+                    "https://y.qq.com/n/yqq/song/001Sample.html",
+                    "https://i.y.qq.com/n2/m/share/details/song.html?mid=001Sample"):
+            self.assertEqual(music_page(url, b""), result.url)
+        self.assertEqual(music_page(original, b'<link rel="canonical" href="/n/ryqq_v2/songDetail/001Sample">'),
+                         result.url)
+
+    def test_song_lookup_never_substitutes_another_recording(self):
+        song = {"id": 217143030, "mid": "001Sample", "title": "傘", "singer": [{"name": "きのこ帝国"}]}
+        other = dict(song, id=123456, mid="002Sample")
+        original = "https://c6.y.qq.com/base/fcgi-bin/u?__=example"
+        row = vars(parse_shared_message("你再听下这首 分享きのこ帝国 (蘑菇帝国)的单曲《傘》 " + original))
+
+        def results(*items):
+            return {"body": {"song": {"list": list(items)}}}
+
+        with patch("pet.family.family_shares.public_landing", return_value=("", b"")), \
+                patch("pet.family.qq_music._catalog") as lookup, \
+                patch("pet.family.family_shares.read_music_sample", return_value=None) as read:
+            lookup.return_value = results(dict(other, singer=[{"name": "另一个歌手"}]), song)
+            result = read_shared_media(row, Event())
+            self.assertEqual(result.url, "https://y.qq.com/n/ryqq/songDetail/001Sample")
+            self.assertEqual(lookup.call_args.args[2]["query"], "傘 きのこ帝国")
+            lookup.return_value = results(other, song)
+            self.assertEqual(read_shared_media(row, Event()).url, original)
+            lookup.return_value = results(dict(song, title="傘 (Live)"))
+            self.assertEqual(read_shared_media(row, Event()).url, original)
+            stop = Event()
+            stop.set()
+            read_shared_media(row, stop)
+            self.assertEqual(lookup.call_count, 3)
+            read.assert_called_once()
+        with patch("pet.family.family_shares.public_landing", return_value=(
+                "https://y.qq.com/n/ryqq_v2/songDetail/217143030", b"")), \
+                patch("pet.family.qq_music._catalog", side_effect=[{"track_info": other}, results(other)]), \
+                patch("pet.family.family_shares.read_music_sample") as read:
+            failed = read_shared_media(row, Event())
+            self.assertEqual(failed.url, original)
+            self.assertIn("没听到", failed.reply)
+            read.assert_not_called()
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg is unavailable")
     def test_mobile_m4a_without_codec_uses_a_second_stream_and_decodes_real_audio(self):
@@ -259,6 +345,12 @@ class FamilyShareAppTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    @classmethod
+    def tearDownClass(cls):
+        # Reclaim the closed test windows on the GUI thread before later rendering tests.
+        gc.collect()
+        cls.app.sendPostedEvents(None, QEvent.DeferredDelete)
 
     def setUp(self):
         folder = TemporaryDirectory()
@@ -916,6 +1008,33 @@ class FamilyShareAppTests(unittest.TestCase):
         self.assertEqual(context["latest_message"], panel.displayed_turns[-1][0])
         self.assertEqual(context["requested_evidence"], "audio")
         self.assertFalse(chat.read_results or chat.read_tickets)
+
+    def test_retry_old_numeric_song_resolves_then_reuses_the_same_recording(self):
+        chat = self.exploration.family_share
+        chat.open()
+        page = "https://y.qq.com/n/ryqq_v2/songDetail/217143030"
+        mid = "https://y.qq.com/n/ryqq/songDetail/001Sample"
+        old = parse_shared_message("分享きのこ帝国 (蘑菇帝国)的单曲《傘》 " + page + " 你再听下这首")
+        share_id = chat.memory.save(old, False, 1)
+        chat.memory.finish_turn(share_id, 0, "这个链接没能定位到单曲，我没听到声音。")
+        chat.open(share_id=share_id)
+        panel = chat.panel
+        self.assertTrue(panel.retry.isVisible())
+        data = {"track_info": {"id": 217143030, "mid": "001Sample"}}
+        with patch("pet.family.family_shares.public_landing", return_value=(page, b"")), \
+                patch("pet.family.qq_music._catalog", return_value=data) as lookup, \
+                patch("pet.family.family_shares.read_music_sample", return_value=phrase_sample()) as read:
+            QTest.mouseClick(panel.retry, Qt.LeftButton)
+            self.wait_for_reply()
+            self.assertEqual(chat.memory.get(share_id)["url"], mid)
+            self.assertFalse(panel.retry.isVisible())
+            self.assertNotIn("没能定位", panel.reply.text())
+            self.assertIn("旋律", panel.caption.text())
+            self.send("接着听")
+            self.wait_for_reply()
+            self.assertEqual(read.call_args.kwargs["continue_ms"], 35480)
+            self.assertEqual([call.args[0] for call in read.call_args_list], [mid, mid])
+            lookup.assert_called_once()
 
     def test_continue_then_repeat_then_seek_and_stop_at_the_end(self):
         chat = self.exploration.family_share
