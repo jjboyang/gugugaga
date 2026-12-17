@@ -250,6 +250,7 @@ class ExplorationSettings:
     daily_limit: int = 3
     invite_to_share: bool = True
     transcribe_public_video: bool = False
+    browser: bool = False
 
 
 def choose_activity(history, capabilities, rng, *, music=(), videos=(), tastes=(), shares=(), known_questions=()):
@@ -392,7 +393,8 @@ class ExplorationDiary:
     def settings(self):
         # Keep the existing column so the user's sharing preference survives an upgrade.
         row = self.db.execute("SELECT automatic, daily_limit, share_after_work FROM settings").fetchone()
-        return (ExplorationSettings(bool(row[0]), row[1], bool(row[2]), self.growth.transcription_allowed())
+        return (ExplorationSettings(bool(row[0]), row[1], bool(row[2]), self.growth.transcription_allowed(),
+                                    self.growth.allowed("private_browser"))
                 if row else ExplorationSettings())
 
     def save_settings(self, settings):
@@ -402,6 +404,7 @@ class ExplorationDiary:
             self.db.execute("INSERT OR REPLACE INTO settings VALUES (1, ?, ?, ?)",
                             (settings.automatic, settings.daily_limit, settings.invite_to_share))
             self.growth.set_transcription_allowed(settings.transcribe_public_video)
+            self.growth.set_allowed("private_browser", settings.browser)
 
     def connections(self):
         return [AgentConnection(**dict(row)) for row in self.db.execute("SELECT * FROM agents ORDER BY rowid")]

@@ -338,6 +338,10 @@ class ExplorationPanel(QDialog):
         self.explore = button("去逛一会儿", "primary")
         self.explore.clicked.connect(lambda: controller.start_exploring())
         actions.addWidget(self.explore)
+        self.stop = button("停止探索", "remove")
+        self.stop.clicked.connect(lambda: controller.stop_exploring())
+        self.stop.hide()
+        actions.addWidget(self.stop)
         layout.addLayout(actions)
 
     def refresh(self, status, entries, *, available, connected, exploring, quota):
@@ -384,6 +388,8 @@ class ExplorationPanel(QDialog):
         self.settings_button.setEnabled(available)
         self.growth_button.setEnabled(available)
         self.explore.setEnabled(connected and not exploring)
+        self.explore.setVisible(not exploring)
+        self.stop.setVisible(exploring)
 
     def _select_entry(self, index):
         self._show_entry(index)
@@ -725,7 +731,7 @@ class AgentSettingsPanel(QDialog):
         super().__init__(parent)
         self.controller = controller
         self.setWindowTitle("Agent 连接")
-        layout = themed_layout(self, 538, 520)
+        layout = themed_layout(self, 538, 564)
         banner, _ = header("Agent 连接", "thinking")
         layout.addWidget(banner)
 
@@ -759,11 +765,15 @@ class AgentSettingsPanel(QDialog):
         pref_layout.setSpacing(8)
         pref_layout.addWidget(label("探索设置", "section"))
         self.automatic = Toggle("允许她空闲时自行探索")
+        self.browser = Toggle("用独立浏览器静音逛预设网站")
+        self.browser.setToolTip("仅用于 DeepSeek 网站探索。B 站会收到搜索词，网页内容仍交给 DeepSeek 写日记。"
+                                "不使用你的登录状态，结束后关闭。")
         self.share = Toggle("有新发现时，偶尔来问我在不在")
         self.share.setToolTip("也用于提醒她遇到了需要你确认的能力。")
         self.transcribe = Toggle("允许 DeepSeek 转写公开视频片段")
         self.transcribe.setToolTip(PUBLIC_TRANSCRIPTION.scope)
         pref_layout.addWidget(self.automatic)
+        pref_layout.addWidget(self.browser)
         pref_layout.addWidget(self.share)
         pref_layout.addWidget(self.transcribe)
         quota = QHBoxLayout()
@@ -803,6 +813,7 @@ class AgentSettingsPanel(QDialog):
         layout.addWidget(dialog_actions(self, "保存探索设置", "关闭"))
         settings = controller.diary.settings()
         self.automatic.setChecked(settings.automatic)
+        self.browser.setChecked(settings.browser)
         self.limit.setValue(settings.daily_limit)
         update_limit_buttons(self.limit.value())
         self.limit.valueChanged.connect(update_limit_buttons)
@@ -849,6 +860,7 @@ class AgentSettingsPanel(QDialog):
     def _save(self):
         settings = ExplorationSettings(
             self.automatic.isChecked(), self.limit.value(), self.share.isChecked(), self.transcribe.isChecked(),
+            browser=self.browser.isChecked(),
         )
         error = self.controller.save_settings(settings)
         if error:

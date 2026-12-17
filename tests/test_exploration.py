@@ -1426,6 +1426,91 @@ class ExplorationIntegrationTests(unittest.TestCase):
         self.make_pet()
         self.assertEqual(self.controller.diary.settings(), old_settings)
 
+    def enable_browser(self):
+        self.credentials.get.return_value = "test-key"
+        self.assertEqual(self.controller.save_connection(deepseek_connection(), None, "test-key"), "")
+        self.controller.open_panel()
+        dialog = AgentSettingsPanel(self.controller, self.controller.panel)
+        self.assertFalse(dialog.browser.isChecked())
+        dialog.browser.setChecked(True)
+        dialog._save()
+        self.assertTrue(self.controller.diary.settings().browser)
+
+    def test_stop_and_revoke_browser_ignore_late_completion(self):
+        self.enable_browser()
+        c = self.controller
+        with patch("pet.explore.browser_visit.BrowserVisit.start") as start, patch.object(c, "_post") as post:
+            c.panel.explore.click()
+            self.assertTrue(c.panel.stop.isVisible())
+            old = c.visit
+            self.assertTrue(start.call_args.args[2])
+            self.assertNotIn("test-key", repr(start.call_args))
+            c.panel.stop.click()
+            self.assertTrue(old.done)
+            self.assertIsNone(c.outing)
+            c.start_exploring()
+            current = c.visit
+            old.completed.emit({})
+            self.assertIs(c.visit, current)
+            c.save_settings(ExplorationSettings())
+            self.assertTrue(current.done)
+            self.assertIsNone(c.outing)
+            self.assertFalse(c.diary.recent())
+            post.assert_not_called()
+
+    def test_browser_playback_is_not_visual_evidence_and_fallback_counts_once(self):
+        self.enable_browser()
+        c = self.controller
+        send = c.network.post
+        paths = {DEEPSEEK_SEARCH_ENDPOINT: "/deepseek-search", DEEPSEEK_FETCH_ENDPOINT: "/deepseek-bilibili-page",
+                 DEEPSEEK_CHAT_ENDPOINT: "/deepseek-chat"}
+
+        def fixture(request, body):
+            request.setUrl(QUrl(f"http://127.0.0.1:{self.server.server_port}{paths[request.url().toString()]}"))
+            return send(request, body)
+
+        with patch("pet.explore.browser_visit.BrowserVisit.start") as start, \
+                patch.object(c.network, "post", side_effect=fixture):
+            c.start_exploring()
+            c.visit.completed.emit({"url": BILIBILI_URL, "title": "沙洲上的鸟", "played": True})
+            self.finish_round()
+            self.assertEqual(c.diary.recent()[0]["evidence_kind"], "metadata")
+            self.assertIn("已静音播放", c.status)
+            self.assertEqual([r[0] for r in self.server.received], ["/deepseek-chat"])
+            self.server.received.clear()
+            c.start_exploring()
+            c.visit.completed.emit({"url": "https://www.bilibili.com.example.org/video/BV1/",
+                                    "title": "站外跳转", "played": True})
+            self.finish_round()
+            self.assertEqual([r[0] for r in self.server.received],
+                             ["/deepseek-search", "/deepseek-bilibili-page", "/deepseek-chat"])
+            self.assertEqual(start.call_count, 2)
+            self.assertEqual(c.diary.calls_on(datetime.now().date().isoformat()), 2)
+            self.assertIn("原来的方式", c.status)
+
+    def test_browser_article_reaches_reaction_and_learned_sites_keep_remote_fetch(self):
+        self.enable_browser()
+        c = self.controller
+        c.remove_website(BILIBILI_DOMAIN)
+        c.diary.add_website("ysjf.com")
+        with patch("pet.explore.browser_visit.BrowserVisit.start") as start, patch.object(c, "_post") as post:
+            c.start_exploring()
+            outing = c.outing
+            outing.stage = "search"
+            c.buffer.extend(json.dumps({"results": [{"title": "看海", "url": "https://movie.ysjf.com/sea"}]}).encode())
+            self.assertTrue(c._continue_website(outing, ""))
+            start.assert_called_once_with("ysjf.com", "https://movie.ysjf.com/sea", "")
+            text = "这里有一只停在栏杆上的海鸟。" * 5
+            c.visit.completed.emit({"url": outing.page_url, "title": "看海", "text": text})
+            self.assertEqual(outing.results[0]["excerpt"], text)
+            self.assertEqual(post.call_args.args[0], DEEPSEEK_CHAT_ENDPOINT)
+            c._finish_outing("", Discovery(**WEB_RESULT),
+                             ExplorationWebsite(LINKED_SITE, "learned", LINKED_PAGE, BILIBILI_URL))
+            c.start_exploring()
+            self.assertEqual(c.outing.website.kind, "learned")
+            self.assertFalse(c.outing.use_browser)
+            c._finish_outing("test")
+
     def test_deepseek_rotates_presets_and_revisits_a_learned_website_after_restart(self):
         secret = "deepseek-test-key"
         self.image_download.side_effect = lambda url, **_kw: picture_bytes() if url == PICTURE_URL else b""

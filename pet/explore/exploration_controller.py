@@ -1,8 +1,10 @@
 """Schedule bounded background outings without blocking the pet window."""
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from html import escape
 import json
 import os
 from pathlib import Path
@@ -18,6 +20,7 @@ from PySide6.QtCore import QObject, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QImage
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
+from pet.explore.browser_visit import BrowserVisit, allowed_page
 from pet.explore.exploration import (
     BILIBILI_DOMAIN, DAILY_LIMIT_REACHED, Activity, AgentConnection, ExplorationDiary,
     ExplorationQuotaWait, ExplorationWebsite, choose_activity, choose_website, exploration_source,
@@ -75,6 +78,9 @@ class Outing:
     stream: tuple[str, float] | None = None
     blocked_video: str = ""
     alternative_tried: bool = False
+    use_browser: bool = False
+    browser_status: str = ""
+    browser_frame: PictureCandidate | None = None
 
 
 @dataclass
@@ -132,6 +138,7 @@ class ExplorationController(QObject):
         self.settings_panel = None
         self._displayed_quota_day = None
         self.reply = None
+        self.visit = None
         self.media_job = None
         self.practice_job = None
         self.next_practice_check = 0.0
@@ -553,9 +560,13 @@ class ExplorationController(QObject):
             self._stop_practice()
         if not settings.automatic and self.outing and self.outing.automatic:
             self._cancel("已暂停自动探索。")
+        elif not settings.browser and self.visit is not None:
+            self._cancel("已关闭独立浏览器。")
         elif not settings.transcribe_public_video and self.outing and self.outing.stage == "transcribe":
             self.outing.audio.clear()
             self._cancel(TRANSCRIPTION_DISABLED)
+        if self.outing and not settings.browser:
+            self.outing.use_browser = False
         if not settings.invite_to_share:
             self._cancel_invitation()
         self.family_share.check_transcription_access()
@@ -701,15 +712,19 @@ class ExplorationController(QObject):
         self.next_outing = time.monotonic() + OUTING_INTERVAL
         self.outing = Outing(outing_id, agent, automatic, activity, website)
         self.request_key = key
-        if retry_url:
-            self.outing.page_url = retry_url
-            self._post(DEEPSEEK_FETCH_ENDPOINT, {"url": retry_url}, stage="fetch")
-        else:
-            self._post(agent.endpoint, build_request(agent, activity, website=website),
-                       stage="search" if website else "agent")
         where = f"在 {website.domain} " if website else "在"
         self.status = f"我正{where}找「{activity.topic}」。"
         self.rig.set_exploring(True)
+        self.outing.use_browser = bool(settings.browser and website and website.kind == "preset")
+        if retry_url:
+            self.outing.page_url = retry_url
+            self._fetch_page()
+        else:
+            body = build_request(agent, activity, website=website)
+            if self.outing.use_browser and website.domain == BILIBILI_DOMAIN and not activity.avoid_url:
+                self._browse(body["query"].rsplit(" site:", 1)[0])
+            else:
+                self._post(agent.endpoint, body, stage="search" if website else "agent")
         self._refresh()
 
     def _post(self, endpoint, body, *, stage, content_type="application/json"):
@@ -755,8 +770,18 @@ class ExplorationController(QObject):
     def _abort_request(self, reason):
         self._cancel("" if self.outing and self.outing.stage in {"fetch", "transcribe"} else reason)
 
+    def stop_exploring(self):
+        if self.outing:
+            self._cancel("已停止本轮探索。")
+
     def _cancel(self, reason):
-        if self.reply is not None:
+        if self.visit is not None:
+            visit, self.visit = self.visit, None
+            visit.stop()
+            if self.closing:
+                visit.process.waitForFinished(500)
+            self._finish_outing(reason)
+        elif self.reply is not None:
             self.request_error = reason
             self.reply.abort()
         elif self.media_job is not None:
@@ -855,8 +880,8 @@ class ExplorationController(QObject):
                 self.status = "这一轮我留了一张图。"
             else:
                 self.status = problem
-            if discovery and outing.video_status:
-                self.status = " ".join(filter(None, (self.status, outing.video_status)))
+            if discovery:
+                self.status = " ".join(filter(None, (self.status, outing.browser_status, outing.video_status)))
         except sqlite3.Error:
             self.status = DIARY_ERROR
         if not self.closing:
@@ -934,7 +959,7 @@ class ExplorationController(QObject):
                 return True
             if not outing.page_url:
                 raise ValueError(f"这次没在 {website.domain} 找到合适的公开内容。")
-            self._post(DEEPSEEK_FETCH_ENDPOINT, {"url": outing.page_url}, stage="fetch")
+            self._fetch_page()
             return True
         if outing.stage != "fetch" or self.request_error:
             return False
@@ -945,6 +970,77 @@ class ExplorationController(QObject):
                 title, page = read_website_page(self.buffer)
             except ValueError:
                 pass
+        return self._use_page(outing, title, page)
+
+    def _fetch_page(self):
+        outing = self.outing
+        if outing.use_browser and allowed_page(outing.page_url, outing.website.domain):
+            self._browse()
+        else:
+            self._post(DEEPSEEK_FETCH_ENDPOINT, {"url": outing.page_url}, stage="fetch")
+
+    def _browse(self, keywords=""):
+        outing = self.outing
+        outing.stage = "browser"
+        outing.use_browser = False  # At most one browser process per outing, even on fallback.
+        visit = self.visit = BrowserVisit(self)
+        visit.completed.connect(lambda result: self._browser_result(visit, result))
+        visit.progress.connect(lambda step: self._browser_progress(visit, step))
+        self.status = (f"我在独立浏览器里搜「{keywords}」。" if keywords else
+                       f"我在独立浏览器里打开 {outing.website.domain}。")
+        self._refresh()
+        visit.start(outing.website.domain, outing.page_url, keywords)
+
+    def _browser_progress(self, visit, step):
+        if self.visit is visit:
+            self.status = "我在试着静音播放这段视频。" if step == "playing" else "我挑了一条视频，正在打开。"
+            self._refresh()
+
+    def _browser_result(self, visit, result):
+        if visit is not self.visit:
+            return
+        self.visit = None
+        outing = self.outing
+        domain = outing.website.domain
+        url = result.get("url", "")
+        source = video_page(url)
+        title = " ".join(result.get("title", "").split())[:150]
+        page = result.get("text", "")[:12000]
+        # A redirect must not attach another page's words or playback to this result.
+        valid = (allowed_page(url, domain) and
+                 (not outing.page_url or exploration_source(url) == exploration_source(outing.page_url)) and
+                 ((source and result.get("played") and title) or (not source and page.strip() and outing.page_url)))
+        if not valid:
+            outing.browser_status = "独立浏览器没读到内容，已改用原来的方式。"
+            if outing.page_url:
+                self._fetch_page()
+            else:
+                body = build_request(outing.agent, outing.activity, website=outing.website)
+                self._post(outing.agent.endpoint, body, stage="search")
+            self.status = "独立浏览器没读到内容，我换个方式试试。"
+            self._refresh()
+            return
+        outing.page_url = source[1] if source else url
+        if source:
+            # Playback alone is not evidence. Keep the existing frame/caption pipeline.
+            outing.browser_status = "独立浏览器已静音播放片段。"
+            if result.get("frame"):
+                outing.browser_frame = PictureCandidate(source[1], "frame", "",
+                                                        base64.b64decode(result["frame"]), result["position"])
+            if not outing.results:
+                outing.results = [{"url": source[1], "title": title, "observation": title,
+                                   "evidence_kind": "metadata"}]
+        else:
+            outing.browser_status = "独立浏览器已阅读正文。"
+        outing.results = outing.results[:1]
+        try:
+            self._use_page(outing, title, page, result.get("image", ""))
+        except sqlite3.Error:
+            self._finish_outing(DIARY_ERROR)
+        except ValueError as error:
+            self._finish_outing(str(error))
+
+    def _use_page(self, outing, title, page, image=""):
         if not outing.results:
             if not page:
                 if outing.website.kind == "preset":
@@ -962,6 +1058,9 @@ class ExplorationController(QObject):
         source = video_page(outing.page_url)
         if page and not source:
             outing.results[0]["excerpt"] = " ".join(page.split())[:1800]
+        if image and allowed_page(image, outing.website.domain):
+            page += f'<img src="{escape(image)}">'
+            page_lower = page.lower()
         if source or any(
                 hint in page_lower for hint in ("![", "<img", "<video", "og:image", "twitter:image")):
             self._start_media(page, outing.page_url, source)
@@ -971,6 +1070,7 @@ class ExplorationController(QObject):
 
     def _start_media(self, page, url, source):
         result, cancelled = SimpleQueue(), Event()
+        browser_frame = self.outing.browser_frame
         timeout = VIDEO_TIMEOUT + PICTURE_TIMEOUT if source else PICTURE_TIMEOUT
 
         def read_media():
@@ -978,7 +1078,7 @@ class ExplorationController(QObject):
                 video = collect_video(source, cancelled) if source else VideoMaterial()
             except Exception:
                 video = VideoMaterial(status="这次没读到可公开播放的视频片段。")
-            pictures = video.frames
+            pictures = video.frames or ([browser_frame] if browser_frame else [])
             if not pictures and not cancelled.is_set():
                 try:
                     pictures = collect_pictures(page, url, cancelled)
@@ -1016,12 +1116,12 @@ class ExplorationController(QObject):
             video, pictures = VideoMaterial(status=status), []
         self._stop_media()
         outing = self.outing
-        outing.pictures = pictures
+        outing.pictures = pictures or ([outing.browser_frame] if outing.browser_frame else [])
         outing.stream = video.stream
         outing.timed_text = video.captions
         outing.audio = video.audio
-        outing.video_status = video.status
-        if video.needs_ffmpeg and outing.activity.goal_id is not None:
+        outing.video_status = video.status if not outing.browser_frame else ""
+        if not outing.browser_frame and video.needs_ffmpeg and outing.activity.goal_id is not None:
             outing.blocked_video = exploration_source(outing.page_url)
         self._transcribe_next()
 
@@ -1259,6 +1359,8 @@ class ExplorationController(QObject):
             except sqlite3.Error:
                 self.growth_status = DIARY_ERROR
         if not self.is_active() or self.diary is None:
+            if self.outing and (self.visit is not None or self.outing.use_browser):
+                self._cancel("已暂停浏览。")
             if self.chat_trials:
                 self.chat_trials.stop()
             self._stop_practice()

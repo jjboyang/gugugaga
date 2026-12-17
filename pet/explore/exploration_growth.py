@@ -139,16 +139,22 @@ class ExplorationGrowth:
         return self.db.execute("SELECT 1 FROM exploration_projects WHERE subject_key=?", (key,)).fetchone() is not None
 
     def transcription_allowed(self):
+        return self.allowed(TRANSCRIPTION_KEY)
+
+    def set_transcription_allowed(self, allowed):
+        self.set_allowed(TRANSCRIPTION_KEY, allowed)
+
+    def allowed(self, capability):
         row = self.db.execute(
-            "SELECT allowed FROM exploration_capability_preferences WHERE capability = ?", (TRANSCRIPTION_KEY,)
+            "SELECT allowed FROM exploration_capability_preferences WHERE capability = ?", (capability,)
         ).fetchone()
         return bool(row and row[0])
 
-    def set_transcription_allowed(self, allowed):
+    def set_allowed(self, capability, allowed):
         self.db.execute("""
             INSERT INTO exploration_capability_preferences VALUES (?, ?)
             ON CONFLICT(capability) DO UPDATE SET allowed=excluded.allowed
-        """, (TRANSCRIPTION_KEY, allowed))
+        """, (capability, allowed))
 
     def remember(self, outing_id, question):
         key = curiosity_key(question)
