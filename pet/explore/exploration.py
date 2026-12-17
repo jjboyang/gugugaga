@@ -121,6 +121,26 @@ def video_page(url):
     return None
 
 
+def site_address(address):
+    """Short links refer to a video, never a separate site to explore."""
+    if not isinstance(address, str):
+        return None, ""
+    address = address.strip()
+    domain = website_domain(address)
+    if domain not in {"youtu.be", "youtube.com", "m.youtube.com"}:
+        return domain, address
+    url = address if "://" in address else "https://" + address
+    parts = read_url(url)
+    if parts.hostname.startswith("www.") and domain == "youtu.be":
+        parts = parts._replace(netloc=domain)
+    video = video_page(parts._replace(scheme="https").geturl())
+    if video:
+        return "youtube.com", video[1]
+    if domain == "youtu.be":
+        return ("youtube.com", "youtube.com") if parts.path in {"", "/"} else (None, "")
+    return domain, address
+
+
 def exploration_source(url):
     video = video_page(url)
     return video[1] if video else url.partition("#")[0]
@@ -360,6 +380,9 @@ class ExplorationDiary:
                     topic TEXT NOT NULL DEFAULT '', last_visited REAL NOT NULL DEFAULT 0
                 );
                 INSERT OR IGNORE INTO exploration_websites (domain, kind) VALUES ('bilibili.com', 'preset');
+                CREATE TABLE IF NOT EXISTS exploration_site_failures (
+                    domain TEXT PRIMARY KEY, failures INTEGER NOT NULL, retry_at REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS exploration_invitations (
                     local_day TEXT PRIMARY KEY, attempts INTEGER NOT NULL
                 );
@@ -371,6 +394,7 @@ class ExplorationDiary:
                 CREATE UNIQUE INDEX IF NOT EXISTS one_open_question ON shared_questions((1)) WHERE answer_id IS NULL;
             """)
             self._upgrade_daily_limit()
+            self._migrate_short_links()
             self.growth = ExplorationGrowth(self.db)
             self.methods = MethodNotebook(self.db)
             self.family_shares = FamilyShares(self.db)
@@ -424,6 +448,49 @@ class ExplorationDiary:
         with self.db:
             self.db.execute("DELETE FROM agents WHERE id = ?", (connection_id,))
 
+    def _migrate_short_links(self):
+        # Keep previous diary entries and respect an explicitly removed destination.
+        with self.db:
+            old = self.db.execute("SELECT * FROM exploration_websites WHERE domain='youtu.be'").fetchone()
+            if old is None or old["kind"] == "removed":
+                return
+            _, url = site_address(old["link_url"] or "youtu.be")
+            if video_page(url) or old["kind"] == "preset":
+                self.db.execute("""
+                    INSERT OR IGNORE INTO exploration_websites VALUES ('youtube.com', ?, ?, ?, ?, ?)
+                """, (old["kind"], url if video_page(url) else "", old["source_url"], old["topic"], old["last_visited"]))
+            self.db.execute("UPDATE exploration_websites SET kind='removed' WHERE domain='youtu.be'")
+
+    def site_delays(self, now):
+        return {row["domain"]: (row["failures"], row["retry_at"]) for row in self.db.execute(
+            "SELECT * FROM exploration_site_failures WHERE retry_at>?", (now,)
+        )}
+
+    def available_websites(self, now):
+        sites = self.websites()
+        delays = self.site_delays(now)
+        ready = [site for site in sites if site.domain not in delays]
+        if ready:
+            return ready
+        retry = [site for site in sites if delays[site.domain][0] == 1]
+        if sites and not retry:
+            until = min(delays[site.domain][1] for site in sites)
+            when = datetime.fromtimestamp(until).strftime("%H:%M")
+            raise ExplorationQuotaWait(f"这些网站连续访问失败，{when} 后再试，不扣本轮次数。", until)
+        return retry
+
+    def record_site_access(self, domain, success, now):
+        with self.db:
+            if success:
+                self.db.execute("DELETE FROM exploration_site_failures WHERE domain=?", (domain,))
+                return 0
+            row = self.db.execute("SELECT failures FROM exploration_site_failures WHERE domain=?", (domain,)).fetchone()
+            count = min(2, row[0] + 1) if row else 1
+            minutes = 30 if count == 1 else 60
+            self.db.execute("INSERT OR REPLACE INTO exploration_site_failures VALUES (?, ?, ?)",
+                            (domain, count, now + minutes * 60))
+            return minutes
+
     def websites(self):
         return [ExplorationWebsite(**dict(row)) for row in self.db.execute(
             "SELECT * FROM exploration_websites WHERE kind != 'removed' ORDER BY rowid"
@@ -433,10 +500,9 @@ class ExplorationDiary:
         return [row[0] for row in self.db.execute("SELECT domain FROM exploration_websites")]
 
     def add_website(self, address):
-        domain = website_domain(address)
+        domain, address = site_address(address)
         if not domain:
             raise ValueError("请输入公开网站的网址或域名。")
-        address = address.strip()
         link_url = ""
         if address.lower() != domain:
             parts = read_url(address if "://" in address else "https://" + address)
@@ -453,6 +519,7 @@ class ExplorationDiary:
             self.db.execute("""UPDATE exploration_trials SET state='paused', lease=0
                 WHERE domain=? AND state IN ('ready','running','waiting')""", (domain,))
             self.db.execute("UPDATE exploration_websites SET kind = 'removed' WHERE domain = ?", (domain,))
+            self.db.execute("DELETE FROM exploration_site_failures WHERE domain=?", (domain,))
 
     def _afternoon_plan(self, day):
         last = self.db.execute("""
@@ -612,12 +679,14 @@ class ExplorationDiary:
 
     def finish(self, outing_id, discovery=None, *, website=None, video_agent=False, question_id=None,
                goal_id=None, blocked_video="", alternative_tried=False, avoid_url="", method_agent="", method_domain="", automatic=False):
+        # A summary can suggest what to try next, but must never become a memory.
+        if discovery and discovery.evidence_kind not in {"article", "transcript", "subtitle", "audio_transcript", "video_frame"}:
+            discovery = None
         with self.db:
             if not self.db.execute("""
                 UPDATE outings SET state=? WHERE id=? AND state='pending'
             """, ("done" if discovery else "error", outing_id)).rowcount:
                 return False
-            evidence = False
             if discovery is not None:
                 self.db.execute("""
                     UPDATE outings SET title = ?, url = ?, evidence_kind = ?,
@@ -626,13 +695,9 @@ class ExplorationDiary:
                           discovery.reaction, discovery.next_topic, outing_id))
                 video = video_page(discovery.url)
                 source = exploration_source(discovery.url)
-                evidence = bool(discovery.evidence_kind != "metadata" or (
-                    discovery.picture and discovery.picture.kind in {"figure", "frame"}
-                ))
                 is_video = bool(video or video_agent or discovery.video or discovery.evidence_kind == "transcript")
-                detail = discovery.liked_detail if discovery.evidence_kind != "metadata" or discovery.picture else ""
                 self.db.execute("INSERT OR REPLACE INTO exploration_impressions VALUES (?, ?, ?, ?, ?)",
-                                (outing_id, source, detail, is_video, discovery.subject))
+                                (outing_id, source, discovery.liked_detail, is_video, discovery.subject))
                 if discovery.picture:
                     picture = discovery.picture
                     self.db.execute("""
@@ -647,7 +712,7 @@ class ExplorationDiary:
                     self.methods.remember_need(outing_id, discovery.share_need, method_agent, method_domain, automatic)
                 if question_id is not None:
                     answered = False
-                    if discovery.followup_answer and evidence:
+                    if discovery.followup_answer:
                         answered = self.db.execute("""
                             UPDATE shared_questions SET answer = ?, answer_id = ?
                             WHERE id = ? AND last_attempt = ? AND answer_id IS NULL
@@ -655,11 +720,11 @@ class ExplorationDiary:
                     if not answered:
                         # Still a diary entry, but there is no answer to bring back.
                         self.db.execute("UPDATE outings SET shared = 1 WHERE id = ?", (outing_id,))
-            project_subject = (discovery.subject or discovery.liked_detail) if evidence else ""
-            if evidence:
+            project_subject = (discovery.subject or discovery.liked_detail) if discovery else ""
+            if discovery:
                 self.family_shares.relate(outing_id, discovery, source)
             if goal_id is not None:
-                answer = discovery.followup_answer if evidence and source != avoid_url else ""
+                answer = discovery.followup_answer if discovery and source != avoid_url else ""
                 answered = self.growth.finish(goal_id, outing_id, answer=answer, blocked_video=blocked_video,
                                               alternative_tried=alternative_tried)
                 if answered and self.growth.record_project_evidence(
@@ -668,7 +733,7 @@ class ExplorationDiary:
                     self.growth.remember(outing_id, discovery.next_topic)
                 elif discovery and not answered:
                     self.db.execute("UPDATE outings SET shared=1 WHERE id=?", (outing_id,))
-            elif question_id is None and evidence:
+            elif question_id is None and discovery:
                 if curiosity_key(discovery.next_topic) or curiosity_key(discovery.liked_detail):
                     self.growth.record_project_evidence(outing_id, project_subject, project_source(source))
                 self.growth.remember(outing_id, discovery.next_topic)
@@ -703,7 +768,8 @@ class ExplorationDiary:
             WITH first_encounters AS (
                 SELECT i.liked_detail, i.source, MIN(o.local_day) AS day
                 FROM exploration_impressions i JOIN outings o ON o.id = i.outing_id
-                WHERE i.liked_detail != '' AND o.state = 'done' GROUP BY i.liked_detail, i.source
+                WHERE i.liked_detail != '' AND o.state = 'done' AND o.evidence_kind != 'metadata'
+                GROUP BY i.liked_detail, i.source
             )
             SELECT liked_detail, MIN(5, COUNT(DISTINCT day)) AS weight
             FROM first_encounters WHERE day BETWEEN ? AND ?
@@ -727,7 +793,8 @@ class ExplorationDiary:
             SELECT COALESCE(NULLIF(i.subject, ''), o.title) AS topic, SUM(r.visits + r.seconds / 45.0) AS attention
             FROM video_diary_reads r JOIN outings o ON o.id = r.outing_id
             LEFT JOIN exploration_impressions i ON i.outing_id = o.id
-            WHERE r.day BETWEEN ? AND ? GROUP BY COALESCE(NULLIF(i.subject, ''), o.title)
+            WHERE o.state='done' AND o.evidence_kind!='metadata' AND r.day BETWEEN ? AND ?
+            GROUP BY COALESCE(NULLIF(i.subject, ''), o.title)
             ORDER BY attention DESC, MAX(r.last_read) DESC LIMIT 16
         """, ((today - timedelta(days=20)).isoformat(), today.isoformat()))
         return [(row[0][:80], row[1]) for row in rows]
@@ -754,7 +821,8 @@ class ExplorationDiary:
             LEFT JOIN exploration_sharing_feedback h ON h.outing_id=o.id
             LEFT JOIN exploration_project_evidence e ON e.outing_id=o.id
             LEFT JOIN exploration_projects p ON p.subject_key=e.subject_key
-            WHERE o.state = 'done' AND o.shared = 0 AND (h.hold_until IS NULL OR h.hold_until <= ?)
+            WHERE o.state = 'done' AND o.evidence_kind != 'metadata' AND o.shared = 0
+            AND (h.hold_until IS NULL OR h.hold_until <= ?)
             AND NOT EXISTS (SELECT 1 FROM exploration_trials t WHERE t.outing_id=o.id AND t.state IN ('running','waiting','ready')
                 AND EXISTS (SELECT 1 FROM agents a WHERE a.id=t.agent_id AND a.enabled AND a.provider='deepseek'
                 AND (NOT t.automatic OR (a.background AND EXISTS(SELECT 1 FROM settings WHERE automatic)))))

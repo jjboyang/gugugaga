@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 
 from pet.explore.exploration import (
     AgentConnection, DEEPSEEK_MODEL, DEEPSEEK_SEARCH_ENDPOINT, DIFY_ENDPOINT,
-    ExplorationSettings, MAX_DAILY_EXPLORATIONS, OPENAI_ENDPOINT, public_url, read_url, website_domain,
+    ExplorationSettings, MAX_DAILY_EXPLORATIONS, OPENAI_ENDPOINT, public_url, read_url, site_address,
 )
 from pet.explore.exploration_growth import PUBLIC_TRANSCRIPTION, SHARE_LEARN_DAYS
 from pet.memory_movie import MemoryMovie
@@ -226,7 +226,8 @@ class DiscoveryNote(QScrollArea):
             source += f" {timestamp_text(start_ms)}"
             if end_ms is not None and end_ms // 1000 > start_ms // 1000:
                 source += f"–{timestamp_text(end_ms)}"
-        self.observation_heading.setText(f"我看到的  ·  {source}")
+        self.observation_heading.setText("仅有标题或简介 · 未核实原内容" if entry["evidence_kind"] == "metadata"
+                                         else f"我看到的  ·  {source}")
         self.observation.setText(entry["observation"])
         next_topic = entry["next_topic"] or ""
         self.next_topic.setText(next_topic)
@@ -445,7 +446,7 @@ class ExplorationPanel(QDialog):
             if start_ms is None:
                 start_ms = entry["picture_ms"]
             self.source_url = playback_url(self.source_url, start_ms)
-            self.source.setText("播放原视频" if start_ms is None else f"从 {timestamp_text(start_ms)} 播放")
+            self.source.setText("打开原链接" if start_ms is None else f"从 {timestamp_text(start_ms)} 播放")
         self.source.setEnabled(public_url(self.source_url))
         if entry is None:
             self.entry_id = None
@@ -673,8 +674,13 @@ class WebsiteSettingsPanel(QDialog):
     def refresh(self, selected_domain=None):
         self.sites.clear()
         sites = self.controller.diary.websites()
+        delays = self.controller.diary.site_delays(time.time())
         for site in sites:
             kind = "你预设的" if site.kind == "preset" else "她自己发现的"
+            if site.domain in delays:
+                count, until = delays[site.domain]
+                state = "降低优先级" if count == 1 else "暂停访问"
+                kind += f"  ·  {state}至 {datetime.fromtimestamp(until):%H:%M}"
             add_card(self.sites, site.domain, kind, value=site)
         self.empty.setVisible(not sites)
         self.sites.setVisible(bool(sites))
@@ -700,7 +706,7 @@ class WebsiteSettingsPanel(QDialog):
         try:
             address = self.address.text()
             self.controller.diary.add_website(address)
-            self.refresh(website_domain(address))
+            self.refresh(site_address(address.strip())[0])
         except ValueError as error:
             self._show_error(str(error))
             return

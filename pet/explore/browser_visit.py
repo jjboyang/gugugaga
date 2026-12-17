@@ -18,6 +18,20 @@ def allowed_page(url, domain):
     return bool(host and within_website(host, domain))
 
 
+def page_issue(title, text):
+    """Recognize explicit error pages, not arbitrary mentions in long articles."""
+    heading = " ".join(title.casefold().split())
+    intro = " ".join(text[:800].casefold().split())
+    if ("视频去哪了呢" in heading or "视频内容已被up主删除" in intro
+            or "视频已被删除" in intro or "this video has been removed" in intro
+            or heading.startswith(("404 not found", "410 gone", "页面不存在"))):
+        return "missing"
+    if (any(word in heading for word in ("安全验证", "登录", "captcha", "access denied", "just a moment"))
+            or any(word in intro for word in ("请完成安全验证", "登录后才能观看", "sign in to confirm you’re not a bot"))):
+        return "restricted"
+    return ""
+
+
 class BrowserVisit(QObject):
     completed = Signal(dict)
     progress = Signal(str)

@@ -52,6 +52,11 @@ class BrowserTests(unittest.TestCase):
         return [json.loads(line) for line in process.stdout.splitlines() if line.startswith("{")]
 
     @unittest.skipUnless(WEBENGINE, "Qt WebEngine is not installed")
+    def test_deleted_bilibili_page_is_not_a_video_or_article(self):
+        result, = self.render("deleted")
+        self.assertEqual(result, {"url": "https://www.bilibili.com/video/BV1AM411i7om/", "issue": "missing"})
+
+    @unittest.skipUnless(WEBENGINE, "Qt WebEngine is not installed")
     def test_render_dynamic_article(self):
         result, = self.render("article")
         self.assertIn("after scrolling", result["text"])
@@ -83,9 +88,12 @@ def render_fixture(mode):
     app = QApplication([])
     profile = QWebEngineProfile(app)
     movie = mode == "movie"
-    page = FixtureReader(profile, "bilibili.com" if movie else "example.org", movie)
+    page = FixtureReader(profile, "example.org" if mode == "article" else "bilibili.com", movie)
     assert profile.isOffTheRecord() and page.isAudioMuted()
-    if movie:
+    if mode == "deleted":
+        page.setHtml("<title>视频去哪了呢？_哔哩哔哩_bilibili</title><main>视频内容已被UP主删除，视频无法观看，敬请谅解。</main>",
+                     QUrl("https://www.bilibili.com/video/BV1AM411i7om/"))
+    elif movie:
         page.setHtml('<a href="https://evil.org/video/BV123">skip</a>'
                      '<a href="https://www.bilibili.com/video/BV1Test/">Bird</a>',
                      QUrl("https://search.bilibili.com/video?keyword=bird"))

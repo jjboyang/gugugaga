@@ -73,7 +73,7 @@ BILIBILI_SEARCH_RESULT = {"results": [
 ]}
 BILIBILI_REACTION = {"choices": [{"message": {"content": json.dumps(
     {"choice": 1, "reaction": "鲸鲸，想看看是哪种小鸟。", "next_topic": "海边常见小鸟",
-     "site_choice": 1, "url": "https://www.example.org/ignored", "observation": "我看到了未证实的画面。",
+     "video_choice": 1, "site_choice": 1, "url": "https://www.example.org/ignored", "observation": "我看到了未证实的画面。",
      "picture_choice": 1, "picture_reason": PICTURE_REASON},
 )}}]}
 BILIBILI_PAGE = {"title": "海边的小鸟", "content": (
@@ -115,6 +115,23 @@ class PictureCollectionTests(unittest.TestCase):
 
 
 class VideoCollectionTests(unittest.TestCase):
+    def test_local_network_failure_and_removal_have_distinct_outcomes(self):
+        from pet.explore.exploration_video import _video_error, collect_video
+        for line, expected, delay in (
+                ("getaddrinfo failed: private-url", "网络", True),
+                ("This video has been removed", "已删除", False),
+                ("HTTP Error 403", "受限", True)):
+            def failure(*args, issues, **kwargs):
+                issues.append(_video_error(line.encode()))
+                return None
+            with patch("pet.explore.exploration_video._run", side_effect=failure), \
+                    patch("pet.explore.exploration_video.importlib.util.find_spec", return_value=True):
+                material = collect_video(video_page(BILIBILI_URL), threading.Event())
+            self.assertEqual(material.access_failed, delay)
+            self.assertIn(expected, material.status)
+            self.assertNotIn("private-url", material.status)
+
+
     def test_bilibili_video_and_audio_send_a_browser_user_agent_before_the_input(self):
         video_url = "https://upos.example.bilivideo.com/video.m4s"
         audio_url = "https://upos.example.bilivideo.com/audio.m4s"
@@ -284,6 +301,11 @@ class AgentHandler(BaseHTTPRequestHandler):
                                     "followup_answer": "退潮后，它去了沙洲。"},
             "/video": VIDEO_RESULT,
             "/deepseek-search": BILIBILI_SEARCH_RESULT,
+            "/mixed-results": {"results": [
+                {"url": f"https://www.bilibili.com/video/{bv}/", "title": bv, "snippet": "过期的简介。"}
+                for bv in ("BV1AM411i7om", "BV1TestFish", "BV3Live", "BV4Other", "BV5Other")]},
+            "/deleted": {"title": "视频去哪了呢？_哔哩哔哩_bilibili", "content": "视频内容已被UP主删除，视频无法观看。"},
+            "/empty-page": {"content": ""},
             "/deepseek-empty": {"results": BILIBILI_SEARCH_RESULT["results"][:2]},
             "/deepseek-site-search": {"results": [
                 {"url": "https://movie.ysjf.com/", "title": "观影信息发布平台"},
@@ -630,7 +652,10 @@ class ExplorationIntegrationTests(unittest.TestCase):
             controller.start_exploring()
             self.finish_round()
             self.assertEqual(controller.diary.growth.pending_install()["id"], goal_id)
-            self.assertEqual(self.server.received[-2][1]["url"], LINKED_PAGE)
+            # The unusable video no longer teaches a new domain just from its snippet.
+            self.assertEqual(self.server.received[-2][1]["url"], "https://www.bilibili.com/read/cv1")
+            self.assertNotIn(LINKED_SITE, {site.domain for site in controller.diary.websites()
+                                          if site.source_url == BILIBILI_URL})
             launch.assert_not_called()
 
             controller.last_touch -= 60
@@ -659,6 +684,7 @@ class ExplorationIntegrationTests(unittest.TestCase):
             controller._check_ffmpeg_install()
             goal = controller.diary.growth.rows()[0]
             self.assertEqual(goal["state"], "open")
+            self.video_read.return_value = VideoMaterial(captions=[TimedText("subtitle", 0, 2000, "海鸟。")])
             controller.start_exploring()
             self.finish_round()
             self.assertEqual(self.server.received[-2][1]["url"], BILIBILI_URL)
@@ -739,7 +765,7 @@ class ExplorationIntegrationTests(unittest.TestCase):
         agent = self.connection("video", "video")
         for index, title in enumerate(("雨天逛早市", "老街早餐摊")):
             outing = diary.reserve(agent, Activity(title, "video", title), now.timestamp(), now.date().isoformat(), 4)
-            result = VIDEO_RESULT | {"title": title, "url": f"https://example.org/video/{index}", "subject": "早市小吃"}
+            result = VIDEO_RESULT | {"evidence_kind": "transcript", "title": title, "url": f"https://example.org/video/{index}", "subject": "早市小吃"}
             diary.finish(outing, parse_result(agent, json.dumps(result)), video_agent=True)
             diary.record_video_read(outing, now, 45)
         self.assertEqual(diary.watched_topics(now.date()), [("早市小吃", 4)])
@@ -750,9 +776,9 @@ class ExplorationIntegrationTests(unittest.TestCase):
         now = datetime.now()
         agent = self.connection("video", "video")
         day = now.date().isoformat()
-        for result in (Discovery(**VIDEO_RESULT), Discovery(**WEB_RESULT)):
+        for result in (replace(Discovery(**VIDEO_RESULT), evidence_kind="transcript"), Discovery(**WEB_RESULT)):
             outing = diary.reserve(agent, Activity("测试", "video", "测试"), now.timestamp(), day, 4)
-            diary.finish(outing, result, video_agent=result.evidence_kind == "metadata")
+            diary.finish(outing, result, video_agent=result.evidence_kind == "transcript")
         self.controller.open_panel()
         self.app.processEvents()
         panel = self.controller.panel
@@ -997,8 +1023,8 @@ class ExplorationIntegrationTests(unittest.TestCase):
         self.assertIsNone(authorization)
         self.assertEqual(request["topic"], WEB_RESULT["next_topic"])
         self.assertEqual(request["previous"]["url"], WEB_RESULT["url"])
-        self.assertEqual(self.controller.panel.history.count(), 2)
-        self.assertIn("标题或简介", self.controller.panel.detail.observation_heading.text())
+        self.assertEqual(self.controller.panel.history.count(), 1)
+        self.assertIn("只找到了标题或简介", self.controller.status)
         self.controller.start_exploring()
         self.assertIsNone(self.controller.reply)
         self.assertIn("次数用完", self.controller.status)
@@ -1203,7 +1229,7 @@ class ExplorationIntegrationTests(unittest.TestCase):
         need = ShareNeed("想对照水位", "单看一张记不准", "comparison", 2100)
         now = datetime.now()
         entry_id = diary.reserve(agent, activity, now.timestamp(), now.date().isoformat(), 3)
-        diary.finish(entry_id, replace(Discovery(**VIDEO_RESULT), url=BILIBILI_URL, share_need=need),
+        diary.finish(entry_id, replace(Discovery(**VIDEO_RESULT), url=BILIBILI_URL, evidence_kind="subtitle", share_need=need),
                      method_agent=agent.id, method_domain=BILIBILI_DOMAIN)
         command = ["/usr/local/bin/brew", "install", "ffmpeg"]
         frames = [Image.new("RGB", (256, 144), color) for color in ("blue", "green")]
@@ -1426,6 +1452,128 @@ class ExplorationIntegrationTests(unittest.TestCase):
         self.make_pet()
         self.assertEqual(self.controller.diary.settings(), old_settings)
 
+    def test_old_short_link_is_migrated_without_forgetting_removed_youtube(self):
+        canonical = "https://www.youtube.com/watch?v=M7lc1UVf-VE"
+        short = "https://youtu.be/M7lc1UVf-VE?si=private&t=20"
+        diary = self.controller.diary
+        with diary.db:
+            diary.db.execute("INSERT INTO exploration_websites(domain, kind, link_url) VALUES (?, ?, ?)",
+                             ("youtu.be", "learned", short))
+        self.close_pet(self.controller, self.window)
+        self.make_pet()
+        diary = self.controller.diary
+        self.assertEqual([w.domain for w in diary.websites()], [BILIBILI_DOMAIN, "youtube.com"])
+        self.assertEqual(diary.websites()[-1].link_url, canonical)
+        diary.remove_website("youtube.com")
+        self.assertEqual(website_links(short, diary.known_website_domains()), [])
+        diary.add_website(short)
+        self.assertEqual(diary.websites()[-1].link_url, canonical)
+        self.assertEqual(website_links(short, [BILIBILI_DOMAIN])[0]["url"], canonical)
+        results = parse_website_search(json.dumps({"results": [
+            {"url": short, "title": "短链"}, {"url": canonical, "title": "同一条"},
+            {"url": "https://youtu.be.invalid/M7lc1UVf-VE", "title": "无效"},
+        ]}), ExplorationWebsite("youtube.com"))
+        self.assertEqual([row["url"] for row in results], [canonical])
+
+    def test_legacy_summaries_stay_visible_but_never_shared_or_used_as_tastes(self):
+        c = self.controller
+        diary = c.diary
+        now = datetime.now()
+        def reserve():
+            return diary.reserve(deepseek_connection(), Activity("鸟", "video", "鸟"),
+                                 now.timestamp(), now.date().isoformat(), 10)
+        entry = reserve()
+        diary.finish(entry, replace(Discovery(**VIDEO_RESULT), url=BILIBILI_URL, liked_detail="旧简介"))
+        self.assertEqual(diary.recent(), [])
+        self.assertIsNone(diary.db.execute("SELECT * FROM exploration_impressions").fetchone())
+        with diary.db:
+            diary.db.execute("""UPDATE outings SET state='done', title='历史记录', url=?, evidence_kind='metadata',
+                             reaction='想听', observation='旧简介' WHERE id=?""", (BILIBILI_URL, entry))
+        c.open_panel()
+        self.assertEqual(c.panel.history.count(), 1)
+        self.assertIn("未核实", c.panel.detail.observation_heading.text())
+        self.assertEqual(c.panel.source.text(), "打开原链接")
+        self.assertIsNone(diary.latest_unshared())
+
+    def test_site_failure_deprioritizes_then_pauses_without_reserving_an_outing(self):
+        self.enable_browser()
+        c = self.controller
+        diary = c.diary
+        now = time.time()
+        diary.add_website("example.org")
+        diary.record_site_access(BILIBILI_DOMAIN, False, now)
+        self.assertEqual([s.domain for s in diary.available_websites(now + 10)], ["example.org"])
+        self.assertEqual(len(diary.available_websites(now + 1801)), 2)
+        diary.remove_website("example.org")
+        with patch("pet.explore.browser_visit.BrowserVisit.start"):
+            c.start_exploring()
+            c.visit.completed.emit({"url": BILIBILI_URL, "issue": "restricted"})
+        self.assertIn("登录或验证", c.status)
+        self.assertIn("60 分钟", c.status)
+        self.close_pet(c, self.window)
+        self.make_pet()
+        c = self.controller
+        self.credentials.get.return_value = "test-key"
+        c.start_exploring()
+        self.assertIsNone(c.outing)
+        self.assertIn("不扣本轮", c.status)
+        self.assertEqual(c.diary.calls_on(datetime.now().date().isoformat()), 1)
+        self.assertEqual(c.diary.available_websites(now + 3700)[0].domain, BILIBILI_DOMAIN)
+        c.diary.record_site_access(BILIBILI_DOMAIN, True, now + 3700)
+        self.assertEqual(c.diary.site_delays(now), {})
+
+    def test_deleted_then_cover_only_then_subtitle_share_one_quota_and_no_stale_material(self):
+        self.enable_browser()
+        c = self.controller
+        self.image_download.side_effect = lambda url, **kw: picture_bytes() if url == PICTURE_URL else b""
+        self.video_read.side_effect = [VideoMaterial(), VideoMaterial(
+            captions=[TimedText("subtitle", 0, 3000, "小鸟在水里。")])]
+        post = c.network.post
+        deleted = "https://www.bilibili.com/video/BV1AM411i7om/"
+        def fixture(request, body):
+            endpoint = request.url().toString()
+            if endpoint == DEEPSEEK_SEARCH_ENDPOINT:
+                path = "/mixed-results"
+            elif endpoint == DEEPSEEK_FETCH_ENDPOINT:
+                path = "/deepseek-bilibili-page" if json.loads(bytes(body))["url"] == BILIBILI_URL else "/empty-page"
+            else:
+                path = "/deepseek-chat"
+            request.setUrl(QUrl(f"http://127.0.0.1:{self.server.server_port}{path}"))
+            return post(request, body)
+
+        with patch("pet.explore.browser_visit.BrowserVisit.start"), patch.object(c.network, "post", side_effect=fixture):
+            c.start_exploring()
+            c.visit.completed.emit({"issue": "missing", "url": deleted})
+            self.finish_round()
+        self.assertEqual([r[0] for r in self.server.received], [
+            "/mixed-results", "/deepseek-bilibili-page", "/empty-page", "/deepseek-chat"])
+        self.assertEqual(c.diary.calls_on(datetime.now().date().isoformat()), 1)
+        entry, = c.diary.recent()
+        self.assertIn("BV3Live", entry["url"])
+        self.assertEqual(entry["observation"], "小鸟在水里。")
+        self.assertFalse(entry["has_picture"])
+        self.assertNotIn(LINKED_SITE, c.diary.known_website_domains())
+        self.assertEqual(c.diary.site_delays(time.time()), {})
+
+    def test_three_deleted_results_stop_without_reaction_or_site_penalty(self):
+        c = self.controller
+        self.credentials.get.return_value = "test-key"
+        c.save_connection(deepseek_connection(), None, "test-key")
+        post = c.network.post
+        def fixture(request, body):
+            path = "/mixed-results" if request.url().toString() == DEEPSEEK_SEARCH_ENDPOINT else "/deleted"
+            request.setUrl(QUrl(f"http://127.0.0.1:{self.server.server_port}{path}"))
+            return post(request, body)
+        with patch.object(c.network, "post", side_effect=fixture):
+            c.start_exploring()
+            self.finish_round()
+        self.assertEqual([r[0] for r in self.server.received], ["/mixed-results"] + ["/deleted"] * 3)
+        self.assertIn("已删除", c.status)
+        self.assertEqual(c.diary.calls_on(datetime.now().date().isoformat()), 1)
+        self.assertFalse(c.diary.recent())
+        self.video_read.assert_not_called()
+        self.assertEqual(c.diary.site_delays(time.time()), {})
+
     def enable_browser(self):
         self.credentials.get.return_value = "test-key"
         self.assertEqual(self.controller.save_connection(deepseek_connection(), None, "test-key"), "")
@@ -1474,9 +1622,10 @@ class ExplorationIntegrationTests(unittest.TestCase):
             c.start_exploring()
             c.visit.completed.emit({"url": BILIBILI_URL, "title": "沙洲上的鸟", "played": True})
             self.finish_round()
-            self.assertEqual(c.diary.recent()[0]["evidence_kind"], "metadata")
-            self.assertIn("已静音播放", c.status)
-            self.assertEqual([r[0] for r in self.server.received], ["/deepseek-chat"])
+            self.assertEqual(c.diary.recent(), [])
+            self.assertIn("只找到了标题或简介", c.status)
+            self.assertEqual([r[0] for r in self.server.received], ["/deepseek-search"])
+            self.video_read.return_value = VideoMaterial(captions=[TimedText("subtitle", 0, 2000, "沙洲上的鸟。")])
             self.server.received.clear()
             c.start_exploring()
             c.visit.completed.emit({"url": "https://www.bilibili.com.example.org/video/BV1/",
@@ -1487,6 +1636,7 @@ class ExplorationIntegrationTests(unittest.TestCase):
             self.assertEqual(start.call_count, 2)
             self.assertEqual(c.diary.calls_on(datetime.now().date().isoformat()), 2)
             self.assertIn("原来的方式", c.status)
+            self.assertEqual(c.diary.recent()[0]["evidence_kind"], "subtitle")
 
     def test_browser_article_reaches_reaction_and_learned_sites_keep_remote_fetch(self):
         self.enable_browser()
@@ -1512,6 +1662,7 @@ class ExplorationIntegrationTests(unittest.TestCase):
             c._finish_outing("test")
 
     def test_deepseek_rotates_presets_and_revisits_a_learned_website_after_restart(self):
+        self.video_read.return_value = VideoMaterial(captions=[TimedText("subtitle", 0, 2000, "岸边有小鸟。")])
         secret = "deepseek-test-key"
         self.image_download.side_effect = lambda url, **_kw: picture_bytes() if url == PICTURE_URL else b""
         self.credentials.get.return_value = secret
@@ -1658,6 +1809,7 @@ class ExplorationIntegrationTests(unittest.TestCase):
                 self.assertEqual(self.controller.diary.recent()[0]["url"], url)
 
     def test_vision_rejection_retries_as_text_without_losing_the_note(self):
+        self.video_read.return_value = VideoMaterial(captions=[TimedText("subtitle", 0, 2000, "岸边有小鸟。")])
         secret = "deepseek-test-key"
         self.credentials.get.return_value = secret
         self.image_download.side_effect = lambda url, **_kw: picture_bytes() if url == PICTURE_URL else b""

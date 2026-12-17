@@ -1,6 +1,7 @@
 """Read short, timestamped samples from a publicly playable video."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from html import unescape
 from http.client import HTTPSConnection, HTTPException
@@ -59,6 +60,7 @@ class VideoMaterial:
     needs_ffmpeg: bool = False
     title: str = ""
     stream: tuple[str, float] | None = None
+    access_failed: bool = False
 
 
 def playback_url(url, timestamp_ms):
@@ -79,23 +81,46 @@ def timestamp_text(ms):
     return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
 
 
-def _run(command, cancelled, deadline, *, capture=0):
+def _video_error(raw):
+    # Only a local classification survives. Tool messages can contain URLs or tokens.
+    message = raw.decode("utf-8", "ignore").lower()
+    if any(marker in message for marker in ("timed out", "connection refused", "connection reset",
+                                            "network is unreachable", "name resolution", "getaddrinfo failed",
+                                            "unable to resolve", "failed to resolve", "no route to host",
+                                            "nodename nor servname", "name or service not known")):
+        return "network"
+    if any(marker in message for marker in ("has been removed", "has been deleted", "视频已被删除",
+                                            "视频内容已被up主删除", "视频不见了", "视频不存在")):
+        return "missing"
+    if any(marker in message for marker in ("login required", "sign in to confirm", "private video",
+                                            "http error 403", "http error 412", "http error 429", "请先登录")):
+        return "restricted"
+    return ""
+
+
+def _run(command, cancelled, deadline, *, capture=0, issues=None):
     """Run a single worker command with bounded output and cancellation."""
     if cancelled.is_set() or monotonic() >= deadline:
         return None
     try:
-        with TemporaryFile() as stdout, Popen(
-            command, stdin=DEVNULL, stdout=stdout if capture else DEVNULL, stderr=DEVNULL,
+        errors = TemporaryFile() if issues is not None else nullcontext(DEVNULL)
+        with TemporaryFile() as stdout, errors as stderr, Popen(
+            command, stdin=DEVNULL, stdout=stdout if capture else DEVNULL, stderr=stderr,
         ) as process:
             while process.poll() is None:
                 if cancelled.is_set() or monotonic() >= deadline or (capture and stdout.tell() > capture):
                     process.kill()
+                    if issues is not None and not cancelled.is_set() and monotonic() >= deadline:
+                        issues.append("timeout")
                     return None
                 try:
                     process.wait(timeout=0.15)
                 except TimeoutExpired:
                     pass
             if process.returncode != 0 or (capture and stdout.tell() > capture):
+                if issues is not None:
+                    stderr.seek(0)
+                    issues.append(_video_error(stderr.read(8192)))
                 return None
             if not capture:
                 return b""
@@ -105,17 +130,20 @@ def _run(command, cancelled, deadline, *, capture=0):
         return None
 
 
-def _metadata(extractor, url, cancelled, deadline):
+def _metadata(extractor, url, cancelled, deadline, *, issues=None):
     raw = _run([
         sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-plugin-dirs", "--no-cache-dir",
         "--use-extractors", extractor, "--no-playlist", "--no-warnings", "--quiet",
         "--socket-timeout", "6", "--retries", "0", "--extractor-retries", "0",
         "--write-subs", "--write-auto-subs", "--skip-download", "--dump-single-json", "--", url,
-    ], cancelled, min(deadline, monotonic() + 15), capture=5 * 1024 * 1024)
+    ], cancelled, min(deadline, monotonic() + 15), capture=5 * 1024 * 1024, issues=issues)
     try:
         info = json.loads(raw or b"null")
     except (ValueError, RecursionError):
         return {}
+    if issues is not None and isinstance(info, dict) and info.get("availability") in {
+            "private", "subscriber_only", "premium_only", "needs_auth"}:
+        issues.append("restricted")
     if (not isinstance(info, dict) or info.get("_type") not in {None, "video"}
             or info.get("is_live") or info.get("live_status") in {"is_live", "is_upcoming"}
             or info.get("availability") not in {None, "public", "unlisted"} or info.get("has_drm")):
@@ -313,7 +341,12 @@ def collect_video(source, cancelled, *, timestamp_ms=None, include_audio=True):
     if importlib.util.find_spec("yt_dlp") is None:
         return VideoMaterial(status="安装 yt-dlp 后，我就能试着读取视频片段。")
     deadline = monotonic() + VIDEO_TIMEOUT - 3
-    info = _metadata(extractor, page, cancelled, deadline)
+    issues = []
+    info = _metadata(extractor, page, cancelled, deadline, issues=issues)
+    if issues and issues[0]:
+        messages = {"network": "读取视频时网络连接失败。", "timeout": "视频读取超时。",
+                    "restricted": "视频访问受限，可能需要登录或验证。", "missing": "视频已删除或不存在。"}
+        return VideoMaterial(status=messages[issues[0]], access_failed=issues[0] != "missing")
     title = info.get("title")
     title = " ".join(title.split())[:150] if isinstance(title, str) else ""
     duration = info.get("duration")

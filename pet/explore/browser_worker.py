@@ -17,7 +17,7 @@ from PySide6.QtWebEngineCore import (
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QApplication
 
-from pet.explore.browser_visit import allowed_page
+from pet.explore.browser_visit import allowed_page, page_issue
 from pet.explore.exploration import BILIBILI_DOMAIN, video_page
 from pet.explore.exploration_pictures import _memory_jpeg
 
@@ -67,6 +67,7 @@ READ = r"""(watch => {
         if (video.paused && !video.ended) video.play().catch(()=>{});
     }
     return JSON.stringify({title:document.title.slice(0,150), text,
+        intro:(document.body?.innerText || '').slice(0,800),
         time:video && !video.paused && video.readyState >= 2 ? video.currentTime : null,
         image:(article?.querySelector('img')?.currentSrc ||
             document.querySelector('meta[property="og:image"]')?.content || '').slice(0,2048)});
@@ -176,6 +177,11 @@ class Reader(QWebEnginePage):
             return
         info = json.loads(raw)
         movie = bool(video_page(self.page_url))
+        issue = page_issue(info["title"], info["intro"])
+        if issue:
+            send(url=self.page_url, issue=issue)
+            self.finish()
+            return
         if self.attempt == 1:
             if not movie:
                 self.runJavaScript("window.scrollBy(0,Math.max(500,innerHeight*0.8))", 1)
@@ -191,8 +197,7 @@ class Reader(QWebEnginePage):
         if movie and elapsed >= 2:
             self.runJavaScript(FRAME, 1, lambda data: self.record_video(info, data))
             return
-        if not movie and len(info["text"]) >= 40 and not any(
-                hint in info["title"].casefold() for hint in ("安全验证", "登录", "captcha", "access denied", "just a moment")):
+        if not movie and len(info["text"]) >= 40:
             send(url=self.page_url, title=info["title"], text=info["text"], image=info["image"])
         self.finish()
 
