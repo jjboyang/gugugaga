@@ -15,6 +15,7 @@ from pet.explore.exploration_growth import ExplorationGrowth, curiosity_key, goa
 from pet.explore.exploration_methods import MethodNotebook, ShareNeed
 from pet.family.family_experience import experience_context
 from pet.family.family_share_memory import FamilyShares
+from pet.growth.wishes import Wishes
 
 
 OPENAI_ENDPOINT = "https://api.openai.com/v1/responses"
@@ -245,6 +246,8 @@ class Discovery:
     subject: str = ""
     followup_answer: str = ""
     share_need: ShareNeed | None = None
+    skill_wish: str = ""
+    draft: str = ""
 
 
 @dataclass(frozen=True)
@@ -262,6 +265,9 @@ class Activity:
     goal_id: int | None = None
     avoid_url: str = ""
     retry_url: str = ""
+    wish_id: int | None = None
+    wish_revision: int = 0
+    exercise: str = ""
 
 
 @dataclass(frozen=True)
@@ -399,6 +405,7 @@ class ExplorationDiary:
             self.methods = MethodNotebook(self.db)
             self.family_shares = FamilyShares(self.db)
             self.archive = self.family_shares.archive
+            self.wishes = Wishes(self.db, self.archive)
         except sqlite3.Error:
             self.db.close()
             raise
@@ -572,6 +579,8 @@ class ExplorationDiary:
                 if self._outing_pending(now):
                     raise ValueError("已经在逛啦。")
                 outing_id = self._insert_outing(agent, activity, now, day, website)
+                if activity.wish_id is not None:
+                    self.wishes.reserve(activity, outing_id, day, automatic)
                 if afternoon:
                     self._record_afternoon(day, target, low_use_days, reserved)
                 return outing_id
@@ -684,6 +693,8 @@ class ExplorationDiary:
         if discovery and discovery.evidence_kind not in {"article", "transcript", "subtitle", "audio_transcript", "video_frame"}:
             discovery = None
         with self.db:
+            if self.wishes.stale(outing_id):
+                discovery = website = None
             if not self.db.execute("""
                 UPDATE outings SET state=? WHERE id=? AND state='pending'
             """, ("done" if discovery else "error", outing_id)).rowcount:
@@ -725,6 +736,9 @@ class ExplorationDiary:
             if discovery:
                 self.family_shares.relate(outing_id, discovery, source)
                 self.archive.outing(outing_id)
+            study = self.wishes.receive(outing_id, discovery, time.time())
+            if discovery and not study and question_id is None and goal_id is None:
+                self.wishes.notice(outing_id, discovery, time.time())
             if goal_id is not None:
                 answer = discovery.followup_answer if discovery and source != avoid_url else ""
                 answered = self.growth.finish(goal_id, outing_id, answer=answer, blocked_video=blocked_video,
@@ -735,7 +749,7 @@ class ExplorationDiary:
                     self.growth.remember(outing_id, discovery.next_topic)
                 elif discovery and not answered:
                     self.db.execute("UPDATE outings SET shared=1 WHERE id=?", (outing_id,))
-            elif question_id is None and discovery:
+            elif question_id is None and discovery and not study:
                 if curiosity_key(discovery.next_topic) or curiosity_key(discovery.liked_detail):
                     self.growth.record_project_evidence(outing_id, project_subject, project_source(source))
                 self.growth.remember(outing_id, discovery.next_topic)

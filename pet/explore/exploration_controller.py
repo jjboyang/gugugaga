@@ -39,6 +39,7 @@ from pet.explore.exploration_pictures import PICTURE_TIMEOUT, PictureCandidate, 
 from pet.explore.exploration_video import AudioSample, TimedText, VIDEO_TIMEOUT, VideoMaterial, collect_video, video_page
 from pet.family.family_capabilities import ChatCapabilities
 from pet.life.decoder import DecoderSkill
+from pet.growth.habits import habits
 from pet.life.study import StudyRunner, details as study_details
 from pet.family.family_capability_runner import ChatCapabilityRunner
 from pet.family.family_share_panel import FamilyShareController
@@ -141,6 +142,8 @@ class ExplorationController(QObject):
         self.is_active = is_active
         self.music_topics = music_topics
         self.life = None
+        self.wish_panel = None
+        self.next_wish_check = 0.0
         self.study = self.decoder = None
         self.credentials = credentials if credentials is not None else SystemCredentials()
         self.rng = random.Random()
@@ -196,6 +199,7 @@ class ExplorationController(QObject):
             use_help=self.apply_capability_help,
         )
 
+        self.family_share.wishes = self.diary.wishes if self.diary else None
         self.network = QNetworkAccessManager(self)
         self.deadline = QTimer(self)
         self.deadline.setSingleShot(True)
@@ -699,7 +703,40 @@ class ExplorationController(QObject):
                 return key
         return None
 
-    def start_exploring(self, *, automatic=False):
+    def open_wishes(self):
+        if not self.diary or not self.is_active():
+            return
+        self._cancel_invitation()
+        if self.wish_panel is None:
+            from pet.growth.panel import WishPanel
+            self.wish_panel = WishPanel(self)
+        self.wish_panel.refresh()
+        self.wish_panel.show()
+        self.wish_panel.raise_()
+        self.wish_panel.activateWindow()
+
+    def _wish_time(self):
+        return bool(self.life and self.life.settings.enabled and not self.life.occupied()
+                    and self.diary.wishes.automatic and self.diary.settings().automatic
+                    and 7 <= datetime.now().hour < 23)
+
+    def _grow(self, local, now):
+        if (now < self.next_wish_check or not self.life or not self.life.settings.enabled
+                or self.life.occupied() or self.life.busy or self.outing or self.practice_job
+                or self.invitation or self.chat_trials.active or self.family_share.is_open()
+                or not 7 <= local.hour < 23 or now - self.last_touch < IDLE_BEFORE_EXPLORING
+                or (self.life.panel and self.life.panel.isVisible())
+                or any(p and p.isVisible() for p in (self.wish_panel, self.panel, self.settings_panel,
+                                                     self.growth_panel, self.capability_panel))):
+            return
+        self.next_wish_check = now + 120
+        book = self.diary.wishes
+        if book.automatic:
+            book.reflect(local.timestamp())
+            if book.next_practice(local.timestamp()):
+                self.life.report("刚做了一次小练习，收进「愿望与成长」啦。")
+
+    def start_exploring(self, *, automatic=False, wish_id=None):
         if self.study and self.study.active:
             self.status = "我正在琢磨一句话，等一下再去逛吧。"
             self._refresh()
@@ -727,7 +764,15 @@ class ExplorationController(QObject):
             today = now.date()
             tastes = self.diary.personal_tastes(today)
             music = self.music_topics(today) if self.music_topics else ()
-            activity = self.diary.question_activity(capabilities)
+            if wish_id is not None:
+                activity = self.diary.wishes.plan(capabilities, now.timestamp(), ident=wish_id)
+                if not activity:
+                    self.status = "这个愿望暂时不用再找教程。"
+                    return
+            else:
+                activity = self.diary.question_activity(capabilities)
+                if not activity and automatic and self._wish_time():
+                    activity = self.diary.wishes.plan(capabilities, now.timestamp())
             if activity is None:
                 self._sync_ffmpeg()
                 activity = self.diary.goal_activity(capabilities)
@@ -756,7 +801,8 @@ class ExplorationController(QObject):
                     raise ValueError("先在「探索网站」里加一个网站，我再去逛。")
                 if website.kind == "learned" and website.topic and not activity.from_memory:
                     activity = Activity(website.topic, activity.capability, website.topic)
-            activity = replace(activity, familiar_details=tuple(detail for detail, _ in tastes[:6]))
+            if activity.wish_id is None:
+                activity = replace(activity, familiar_details=tuple(detail for detail, _ in tastes[:6]))
             key = self._read_key(agent)
             if key is None:
                 self._refresh()
@@ -849,6 +895,8 @@ class ExplorationController(QObject):
 
     def stop_exploring(self):
         if self.outing:
+            if self.outing.activity.wish_id:
+                self.diary.wishes.cancel(self.outing.id)
             self._cancel("已停止本轮探索。")
 
     def _cancel(self, reason):
@@ -952,6 +1000,11 @@ class ExplorationController(QObject):
         self.rig.set_exploring(False)
         self.buffer.clear()
         try:
+            if outing.activity.wish_id and ((outing.automatic and not self._wish_time())
+                                            or self.diary.wishes.stale(outing.id) or self.closing or not self.is_active()):
+                self.diary.wishes.cancel(outing.id)
+                discovery = learned = None
+                problem = "已暂停寻找教程。"
             if outing.website and (discovery or outing.access_failed):
                 minutes = self.diary.record_site_access(outing.website.domain, bool(discovery), time.time())
                 if minutes:
@@ -971,7 +1024,13 @@ class ExplorationController(QObject):
                 self.status = "这一轮我留了一张图。"
             else:
                 self.status = problem
-            if discovery:
+            if outing.activity.wish_id:
+                wish = self.diary.wishes.get(outing.activity.wish_id)
+                if wish:
+                    self.status = wish["detail"] or self.status
+            if self.wish_panel and self.wish_panel.isVisible():
+                self.wish_panel.refresh()
+            if discovery and not outing.activity.wish_id:
                 self.study.from_video(outing, discovery)
                 self.status = " ".join(filter(None, (self.status, outing.browser_status, outing.video_status)))
         except sqlite3.Error:
@@ -1482,9 +1541,15 @@ class ExplorationController(QObject):
                 or self.family_share.is_open()
                 or not self.rig.can_show_exploration() or not self.diary.settings().invite_to_share):
             return
+        if self.wish_panel and self.wish_panel.isVisible():
+            return
+        if now - self.last_touch < INVITATION_QUIET_SECONDS + habits(self.diary.wishes).quiet:
+            return
         entry = self.diary.latest_unshared()
         if not entry or not (entry["answer"] or entry["goal_answer"]):
             if self.life and self.life.settings.enabled and self.study.invite(day, DAILY_INVITATION_LIMIT, INVITATION_HOLD_MS):
+                return
+            if self.life and self.life.settings.enabled and self._invite_practice(day):
                 return
             if self.life and self.life.settings.enabled and self._invite_memory(day):
                 return
@@ -1527,6 +1592,31 @@ class ExplorationController(QObject):
             on_defer=lambda: self._defer_discovery(entry["id"]),
         )
         self._show_invitation(prompt)
+
+    def _invite_practice(self, day):
+        wishes = self.diary.wishes
+        if not wishes.automatic or self.life.occupied() or self.life.busy or self.life.studying:
+            return False
+        work = wishes.db.execute("""SELECT id,revision FROM wishes WHERE NOT paused AND NOT prompted
+                AND state IN ('mastered','review') ORDER BY id DESC LIMIT 1""").fetchone()
+        if not work or not self.diary.reserve_invitation(day, DAILY_INVITATION_LIMIT):
+            return False
+        with wishes.db:
+            wishes.db.execute("UPDATE wishes SET prompted=1 WHERE id=?", (work["id"],))
+
+        def reveal():
+            if (self.closing or not self.is_active() or self.life.occupied() or not self.life.settings.enabled
+                    or not self.diary.settings().invite_to_share or not wishes.automatic):
+                return
+            current = wishes.get(work["id"])
+            if current and current["revision"] == work["revision"] and not current["paused"]:
+                trial = wishes.trials(work["id"])[0]
+                text = "爸爸，看看我练的「" + current["name"] + "」！\n" + trial["output"]
+                image = QImage.fromData(trial["picture"], "PNG") if trial["picture"] else QImage()
+                self.window.share_exploration_note(text, image)
+
+        self._show_invitation(self.window.ask_to_share_exploration(reveal, INVITATION_HOLD_MS))
+        return True
 
     def _invite_memory(self, day):
         archive = self.diary.archive
@@ -1589,6 +1679,7 @@ class ExplorationController(QObject):
             if self.study.active or (self.life and self.life.busy):
                 return
             if self.life and self.life.settings.enabled:
+                self._grow(local_time, now)
                 if not self.life.occupied() and 7 <= local_time.hour < 23:
                     self._maybe_invite(now, day)
                 self.life.plan(now, local_time)
@@ -1612,6 +1703,8 @@ class ExplorationController(QObject):
         if self.chat_trials:
             self.chat_trials.stop()
         self.family_share.shutdown()
+        if self.wish_panel:
+            self.wish_panel.close()
         if self.capability_panel is not None:
             self.capability_panel.close()
         if self.panel is not None:

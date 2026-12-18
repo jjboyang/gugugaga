@@ -54,7 +54,7 @@ class LifePanel(QDialog):
         self.memories = None
         if life.archive:
             from pet.memory.panel import MemoryPage
-            self.memories = MemoryPage(self.stack.widget(3), life.archive)
+            self.memories = MemoryPage(self.stack.widget(3), life.archive, self.memory_changed)
         else:
             self.nav[3].setEnabled(False)
         for control in self.findChildren(QPushButton):
@@ -63,6 +63,11 @@ class LifePanel(QDialog):
         self.timer = QTimer(self)
         self.timer.setInterval(700)
         self.timer.timeout.connect(self.refresh_status)
+
+    def memory_changed(self):
+        panel = self.life.explore.wish_panel
+        if panel and panel.isVisible():
+            panel.refresh()
 
     def build_today(self):
         page = QVBoxLayout(self.stack.widget(0))
@@ -77,6 +82,10 @@ class LifePanel(QDialog):
         diary = button("探索日记")
         diary.clicked.connect(lambda: self.life.explore.open_panel())
         row.addWidget(diary)
+        self.wishes = button("愿望与成长")
+        self.wishes.setEnabled(bool(self.life.explore.diary))
+        self.wishes.clicked.connect(self.life.explore.open_wishes)
+        row.addWidget(self.wishes)
         row.addStretch()
         self.pick = button("让鲸鲸挑首歌", "primary")
         self.pick.clicked.connect(lambda: self.life.start())

@@ -615,6 +615,7 @@ class FamilyShareController(QObject):
         self.voice.changed.connect(self._refresh)
         if capabilities:
             capabilities.voice_available = lambda: self.voice.available
+        self.wishes = None
         self.reply_queue = deque()
         self.replying = None
         self.pending = deque()
@@ -970,6 +971,9 @@ class FamilyShareController(QObject):
                 if help_item:
                     self._reply_to_help(ticket, row, latest, turns[:-1], help_item)
                     continue
+                if self.wishes and row["kind"] == "text" and (response := self.wishes.answer(latest)):
+                    self.memory.finish_turn(*ticket, response, local=True)
+                    continue
                 if effect == HUM:
                     moment = start_time("", latest)
                     if (position and row["url"] and ticket not in self.read_results
@@ -1142,6 +1146,10 @@ class FamilyShareController(QObject):
                                       memories=memories,
                                       related_memory=related_memory, experience=experience,
                                       desktop_activity=self._desktop_activity())
+        if self.wishes:
+            from pet.growth.habits import habits
+            if guidance := habits(self.wishes).guidance:
+                context["growth_habits"] = guidance
         if row["audio_summary"] and (not ticket[1] and row["kind"] == "music"
                                      or media_request(row["kind"], latest) == "audio"
                                      or row["melody"] and MELODY_QUESTION.search(latest)):

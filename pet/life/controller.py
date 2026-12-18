@@ -14,6 +14,7 @@ from pet.explore.exploration_controller import (DAILY_INVITATION_LIMIT, IDLE_BEF
                                                 INVITATION_HOLD_MS)
 from pet.explore.exploration_video import DecoderMissing, MusicUnavailable
 from pet.life import desktop
+from pet.growth.habits import habits
 from pet.life.listening import Song, listen, pick_query
 from pet.life.planner import Journal, REASONS
 
@@ -117,7 +118,7 @@ class LifeController(QObject):
         if (not self.settings.enabled or self.closing or not e.is_active() or not e.diary
                 or stamp < j.due or self.busy or e.outing or e.invitation or e.family_share.is_open()
                 or self.occupied() or (self.panel and self.panel.isVisible())
-                or any(p and p.isVisible() for p in (e.panel, e.settings_panel, e.growth_panel, e.capability_panel))
+                or any(p and p.isVisible() for p in (e.panel, e.settings_panel, e.growth_panel, e.capability_panel, e.wish_panel))
                 or now - e.last_touch < IDLE_BEFORE_EXPLORING or not self.rig.can_show_exploration(browsing=True)):
             return
         j.advance(stamp)
@@ -133,7 +134,7 @@ class LifeController(QObject):
             if (now >= self.next_company and idle is not None and idle < 120
                     and self.rig.can_show_exploration()):
                 allowed.append("company")
-        action = j.mood.decide(allowed, j.last, self.rng)
+        action = j.mood.decide(allowed, j.last, self.rng, habits(e.diary.wishes, stamp).scores)
         j.due = stamp + self.rng.randint(480, 840)
         j.last = action
         if action == "company":
@@ -154,7 +155,8 @@ class LifeController(QObject):
         self.refresh()
 
     def wants_share(self):
-        return (self.journal.mood.decide(["share"], self.journal.last, self.rng) == "share"
+        return (self.journal.mood.decide(["share"], self.journal.last, self.rng,
+                                         habits(self.explore.diary.wishes).scores) == "share"
                 and not self.occupied() and not self.busy)
 
     def offer_song(self, day):
@@ -456,6 +458,8 @@ class LifeController(QObject):
 
     def switched(self):
         self.stop()
+        if self.explore.wish_panel:
+            self.explore.wish_panel.close()
         if self.panel:
             self.panel.close()
 

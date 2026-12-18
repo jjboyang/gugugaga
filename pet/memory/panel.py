@@ -8,7 +8,8 @@ from pet.memory.store import LABELS
 
 
 class MemoryPage:
-    def __init__(self, page, archive):
+    def __init__(self, page, archive, changed=None):
+        self.changed = changed
         self.archive = archive
         self.page = page
         layout = QVBoxLayout(page)
@@ -99,7 +100,9 @@ class MemoryPage:
     def forget(self):
         row = self.selected()
         if row and QMessageBox.question(self.page, "忘记这条回忆？",
-                "删除这条长期记忆和关联索引，今后不再用它回忆。原聊天、日记、歌单或学习记录仍保留。",
+                "移除这条长期记忆和依赖它的愿望或练习。原聊天、日记、歌单、歌词和字幕学习记录仍保留。",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
             self.archive.forget(row["ref"])
+            if self.changed:
+                self.changed()
             self.refresh()

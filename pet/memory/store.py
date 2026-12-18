@@ -55,6 +55,7 @@ INSERT OR IGNORE INTO memory_settings VALUES (1,1);
 class Store:
     def __init__(self, db):
         self.db, self.music = db, None
+        self.on_forget = None
         self.listening = None
         db.executescript(SCHEMA)
 
@@ -257,6 +258,8 @@ class Store:
             row = self.get(ref)
             if not row:
                 return
+            if self.on_forget:
+                self.on_forget(ref)
             self._remove(ref)
             self.db.execute("DELETE FROM memories WHERE ref=?", (ref,))
             self.db.execute("INSERT OR IGNORE INTO memory_exclusions VALUES(?)", (ref,))

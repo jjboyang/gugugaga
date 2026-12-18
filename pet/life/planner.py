@@ -43,7 +43,7 @@ class Mood:
             "company": dict(attachment=-15, boredom=-8, satisfaction=5),
         }[event])
 
-    def decide(self, allowed, last, rng):
+    def decide(self, allowed, last, rng, preferences=None):
         # A quiet spell competes with every activity, even with quota left.
         if self.energy < 25:
             return "rest"
@@ -56,6 +56,9 @@ class Mood:
             "rest": 85 - self.energy,
             "quiet": 16 + self.satisfaction * .55,
         }
+        for activity, bonus in (preferences or {}).items():
+            if activity in allowed:
+                scores[activity] += max(-9, min(9, bonus))
         return max(sorted(set(allowed) | {"quiet", "rest"}),
                    key=lambda k: scores[k] + rng.uniform(-7, 7) - (18 if k == last else 0))
 
