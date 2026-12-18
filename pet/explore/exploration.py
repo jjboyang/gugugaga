@@ -398,6 +398,7 @@ class ExplorationDiary:
             self.growth = ExplorationGrowth(self.db)
             self.methods = MethodNotebook(self.db)
             self.family_shares = FamilyShares(self.db)
+            self.archive = self.family_shares.archive
         except sqlite3.Error:
             self.db.close()
             raise
@@ -723,6 +724,7 @@ class ExplorationDiary:
             project_subject = (discovery.subject or discovery.liked_detail) if discovery else ""
             if discovery:
                 self.family_shares.relate(outing_id, discovery, source)
+                self.archive.outing(outing_id)
             if goal_id is not None:
                 answer = discovery.followup_answer if discovery and source != avoid_url else ""
                 answered = self.growth.finish(goal_id, outing_id, answer=answer, blocked_video=blocked_video,
@@ -760,7 +762,8 @@ class ExplorationDiary:
         ).fetchall()
 
     def chat_experience(self, message, *, work_url=""):
-        return experience_context(self.db, message, datetime.now().date(), work_source=exploration_source(work_url))
+        return experience_context(self.db, message, datetime.now().date(),
+                                  work_source=exploration_source(work_url), archive=self.archive)
 
     def personal_tastes(self, today):
         # Per detail, count a source once, even if it was opened again on another day.
@@ -769,6 +772,7 @@ class ExplorationDiary:
                 SELECT i.liked_detail, i.source, MIN(o.local_day) AS day
                 FROM exploration_impressions i JOIN outings o ON o.id = i.outing_id
                 WHERE i.liked_detail != '' AND o.state = 'done' AND o.evidence_kind != 'metadata'
+                  AND NOT EXISTS (SELECT 1 FROM memory_exclusions WHERE ref='outing:'||o.id)
                 GROUP BY i.liked_detail, i.source
             )
             SELECT liked_detail, MIN(5, COUNT(DISTINCT day)) AS weight
@@ -794,6 +798,7 @@ class ExplorationDiary:
             FROM video_diary_reads r JOIN outings o ON o.id = r.outing_id
             LEFT JOIN exploration_impressions i ON i.outing_id = o.id
             WHERE o.state='done' AND o.evidence_kind!='metadata' AND r.day BETWEEN ? AND ?
+              AND NOT EXISTS (SELECT 1 FROM memory_exclusions WHERE ref='outing:'||o.id)
             GROUP BY COALESCE(NULLIF(i.subject, ''), o.title)
             ORDER BY attention DESC, MAX(r.last_read) DESC LIMIT 16
         """, ((today - timedelta(days=20)).isoformat(), today.isoformat()))
@@ -822,6 +827,7 @@ class ExplorationDiary:
             LEFT JOIN exploration_project_evidence e ON e.outing_id=o.id
             LEFT JOIN exploration_projects p ON p.subject_key=e.subject_key
             WHERE o.state = 'done' AND o.evidence_kind != 'metadata' AND o.shared = 0
+            AND NOT EXISTS (SELECT 1 FROM memory_exclusions WHERE ref='outing:'||o.id)
             AND (h.hold_until IS NULL OR h.hold_until <= ?)
             AND NOT EXISTS (SELECT 1 FROM exploration_trials t WHERE t.outing_id=o.id AND t.state IN ('running','waiting','ready')
                 AND EXISTS (SELECT 1 FROM agents a WHERE a.id=t.agent_id AND a.enabled AND a.provider='deepseek'

@@ -1,0 +1,105 @@
+"""Local recall controls, never read by the model or the desktop automation layer."""
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QMessageBox, QVBoxLayout
+
+from pet.explore.exploration_ui import ConnectorPicker, Toggle, add_card, button, card_list, label
+from pet.memory.recall import describe, moment
+from pet.memory.store import LABELS
+
+
+class MemoryPage:
+    def __init__(self, page, archive):
+        self.archive = archive
+        self.page = page
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(14, 14, 14, 14)
+        row = QHBoxLayout()
+        self.filter = ConnectorPicker()
+        for key, title in (("", "全部经历"), ("important", "重要回忆"), *LABELS.items()):
+            self.filter.addItem(title, key)
+        row.addWidget(self.filter)
+        self.query = QLineEdit()
+        self.query.setMaxLength(100)
+        self.query.setPlaceholderText("搜歌名、作品或印象，比如海边的夕阳")
+        row.addWidget(self.query, 1)
+        find = button("找找", "primary")
+        row.addWidget(find)
+        layout.addLayout(row)
+        self.list = card_list("长期记忆")
+        layout.addWidget(self.list, 1)
+        self.detail = label("", "reaction", wrap=True)
+        self.detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.detail)
+        actions = QHBoxLayout()
+        self.enabled = Toggle("偶尔想起往事来分享")
+        self.enabled.setChecked(archive.enabled())
+        self.enabled.toggled.connect(archive.enable)
+        actions.addWidget(self.enabled)
+        actions.addStretch()
+        self.pin = button("记牢这条")
+        self.pin.clicked.connect(self.toggle_pin)
+        actions.addWidget(self.pin)
+        self.remove = button("忘记这条", "remove")
+        self.remove.clicked.connect(self.forget)
+        actions.addWidget(self.remove)
+        layout.addLayout(actions)
+        self.list.currentRowChanged.connect(self.show)
+        self.query.returnPressed.connect(self.refresh)
+        self.query.textChanged.connect(self._reset)
+        self.filter.currentIndexChanged.connect(self.refresh)
+        find.clicked.connect(self.refresh)
+
+    def _reset(self, text):
+        if not text:
+            self.refresh()
+
+    def refresh(self, *_):
+        kind = self.filter.currentData()
+        text = self.query.text().strip()
+        if kind == "important":
+            rows = self.archive.important(30)
+            if text:
+                refs = {r["ref"] for r in self.archive.search(text, limit=80)}
+                rows = [r for r in rows if r["ref"] in refs]
+        else:
+            rows = self.archive.search(text, kind=kind, limit=60)
+        self.list.clear()
+        for row in rows:
+            title = ("★  " if row["pinned"] else "") + (row["title"] or row["detail"])[:80]
+            subtitle = f'{moment(row)}  ·  {LABELS[row["kind"]]}'
+            if row["recalled"]:
+                subtitle += "  ·  重温过"
+            add_card(self.list, title, subtitle, value=row["ref"])
+        if rows:
+            self.list.setCurrentRow(0)
+        self.show()
+
+    def selected(self):
+        item = self.list.currentItem()
+        return self.archive.get(item.data(Qt.UserRole)) if item else None
+
+    def show(self, *_):
+        row = self.selected()
+        self.pin.setEnabled(bool(row))
+        self.remove.setEnabled(bool(row))
+        self.pin.setText("取消记牢" if row and row["pinned"] else "记牢这条")
+        detail = describe(row) if row else "这里还没有匹配的回忆。"
+        if row and row["kind"] == "chat" and self.archive.db.execute(
+                "SELECT 1 FROM memory_preferences WHERE ref=? AND (until IS NOT NULL OR stance='past')",
+                (row["ref"],)).fetchone():
+            detail += "  ·  过去的喜好"
+        self.detail.setText(detail[:130] + ("…" if len(detail) > 130 else ""))
+        self.detail.setToolTip(detail)
+
+    def toggle_pin(self):
+        if row := self.selected():
+            self.archive.pin(row["ref"], not row["pinned"])
+            self.refresh()
+
+    def forget(self):
+        row = self.selected()
+        if row and QMessageBox.question(self.page, "忘记这条回忆？",
+                "删除这条长期记忆和关联索引，今后不再用它回忆。原聊天、日记、歌单或学习记录仍保留。",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            self.archive.forget(row["ref"])
+            self.refresh()

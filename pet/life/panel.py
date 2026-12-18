@@ -40,7 +40,7 @@ class LifePanel(QDialog):
         nav = QHBoxLayout()
         self.nav = []
         self.stack = QStackedWidget()
-        for idx, name in enumerate(("今天在忙什么", "听歌小记", "活动权限")):
+        for idx, name in enumerate(("今天在忙什么", "听歌小记", "活动权限", "长期记忆")):
             tab = button(name)
             tab.clicked.connect(lambda _, i=idx: self.select(i))
             nav.addWidget(tab)
@@ -51,6 +51,12 @@ class LifePanel(QDialog):
         self.build_today()
         self.build_music()
         self.build_settings()
+        self.memories = None
+        if life.archive:
+            from pet.memory.panel import MemoryPage
+            self.memories = MemoryPage(self.stack.widget(3), life.archive)
+        else:
+            self.nav[3].setEnabled(False)
         for control in self.findChildren(QPushButton):
             control.setAutoDefault(False)
         self.select(0)
@@ -232,6 +238,8 @@ class LifePanel(QDialog):
         if not self.events.count():
             add_card(self.events, "还没有活动，先在这里陪你。", "可以让我挑首歌，或者一起去逛逛。")
         self.refresh_songs()
+        if self.memories and self.stack.currentIndex() == 3:
+            self.memories.refresh()
 
     def showEvent(self, event):
         self.timer.start()

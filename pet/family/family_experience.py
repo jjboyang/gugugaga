@@ -36,7 +36,7 @@ EVIDENCE_LABELS = {
 }
 
 
-def experience_context(db, message, today, *, work_source=""):
+def experience_context(db, message, today, *, work_source="", archive=None):
     """Return at most two recent, distinct sources and a bounded taste summary."""
     message = normalized(plain(message))
     own_question = ABOUT_DAFEIYU.search(message) if QUESTION.search(message) else None
@@ -71,18 +71,20 @@ def experience_context(db, message, today, *, work_source=""):
         elif "今天" in modifiers:
             first_day = today
 
-    rows = db.execute("""
+    sql = """
         SELECT o.local_day, o.title, o.observation, o.reaction, o.evidence_kind,
                i.liked_detail, i.subject, i.source
         FROM outings o JOIN exploration_impressions i ON i.outing_id=o.id
         WHERE o.state='done' AND o.local_day BETWEEN ? AND ?
+        AND NOT EXISTS (SELECT 1 FROM memory_exclusions WHERE ref='outing:'||o.id)
         AND length(trim(o.observation)) > 0 AND i.source != ''
         AND o.evidence_kind IN ('article','transcript','subtitle','audio_transcript','video_frame')
         AND (? IS NULL OR i.is_video = ?)
         AND (? IS NULL OR i.source = ?)
         ORDER BY o.local_day DESC, o.started DESC, o.id DESC LIMIT 360
-    """, (first_day.isoformat(), last_day.isoformat(), is_video, is_video,
-          work_source if about_current_work else None, work_source))
+    """
+    args = (is_video, is_video, work_source if about_current_work else None, work_source)
+    rows = db.execute(sql, (first_day.isoformat(), last_day.isoformat(), *args))
 
     matches = []
     for row in rows:
@@ -91,6 +93,15 @@ def experience_context(db, message, today, *, work_source=""):
             for field in ("title", "subject", "liked_detail", "observation")
         ):
             matches.append(row)
+    if (not matches and query and archive and asks_about_notes and not about_current_work
+            and not re.search("最近|今天|昨天|刚刚", modifiers)):
+        ids = [int(row["ref"].split(":")[1]) for row in archive.search(
+            " ".join(query.phrases), kind="outing", limit=16)]
+        if ids:
+            by_id = sql.replace("o.local_day BETWEEN ? AND ?", "o.id=? AND o.local_day<=?")
+            for outing_id in ids:
+                if row := db.execute(by_id, (outing_id, today.isoformat(), *args)).fetchone():
+                    matches.append(row)
     if not matches:
         return context
 

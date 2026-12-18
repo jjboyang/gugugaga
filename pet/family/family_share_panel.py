@@ -31,6 +31,7 @@ from pet.family.family_chat import (
     local_reply,
 )
 from pet.family.family_recall import recall_query, related_query
+from pet.memory.chinese import FORGET, QUESTION
 from pet.family.family_share_memory import ShareReading
 from pet.family.family_shares import (
     LINK, NEXT_CLIP, classify_link, compact, media_request, parse_shared_message, read_shared_media, start_time,
@@ -771,6 +772,16 @@ class FamilyShareController(QObject):
     def send(self, text, use_for_exploration):
         if self.memory is None or not self.is_active():
             return False
+        if not self.panel.help_item and not QUESTION.search(text) and (request := FORGET.fullmatch(text.strip())):
+            life = getattr(self.window, "life", None)
+            if life and life.archive:
+                life.open_panel()
+                life.panel.select(3)
+                page = life.panel.memories
+                page.filter.setCurrentIndex(0)
+                page.query.setText(request[1].strip("「」《》"))
+                page.refresh()
+                return True
         try:
             help_item = self.panel.help_item
             share_id = self.panel.selected_id
@@ -813,6 +824,9 @@ class FamilyShareController(QObject):
             return ()
         turns = self.memory.turns(share_id, limit=2)
         opening = row["text"] if row["kind"] == "text" else row["note"]
+        if self.memory.local_only(share_id, 0):
+            opening = ""
+        turns = [turn for turn in turns if not self.memory.local_only(share_id, turn["position"])]
         return [compact(LINK.sub(" ", message), 240) for message in (opening, *(turn["text"] for turn in turns))
                 if LINK.sub(" ", message).strip()]
 
@@ -1036,6 +1050,17 @@ class FamilyShareController(QObject):
                         memories = hits
                     elif hits:
                         related_memory = hits[0]
+                if (row["kind"] == "text" or position and not action) and not effect:
+                    archive = self.memory.archive
+                    if explicit and not archive.step():
+                        self.reply_queue.appendleft(ticket)
+                        self.recall_timer.start()
+                        return
+                    answer = archive.answer(latest, f"chat:{share_id}:{position}", explicit,
+                                            has_hit=bool(memories))
+                    if answer:
+                        self.memory.finish_turn(*ticket, answer, local=True)
+                        continue
                 fallback = local_reply(row, latest, position) if memories is None else local_recall_reply(memories)
                 if reminder and not fallback:
                     fallback = "是哪件事呀？给我一点提示好不好？"
@@ -1107,6 +1132,11 @@ class FamilyShareController(QObject):
 
     def _request_reply(self, ticket, row, latest, history, opening, agent, secret, fallback, memories, related_memory,
                        experience, *, with_frame=True, help_context=None):
+        # A later cloud turn must not inadvertently include an on-device answer.
+        history = [turn for turn in history if not self.memory.local_only(ticket[0], turn["position"])]
+        if ticket[1] and self.memory.local_only(ticket[0], 0):
+            row = dict(row, text="", note="")
+            opening = ""
         context, frame = build_prompt(row, latest, history, opening, with_frame=with_frame,
                                       extra_frames=self.memory.extra_frames(ticket[0]) if with_frame and row["jpeg"] else (),
                                       memories=memories,
@@ -1130,7 +1160,7 @@ class FamilyShareController(QObject):
                 intent = " ".join([*context.get("messages_before_share", []), latest])
                 if not (TEXT_ONLY.search(intent) or re.search(r"别哼|不要哼|不用哼|不想听你哼", intent)):
                     context["can_hum"] = True
-        if not row["text"] and row["reply"]:
+        if not row["text"] and row["reply"] and not self.memory.local_only(ticket[0], 0):
             context["shared_by_dafeiyu"] = LINK.sub(" ", row["reply"])[:260]
 
         def finished(output, retry_without_frame, need, delivery):

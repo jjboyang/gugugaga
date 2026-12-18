@@ -55,7 +55,7 @@ class Attempt:
 class StudyRunner:
     def __init__(self, controller):
         self.owner = controller
-        self.book = StudyBook(controller.diary.db)
+        self.book = StudyBook(controller.diary.db, controller.diary.archive)
         self.growth = controller.diary.growth
         self.active = None
         self.once = set()
@@ -217,7 +217,7 @@ class StudyRunner:
         self.check_at = monotonic() + 15
         day = local.date().isoformat()
         now = time()
-        for task in self.book.pending(now):
+        for task in sorted(self.book.pending(now), key=c.diary.archive.study_priority):
             if not self._permitted(task) or (task["automatic"] and not 7 <= local.hour < 23):
                 continue
             if self.book.resolve(task):

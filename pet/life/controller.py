@@ -25,7 +25,7 @@ class LifeController(QObject):
         self.rig = exploration.rig
         self.rng = random.Random()
         self.panel = self.job = self.audio = self.current = self.owned = None
-        self.journal = None
+        self.archive = self.journal = None
         self.foreground = self.closing = self.shared = False
         self.sent = Event()
         self.job_kind = ""
@@ -49,6 +49,10 @@ class LifeController(QObject):
             return
         self.settings = self.journal.settings
         exploration.life = self
+        self.archive = exploration.diary.archive if exploration.diary else None
+        if self.archive:
+            self.archive.listening = music.history
+            self.archive.prepare(self.journal.db)
         music.is_pet_playback = self.is_owned
 
     @property
@@ -137,6 +141,8 @@ class LifeController(QObject):
             j.mood.feedback("company")
             self.window.say(REASONS[action], "whale", hold_ms=3800)
         j.save(REASONS[action])
+        if self.archive:
+            self.archive.routine(action, stamp, REASONS[action])
         self.status = REASONS[action]
         if action == "explore":
             e.next_outing = now + 60
@@ -314,6 +320,8 @@ class LifeController(QObject):
         j = self.journal
         j.advance(time.time())
         j.heard(song, note, shape, self.picked)
+        if self.archive:
+            self.archive.song(song, j.updated, picked=self.picked, note=note)
         if self.picked and self.explore.study:
             self.explore.study.from_song(j.db.execute("SELECT * FROM life_songs WHERE mid=?", (song.mid,)).fetchone())
         self.report(f"听了《{song.title}》的片段。{note}", "music")
@@ -405,6 +413,8 @@ class LifeController(QObject):
         if self.together and not self.shared:
             self.shared = True
             self.journal.shared(self.current.song.mid)
+            if self.archive:
+                self.archive.song(self.current.song, time.time(), together=True)
             self.report(f"和你一起听了《{self.current.song.title}》。", "together")
 
     def finish(self, text="", event=None):

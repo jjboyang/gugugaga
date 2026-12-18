@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from pet.explore.exploration_growth import goal_key
 from pet.family.family_recall import FamilyRecall
+from pet.memory.recall import Memory
 
 if TYPE_CHECKING:
     from pet.explore.exploration_video import AudioSample
@@ -113,10 +114,12 @@ class FamilyShares:
             PRIMARY KEY(share_id, time_ms)
         )""")
         self.recall = FamilyRecall(db)
+        self.archive = Memory(db)
 
     def save(self, message, use_for_exploration, now, *, context=()):
         with self.db:
             share_id = self._insert(message, use_for_exploration, now)
+            self.archive.chat(share_id)
             if context:
                 self.db.execute("INSERT INTO family_share_context VALUES (?,?)",
                                 (share_id, json.dumps(context, ensure_ascii=False)))
@@ -125,6 +128,11 @@ class FamilyShares:
     def share_context(self, share_id):
         row = self.db.execute("SELECT messages FROM family_share_context WHERE share_id=?", (share_id,)).fetchone()
         return json.loads(row["messages"]) if row else []
+
+    def local_only(self, share_id, position):
+        ref = f"chat:{share_id}:{position}"
+        return bool(self.db.execute("""SELECT 1 FROM memory_local_turns WHERE ref=?
+            UNION ALL SELECT 1 FROM memory_exclusions WHERE ref=?""", (ref, ref)).fetchone())
 
     def extra_frames(self, share_id):
         return self.db.execute("SELECT time_ms, jpeg FROM family_share_frames WHERE share_id=? ORDER BY time_ms",
@@ -182,6 +190,8 @@ class FamilyShares:
             if help_item:
                 self.db.execute("INSERT INTO family_capability_help VALUES (?,?,?,?)",
                                 (share_id, position, *help_item))
+            else:
+                self.archive.chat(share_id, position)
             return position
 
     def help_for_turn(self, share_id, position):
@@ -208,8 +218,15 @@ class FamilyShares:
         """, (share_id,)).fetchone()
         return row["reply"] if row else ""
 
-    def finish_turn(self, share_id, position, reply):
+    def finish_turn(self, share_id, position, reply, *, local=False):
         with self.db:
+            if local:
+                self.db.execute("INSERT OR IGNORE INTO memory_local_turns VALUES(?)",
+                                (f"chat:{share_id}:{position}",))
+                self.db.execute("DELETE FROM family_recall_terms WHERE share_id=? AND position=?",
+                                (share_id, position))
+                if position == 0:
+                    self.db.execute("UPDATE family_shares SET use_for_exploration=0 WHERE id=?", (share_id,))
             if position == 0:
                 self.db.execute("DELETE FROM family_voice_messages WHERE share_id=? AND position=0", (share_id,))
                 self.db.execute("""
@@ -295,6 +312,7 @@ class FamilyShares:
                                      reading.audio_end_ms, reading.transcript,
                                      json.dumps(reading.melody, ensure_ascii=False) if reading.melody else None))
                 self.recall.index_share(share_id, replace=True)
+                self.archive.chat(share_id)
 
     def set_use(self, share_id, enabled):
         with self.db:
@@ -303,7 +321,11 @@ class FamilyShares:
     def candidates(self):
         return self.db.execute("""
             SELECT id, kind, url, note, topic, title, artist FROM family_shares
-            WHERE use_for_exploration=1 ORDER BY id DESC LIMIT 24
+            WHERE use_for_exploration=1 AND NOT EXISTS (
+                SELECT 1 FROM memory_preferences p WHERE p.ref='chat:'||family_shares.id||':0'
+                AND (p.stance='avoid' OR p.until IS NOT NULL OR EXISTS (
+                SELECT 1 FROM memory_preferences n WHERE n.subject=p.subject AND n.until IS NULL AND n.stance='avoid')))
+            ORDER BY id DESC LIMIT 24
         """).fetchall()
 
     def topics(self):
@@ -316,13 +338,27 @@ class FamilyShares:
             if len(key) >= 2 and key not in seen:
                 seen.add(key)
                 topics.append((word, row["kind"], 4))
+        # Bring a small number of older, explicitly authorized memories back into rotation.
+        if self.archive.enabled():
+            for memory in self.archive.important():
+                if memory["kind"] != "chat" or not memory["ref"].endswith(":0"):
+                    continue
+                row = self.db.execute("""SELECT p.name FROM memory_preferences p JOIN family_shares s
+                    ON p.ref='chat:'||s.id||':0' WHERE p.ref=? AND s.use_for_exploration
+                    AND p.stance IN ('like','wish') AND p.until IS NULL LIMIT 1""", (memory["ref"],)).fetchone()
+                if row and goal_key(row[0]) not in seen:
+                    seen.add(goal_key(row[0]))
+                    topics.append((row[0], "text", 3 if memory["pinned"] else 1))
         return topics
 
     def share_for_outing(self, outing_id):
         return self.db.execute("""
             SELECT s.topic, s.title FROM outings_family_shares o
             JOIN family_shares s ON s.id=o.share_id
-            WHERE o.outing_id=? AND s.use_for_exploration=1
+            WHERE o.outing_id=? AND s.use_for_exploration=1 AND NOT EXISTS (
+                SELECT 1 FROM memory_preferences p WHERE p.ref='chat:'||s.id||':0'
+                AND (p.stance='avoid' OR p.until IS NOT NULL OR EXISTS (
+                SELECT 1 FROM memory_preferences n WHERE n.subject=p.subject AND n.until IS NULL AND n.stance='avoid')))
         """, (outing_id,)).fetchone()
 
     def relate(self, outing_id, discovery, source):

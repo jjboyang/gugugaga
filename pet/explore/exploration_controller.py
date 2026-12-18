@@ -176,6 +176,7 @@ class ExplorationController(QObject):
             self.diary = ExplorationDiary(path)
             self.chat_capabilities = ChatCapabilities(self.diary.db)
             self.study = StudyRunner(self)
+            self.diary.archive.prepare()
             self.decoder = DecoderSkill(self.diary.db)
         except (OSError, sqlite3.Error):
             if self.diary is not None:
@@ -1426,11 +1427,19 @@ class ExplorationController(QObject):
             previous_id = pending["id"] if pending else None
             # A clue can be switched off while an invitation or photo animation is open.
             share = self.diary.family_shares.share_for_outing(entry_id)
-            if share:
+            if self.diary.db.execute("SELECT 1 FROM memory_exclusions WHERE ref=?",
+                                     (f"outing:{entry_id}",)).fetchone():
+                return
+            association = self.diary.archive.connection(f"outing:{entry_id}")
+            if association:
+                text = f"{association[2]}\n{text}"
+            elif share and self.diary.archive.enabled():
                 topic = compact(share["title"] or share["topic"], 40)
                 reminder = f"你之前提过「{topic}」，我这回也逛到相关的了。" if topic else "这让我想起你之前分享的东西。"
                 text = f"{reminder}\n{text}"
             if self.diary.mark_shared(entry_id):
+                if association:
+                    self.diary.archive.reinforce(association[1])
                 try:
                     voice = self.family_share.offer_discovery(text, familiar=familiar, excited=excited)
                 except sqlite3.Error:
@@ -1477,6 +1486,8 @@ class ExplorationController(QObject):
         if not entry or not (entry["answer"] or entry["goal_answer"]):
             if self.life and self.life.settings.enabled and self.study.invite(day, DAILY_INVITATION_LIMIT, INVITATION_HOLD_MS):
                 return
+            if self.life and self.life.settings.enabled and self._invite_memory(day):
+                return
             if self.life and self.life.settings.enabled and self.life.wants_share() and self.life.offer_song(day):
                 return
             request = self.diary.growth.pending_install()
@@ -1517,6 +1528,26 @@ class ExplorationController(QObject):
         )
         self._show_invitation(prompt)
 
+    def _invite_memory(self, day):
+        archive = self.diary.archive
+        if self.life.occupied() or self.life.busy or self.life.studying:
+            return False
+        ticket = archive.invitation(day, time.time())
+        if not ticket or not self.diary.reserve_invitation(day, DAILY_INVITATION_LIMIT):
+            return False
+        with self.diary.db:
+            self.diary.db.execute("INSERT INTO memory_invitations VALUES(?,?,?)", (day, ticket[1], ticket[0]))
+
+        def reveal():
+            if (self.closing or not self.is_active() or self.life.occupied() or self.life.busy or self.life.studying
+                    or not self.life.settings.enabled or not self.diary.settings().invite_to_share):
+                return
+            if note := archive.accept(ticket):
+                self.window.share_exploration_note(note, QImage())
+
+        self._show_invitation(self.window.ask_to_share_exploration(reveal, INVITATION_HOLD_MS))
+        return True
+
     def _show_invitation(self, prompt):
         self.invitation = prompt
         prompt.dismissed.connect(lambda: setattr(self, "invitation", None))
@@ -1526,6 +1557,7 @@ class ExplorationController(QObject):
         if self.diary is not None:
             try:
                 self._check_ffmpeg_install()
+                self.diary.archive.step()
             except sqlite3.Error:
                 self.growth_status = DIARY_ERROR
         if not self.is_active() or self.diary is None:

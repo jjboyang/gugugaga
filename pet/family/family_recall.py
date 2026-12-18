@@ -166,6 +166,9 @@ class FamilyRecall:
         """)
 
     def _index(self, share_id, position, user_text, *sources):
+        if self.db.execute("""SELECT 1 FROM memory_exclusions WHERE ref=?
+                UNION ALL SELECT 1 FROM memory_local_turns WHERE ref=?""", (f"chat:{share_id}:{position}",)*2).fetchone():
+            return
         if user_text and recall_query(user_text) is None:
             sources += (user_text,)
         tokens = {token for source in sources for token in terms(plain(source))}
@@ -249,6 +252,10 @@ class FamilyRecall:
 
         ranked = []
         for row in rows:
+            ref = f'chat:{row["id"]}:{row["position"]}'
+            if related and self.db.execute("""SELECT 1 FROM memory_preferences WHERE ref=?
+                    AND (until IS NOT NULL OR stance IN ('past','avoid'))""", (ref,)).fetchone():
+                continue
             message = row["message"] if recall_query(row["message"]) is None else ""
             stamp = row["turn_created"] if row["turn_created"] is not None else row["created"]
             date_key = "thread_date" if row["position"] and row["turn_created"] is None else "date"

@@ -195,7 +195,8 @@ def parse_translation(raw, secret):
 class StudyBook:
     """One question per work. Only successful answers can be a source for another work."""
 
-    def __init__(self, db):
+    def __init__(self, db, archive=None):
+        self.archive = archive
         self.db = db
         db.executescript("""
             CREATE TABLE IF NOT EXISTS study_tasks (
@@ -308,6 +309,11 @@ class StudyBook:
                 self.db.execute("""UPDATE study_tasks SET method='taught', answer=?, learned_from=?
                     WHERE state='done' AND id!=? AND (lang,line)=(SELECT lang,line FROM study_tasks WHERE id=?)""",
                                 (answer, task_id, task_id, task_id))
+            if self.archive:
+                self.archive.skill(task_id)
+                if method == "taught" and learned_from is None:
+                    for item in self.db.execute("SELECT id FROM study_tasks WHERE learned_from=?", (task_id,)):
+                        self.archive.skill(item[0], fresh=False)
         return True
 
     def summary(self):
