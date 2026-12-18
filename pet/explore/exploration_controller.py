@@ -38,6 +38,8 @@ from pet.explore.exploration_panel import AgentSettingsPanel, ExplorationPanel, 
 from pet.explore.exploration_pictures import PICTURE_TIMEOUT, PictureCandidate, collect_pictures
 from pet.explore.exploration_video import AudioSample, TimedText, VIDEO_TIMEOUT, VideoMaterial, collect_video, video_page
 from pet.family.family_capabilities import ChatCapabilities
+from pet.life.decoder import DecoderSkill
+from pet.life.study import StudyRunner, details as study_details
 from pet.family.family_capability_runner import ChatCapabilityRunner
 from pet.family.family_share_panel import FamilyShareController
 from pet.family.family_shares import CLOCK, LINK, compact, parse_shared_message, start_time
@@ -139,6 +141,7 @@ class ExplorationController(QObject):
         self.is_active = is_active
         self.music_topics = music_topics
         self.life = None
+        self.study = self.decoder = None
         self.credentials = credentials if credentials is not None else SystemCredentials()
         self.rng = random.Random()
         self.panel = None
@@ -172,6 +175,8 @@ class ExplorationController(QObject):
         try:
             self.diary = ExplorationDiary(path)
             self.chat_capabilities = ChatCapabilities(self.diary.db)
+            self.study = StudyRunner(self)
+            self.decoder = DecoderSkill(self.diary.db)
         except (OSError, sqlite3.Error):
             if self.diary is not None:
                 self.diary.close()
@@ -298,6 +303,13 @@ class ExplorationController(QObject):
                     for row in items]
             rows.extend((("goal", row["id"]), "waiting", capability_details("goal", self._goal_capability(row)))
                         for row in self.diary.growth.capability_items())
+            if decoder := self.decoder.card(bool(shutil.which("ffmpeg"))):
+                rows.append(decoder)
+            studies = self.study.book.items()
+            if selected and selected[0] == "study" and not any(r["id"] == selected[1] for r in studies):
+                if row := self.study.book.get(selected[1]):
+                    studies.insert(0, row)
+            rows.extend((("study", row["id"]), row["state"], study_details(row)) for row in studies)
             rows.sort(key=lambda item: item[1] == "done")
             panel.refresh(
                 rows, self.growth_status, ffmpeg=bool(shutil.which("ffmpeg")),
@@ -311,6 +323,8 @@ class ExplorationController(QObject):
             panel.status.show()
 
     def _capability_item(self, origin, task_id):
+        if origin == "study":
+            return self.study.book.get(task_id)
         if origin == "chat":
             return self.chat_capabilities.get(task_id)
         if origin == "goal":
@@ -330,7 +344,7 @@ class ExplorationController(QObject):
     def capability_help_context(self, origin, task_id, *, before):
         task = self._capability_item(origin, task_id)
         if task:
-            details = capability_details(origin, task)
+            details = study_details(task) if origin == "study" else capability_details(origin, task)
             details["user_notes"] = self.help_notes(origin, task_id, before=before)
             if origin == "chat":
                 details["has_video_source"] = bool(task["source"])
@@ -344,13 +358,16 @@ class ExplorationController(QObject):
         try:
             task = self._capability_item(origin, task_id)
             if task:
+                title = study_details(task)["purpose"] if origin == "study" else task["purpose"]
                 share_id = (task["share_id"] if origin == "chat"
-                            else self.diary.family_shares.exploration_help_topic(origin, task_id, task["purpose"]))
-                self.family_share.open(share_id=share_id, help_item=(origin, task_id), title=task["purpose"])
+                            else self.diary.family_shares.exploration_help_topic(origin, task_id, title))
+                self.family_share.open(share_id=share_id, help_item=(origin, task_id), title=title)
         except sqlite3.Error:
             self.window.say(DIARY_ERROR, "whale")
 
     def apply_capability_help(self, origin, task_id, text):
+        if origin == "study":
+            return self.study.help(task_id, text)
         task = self._capability_item(origin, task_id)
         if not task:
             return ""
@@ -382,11 +399,16 @@ class ExplorationController(QObject):
         if self.diary is None or self.closing or not self.is_active():
             return
         try:
+            if origin == "decoder":
+                self.choose_decoder_action(install)
+                return
             task = self._capability_item(origin, task_id)
             if not task:
                 return
             state = task["state"]
-            if state in {"waiting", "install"}:
+            if origin == "study":
+                self.study.action(task_id, install)
+            elif state in {"waiting", "install"}:
                 if install and ffmpeg_install_command() is None:
                     self.choose_growth_action(None, "help")
                 elif origin == "chat":
@@ -455,9 +477,24 @@ class ExplorationController(QObject):
         except sqlite3.Error:
             self.family_share.panel.show_error(DIARY_ERROR)
 
+    def choose_decoder_action(self, proceed):
+        item = self.decoder.card(bool(shutil.which("ffmpeg")))
+        if not item or self._installation_running(time.time()):
+            return
+        if not proceed or item[1] == "paused":
+            self.decoder.pause(not proceed)
+        elif item[1] == "validate" and self.life:
+            self.life.start()
+        elif item[1] == "install":
+            if ffmpeg_install_command() is None:
+                self.choose_growth_action(None, "help")
+            else:
+                self._install_ffmpeg(None, decoder=True)
+        self._refresh_capabilities()
+
     def _installation_running(self, now):
-        return (self.diary.growth.install_running(now) or self.diary.methods.install_running(now)
-                or self.chat_capabilities.install_running(now))
+        return (self.decoder.installing(now) or self.diary.growth.install_running(now)
+                or self.diary.methods.install_running(now) or self.chat_capabilities.install_running(now))
 
     def choose_chat_install(self, task_id, install):
         if self.diary is None or self.closing or not self.is_active() or task_id is None:
@@ -486,7 +523,7 @@ class ExplorationController(QObject):
         self._refresh_growth()
         self._refresh_capabilities()
 
-    def _install_ffmpeg(self, goal_id, *, trial_id=None, chat_task_id=None):
+    def _install_ffmpeg(self, goal_id, *, trial_id=None, chat_task_id=None, decoder=False):
         if self._sync_ffmpeg() or shutil.which("ffmpeg"):
             self.growth_status = "已经找到 FFmpeg 了。"
             return
@@ -499,7 +536,9 @@ class ExplorationController(QObject):
             self.diary.db.execute("BEGIN IMMEDIATE")
             reserved = False
             if not self.ffmpeg_install and not self._installation_running(started):
-                if chat_task_id is not None:
+                if decoder:
+                    reserved = self.decoder.reserve(started)
+                elif chat_task_id is not None:
                     reserved = self.chat_capabilities.begin_install(chat_task_id, started)
                 elif trial_id is not None:
                     reserved = self.diary.methods.begin_install(trial_id, started)
@@ -513,14 +552,16 @@ class ExplorationController(QObject):
                                        stderr=subprocess.DEVNULL)
         except OSError:
             with self.diary.db:
-                self._finish_install_reservation(goal_id, trial_id, started, chat_task_id)
+                self._finish_install_reservation(goal_id, trial_id, started, chat_task_id, decoder)
             self.growth_status = "没能启动系统包管理器，可以查看安装说明。"
             return
-        self.ffmpeg_install = (process, goal_id, trial_id, started, chat_task_id)
+        self.ffmpeg_install = (process, goal_id, trial_id, started, chat_task_id, decoder)
         self.growth_status = "安装已交给系统包管理器。"
 
-    def _finish_install_reservation(self, goal_id, trial_id, started, chat_task_id):
-        if chat_task_id is not None:
+    def _finish_install_reservation(self, goal_id, trial_id, started, chat_task_id, decoder):
+        if decoder:
+            self.decoder.finish_install(started)
+        elif chat_task_id is not None:
             self.chat_capabilities.finish_install(chat_task_id, started)
         elif trial_id is None:
             self.diary.growth.finish_install(goal_id, started)
@@ -530,12 +571,12 @@ class ExplorationController(QObject):
     def _check_ffmpeg_install(self):
         if self.ffmpeg_install is None:
             return
-        process, goal_id, trial_id, started, chat_task_id = self.ffmpeg_install
+        process, goal_id, trial_id, started, chat_task_id, decoder = self.ffmpeg_install
         result = process.poll()
         if result is None:
             return
         with self.diary.db:
-            self._finish_install_reservation(goal_id, trial_id, started, chat_task_id)
+            self._finish_install_reservation(goal_id, trial_id, started, chat_task_id, decoder)
         self.ffmpeg_install = None
         self.next_practice_check = 0
         if self._sync_ffmpeg() or shutil.which("ffmpeg"):
@@ -570,6 +611,10 @@ class ExplorationController(QObject):
             return str(error)
         except sqlite3.Error:
             return DIARY_ERROR
+        if not settings.automatic and self.study.active:
+            pending = self.study.book.get(self.study.active.task_id)
+            if pending["automatic"] and pending["kind"] == "subtitle":
+                self.study.stop()
         if not settings.automatic and self.practice_job and self.practice_job.row["automatic"]:
             self._stop_practice()
         if not settings.automatic and self.outing and self.outing.automatic:
@@ -654,6 +699,10 @@ class ExplorationController(QObject):
         return None
 
     def start_exploring(self, *, automatic=False):
+        if self.study and self.study.active:
+            self.status = "我正在琢磨一句话，等一下再去逛吧。"
+            self._refresh()
+            return
         if self.life and self.life.busy:
             self.status = "我在听歌，等这一段结束再去逛吧。"
             self._refresh()
@@ -922,6 +971,7 @@ class ExplorationController(QObject):
             else:
                 self.status = problem
             if discovery:
+                self.study.from_video(outing, discovery)
                 self.status = " ".join(filter(None, (self.status, outing.browser_status, outing.video_status)))
         except sqlite3.Error:
             self.status = DIARY_ERROR
@@ -1425,10 +1475,22 @@ class ExplorationController(QObject):
             return
         entry = self.diary.latest_unshared()
         if not entry or not (entry["answer"] or entry["goal_answer"]):
+            if self.life and self.life.settings.enabled and self.study.invite(day, DAILY_INVITATION_LIMIT, INVITATION_HOLD_MS):
+                return
             if self.life and self.life.settings.enabled and self.life.wants_share() and self.life.offer_song(day):
                 return
             request = self.diary.growth.pending_install()
             trial = self.diary.methods.waiting(unprompted=True)
+            decoder = self.decoder.get()
+            if (not request and not trial and decoder and not decoder["prompted"]
+                    and decoder["state"] == "install" and not shutil.which("ffmpeg")):
+                if not self.diary.reserve_invitation(day, DAILY_INVITATION_LIMIT):
+                    return
+                with self.diary.db:
+                    self.diary.db.execute("UPDATE music_decoder_need SET prompted=1 WHERE id=1")
+                self._show_invitation(self.window.ask_about_exploration_capability(
+                    lambda: self.open_capabilities(selected=("decoder", 1)), INVITATION_HOLD_MS))
+                return
             if (request or trial) and not shutil.which("ffmpeg"):
                 goal_id = request["id"] if request else None
                 trial_id = trial["outing_id"] if trial and not request else None
@@ -1467,6 +1529,8 @@ class ExplorationController(QObject):
             except sqlite3.Error:
                 self.growth_status = DIARY_ERROR
         if not self.is_active() or self.diary is None:
+            if self.study and self.study.active:
+                self.study.stop()
             if self.outing and (self.visit is not None or self.outing.use_browser):
                 self._cancel("已暂停浏览。")
             if self.chat_trials:
@@ -1489,7 +1553,8 @@ class ExplorationController(QObject):
                 self._refresh(day=day)
             self._check_practice()
             self.chat_trials.tick()
-            if self.life and self.life.busy:
+            self.study.tick(local_time)
+            if self.study.active or (self.life and self.life.busy):
                 return
             if self.life and self.life.settings.enabled:
                 if not self.life.occupied() and 7 <= local_time.hour < 23:
@@ -1510,6 +1575,8 @@ class ExplorationController(QObject):
     def shutdown(self):
         self.closing = True
         self.timer.stop()
+        if self.study:
+            self.study.stop()
         if self.chat_trials:
             self.chat_trials.stop()
         self.family_share.shutdown()

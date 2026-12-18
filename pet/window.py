@@ -472,6 +472,12 @@ class PetWindow(QWidget):
     def say(self, text, mood, *, hold_ms=None):
         return self._show_speech_bubble(Reply(text, mood), hold_ms=hold_ms)
 
+    def ask_about_study(self, language, on_reply, hold_ms):
+        return self._show_speech_bubble(
+            Reply(f"有句{language}我不太懂，能教教我吗？", "whale"),
+            answer="看看", hold_ms=hold_ms, on_answer=on_reply,
+        )
+
     def ask_to_listen(self, title, on_reply, hold_ms):
         return self._show_speech_bubble(
             Reply(f"陪我听一小段《{title[:20]}》好不好？", "whale"),
@@ -712,7 +718,7 @@ class PetWindow(QWidget):
             life_btn.clicked.connect(lambda: self._on_menu_action(popup, "life"))
             layout.addWidget(life_btn)
             life = getattr(self, "life", None)
-            if life and (life.busy or life.explore.outing):
+            if life and (life.busy or life.studying or life.explore.outing):
                 stop_btn = QPushButton("停止活动", popup)
                 stop_btn.setCursor(Qt.PointingHandCursor)
                 stop_btn.clicked.connect(lambda: self._on_menu_action(popup, "activity_stop"))

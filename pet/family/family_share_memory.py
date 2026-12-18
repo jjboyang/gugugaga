@@ -85,6 +85,10 @@ class FamilyShares:
                 outing_id INTEGER PRIMARY KEY REFERENCES exploration_trials(outing_id),
                 share_id INTEGER UNIQUE NOT NULL REFERENCES family_shares(id)
             );
+            CREATE TABLE IF NOT EXISTS family_study_help_topics (
+                study_id INTEGER PRIMARY KEY REFERENCES study_tasks(id),
+                share_id INTEGER UNIQUE NOT NULL REFERENCES family_shares(id)
+            );
             CREATE TABLE IF NOT EXISTS family_goal_help_topics (
                 goal_id INTEGER PRIMARY KEY REFERENCES exploration_goals(id),
                 share_id INTEGER UNIQUE NOT NULL REFERENCES family_shares(id)
@@ -137,16 +141,21 @@ class FamilyShares:
         return share_id
 
     def exploration_help_topic(self, origin, task_id, purpose):
-        table, key = (("family_goal_help_topics", "goal_id") if origin == "goal"
-                      else ("family_exploration_help_topics", "outing_id"))
+        table, key = {"goal": ("family_goal_help_topics", "goal_id"),
+                      "exploration": ("family_exploration_help_topics", "outing_id"),
+                      "study": ("family_study_help_topics", "study_id")}[origin]
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             topic = self.db.execute(f"SELECT share_id FROM {table} WHERE {key}=?", (task_id,)).fetchone()
             if topic:
                 return topic["share_id"]
             share_id = self._insert(SharedMessage(purpose, title=purpose), False, time())
+            intro = "这件事我还在想办法。你有什么线索可以直接跟我说呀。"
+            if origin == "study":
+                row = self.db.execute("SELECT line FROM study_tasks WHERE id=?", (task_id,)).fetchone()
+                intro = f"「{row['line']}」这句，你可以直接跟我说「意思是……」，我会记住的。"
             self.db.execute("INSERT INTO family_chat_turns(share_id,position,text,reply) VALUES (?,0,'',?)",
-                            (share_id, "这件事我还在想办法。你有什么线索可以直接跟我说呀。"))
+                            (share_id, intro))
             self.db.execute(f"INSERT INTO {table}({key},share_id) VALUES (?,?)", (task_id, share_id))
             return share_id
 

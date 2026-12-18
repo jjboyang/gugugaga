@@ -383,11 +383,15 @@ class MusicUnavailable(Exception):
     """A public sample couldn't be obtained. Only expose a local explanation."""
 
 
+class DecoderMissing(MusicUnavailable):
+    """FFmpeg is absent. Distinguish a tool request from a network or rights issue."""
+
+
 def read_music_sample(page, cancelled, timestamp_ms, *, continue_ms=None):
     """Try distinct public audio formats within one shared deadline."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
-        raise MusicUnavailable("这台电脑上没找到 FFmpeg，我还没法把音乐解码出来。")
+        raise DecoderMissing("这台电脑上没找到 FFmpeg，我还没法把音乐解码出来。")
     if importlib.util.find_spec("yt_dlp") is None:
         raise MusicUnavailable("这台电脑上缺少 yt-dlp，我还取不到歌曲片段。")
     deadline = monotonic() + 32

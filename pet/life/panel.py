@@ -91,6 +91,9 @@ class LifePanel(QDialog):
         self.shelf.currentIndexChanged.connect(self.refresh_songs)
         row.addWidget(self.shelf)
         row.addStretch()
+        self.study = button("读歌词")
+        self.study.clicked.connect(self.study_song)
+        row.addWidget(self.study)
         self.skip = button("换一首")
         self.skip.clicked.connect(self.life.skip)
         row.addWidget(self.skip)
@@ -124,6 +127,11 @@ class LifePanel(QDialog):
             self.shelf.setCurrentIndex(2)
             self.search.clear()
             self.life.start(query)
+
+    def study_song(self):
+        item = self.songs.currentItem()
+        if item and self.life.explore.study:
+            self.life.explore.study.from_song(item.data(Qt.UserRole), manual=True)
 
     def play(self):
         item = self.songs.currentItem()
@@ -166,7 +174,9 @@ class LifePanel(QDialog):
     def refresh_songs(self):
         index = self.shelf.currentIndex()
         current = self.songs.currentItem()
-        selected = current.data(Qt.UserRole)["mid"] if current and self.life.busy else ""
+        selected = current.data(Qt.UserRole)["mid"] if current else ""
+        if self.life.current:
+            selected = self.life.current.song.mid
         self.songs.clear()
         chosen = 0
         for row in self.life.journal.songs():
@@ -184,7 +194,14 @@ class LifePanel(QDialog):
 
     def show_note(self):
         item = self.songs.currentItem()
-        self.note.setText(item.data(Qt.UserRole)["note"] if item else "还没有这类记录。可以搜一首歌试试。")
+        row = item.data(Qt.UserRole) if item else None
+        task = self.life.explore.study.book.song(row["mid"]) if row and self.life.explore.study else None
+        self.study.setText("学习记录" if task else "读歌词")
+        self.study.setToolTip("用这首歌的编号向 QQ 音乐查找一小句公开外语歌词。")
+        note = row["note"] if row else "还没有这类记录。可以搜一首歌试试。"
+        if task and task["state"] == "done":
+            note += f"\n我还学到一句{task['lang']}，大意是「{task['answer']}」。"
+        self.note.setText(note)
         self.refresh_status()
 
     def refresh_status(self):
@@ -192,7 +209,10 @@ class LifePanel(QDialog):
         outing = life.explore.outing
         self.caption.setText((life.explore.status if outing else life.status)[:110])
         self.hint.setText(MODES[s.mode][1])
-        busy = life.busy or bool(outing)
+        busy = life.busy or life.studying or bool(outing)
+        if life.studying:
+            self.caption.setText("正在查一句话，进度在能力清单里。")
+        self.study.setEnabled(bool(life.explore.study and self.songs.currentItem()))
         self.stop.setEnabled(busy)
         self.skip.setEnabled(bool(life.current and not life.automatic and not life.next_song))
         for btn in (self.pick, self.explore, self.find_btn):

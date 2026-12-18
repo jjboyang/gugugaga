@@ -12,7 +12,7 @@ from PySide6.QtCore import QBuffer, QIODevice, QObject, QTimer
 
 from pet.explore.exploration_controller import (DAILY_INVITATION_LIMIT, IDLE_BEFORE_EXPLORING,
                                                 INVITATION_HOLD_MS)
-from pet.explore.exploration_video import MusicUnavailable
+from pet.explore.exploration_video import DecoderMissing, MusicUnavailable
 from pet.life import desktop
 from pet.life.listening import Song, listen, pick_query
 from pet.life.planner import Journal, REASONS
@@ -54,6 +54,10 @@ class LifeController(QObject):
     @property
     def busy(self):
         return self.job is not None or self.audio is not None
+
+    @property
+    def studying(self):
+        return bool(self.explore.study and self.explore.study.active)
 
     def is_owned(self, track):
         if self.sent.is_set() and self.owned and desktop.matches(self.owned, track):
@@ -202,7 +206,7 @@ class LifeController(QObject):
             self.start(song.artist, together=together, exclude=song.mid)
 
     def start(self, query=None, *, automatic=False, together=False, exclude=""):
-        if self.busy or self.explore.outing or self.closing or not self.explore.is_active():
+        if self.busy or self.studying or self.explore.outing or self.closing or not self.explore.is_active():
             return
         if self.occupied():
             self.status = "工作或专注中，先不打扰你。"
@@ -216,7 +220,10 @@ class LifeController(QObject):
         rows = self.journal.songs()
         self.picked = not query or bool(exclude)
         if not query:
-            query = pick_query(rows, self.music.exploration_topics(datetime.now().date()), self.rng)
+            topics = list(self.music.exploration_topics(datetime.now().date()))
+            if self.explore.study and self.explore.study.automatic:
+                topics.extend(self.explore.study.book.interests(rows))
+            query = pick_query(rows, topics, self.rng)
         seen = {r["mid"] for r in rows}
         preferred = {r["shape"] for r in rows if r["picked"] >= 2 and r["shape"]} if self.picked else set()
         if self.picked and not preferred:
@@ -239,6 +246,8 @@ class LifeController(QObject):
             try:
                 value = run(cancel, lambda text: inbox.put((cancel, "progress", text)))
                 inbox.put((cancel, kind, value))
+            except DecoderMissing as exc:
+                inbox.put((cancel, "decoder", str(exc)))
             except MusicUnavailable as exc:
                 inbox.put((cancel, "failed", str(exc)))
             except Exception:
@@ -277,7 +286,11 @@ class LifeController(QObject):
                 self.refresh()
                 continue
             self.job = None
-            if kind == "failed":
+            if kind in ("failed", "decoder"):
+                if kind == "decoder" and self.explore.decoder:
+                    self.explore.decoder.missing()
+                    self.explore._refresh_capabilities()
+                    value += "我把它记在能力清单里了。"
                 self.next_song = None
                 self.finish(value, "failed")
             elif kind == "listen":
@@ -301,12 +314,19 @@ class LifeController(QObject):
         j = self.journal
         j.advance(time.time())
         j.heard(song, note, shape, self.picked)
+        if self.picked and self.explore.study:
+            self.explore.study.from_song(j.db.execute("SELECT * FROM life_songs WHERE mid=?", (song.mid,)).fetchone())
         self.report(f"听了《{song.title}》的片段。{note}", "music")
 
     def listened(self, result):
         self.current = result
         song = result.song
+        if result.missing_decoder and self.explore.decoder:
+            self.explore.decoder.missing()
+            self.explore._refresh_capabilities()
         if result.wav:
+            if self.explore.decoder and self.explore.decoder.decoded():
+                self.explore._refresh_capabilities()
             self.record_song(song, result.note, result.shape)
         free = self.settings.mode == "free" and self.automatic and desktop.away()
         if self.settings.sound and (self.together or free):
@@ -407,6 +427,8 @@ class LifeController(QObject):
     def stop(self, text="已停止活动。", *, skip=False):
         if not skip:
             self.next_song = None
+        if self.studying:
+            self.explore.study.stop()
         if self.explore.outing:
             self.explore.stop_exploring()
         if self.job and self.job_kind == "client":

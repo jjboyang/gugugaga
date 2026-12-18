@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from statistics import median
 import wave
 
-from pet.explore.exploration_video import MusicUnavailable, read_music_sample
+from pet.explore.exploration_video import DecoderMissing, MusicUnavailable, read_music_sample
 from pet.family.melody import analyze
 from pet.family.qq_music import search_songs, track_url
 from pet.family.shared_audio import describe_audio
@@ -26,6 +26,7 @@ class Listen:
     note: str
     shape: str
     wav: bytes
+    missing_decoder: bool = False
 
 
 def pick_query(rows, topics, rng):
@@ -64,6 +65,10 @@ def listen(query, seen, preferred, cancelled, *, exclude="", client=False):
             if not dynamics or "静音" in dynamics or sample.end_ms - sample.start_ms < 2000:
                 continue
             phrase = analyze(sample)
+        except DecoderMissing:
+            if client:
+                return Listen(song, "", "", b"", missing_decoder=True)
+            raise
         except MusicUnavailable as exc:
             error = str(exc)
             continue

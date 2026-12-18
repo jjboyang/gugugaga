@@ -4,7 +4,7 @@ from PySide6.QtWidgets import QDialog, QHBoxLayout, QScrollArea, QVBoxLayout, QW
 
 from pet.explore.exploration_growth import INSTALL_FFMPEG, PUBLIC_SOURCES, PUBLIC_TRANSCRIPTION
 from pet.explore.exploration_methods import available_results, method_description
-from pet.explore.exploration_ui import add_card, button, card_list, header, label, surface, themed_layout
+from pet.explore.exploration_ui import Toggle, add_card, button, card_list, header, label, surface, themed_layout
 from pet.family.family_capabilities import STATUS_TEXT, VOICE_MESSAGE
 
 
@@ -43,8 +43,9 @@ class CapabilityPanel(QDialog):
         self.controller = controller
         self.rows = []
         self._cards = []
+        self.study = controller.study
         self.setWindowTitle("大肥鱼的能力清单")
-        layout = themed_layout(self, 730, 570)
+        layout = themed_layout(self, 766, 630)
         banner, _ = header("能力清单", "thinking", art_size=54)
         layout.addWidget(banner)
         self.status = label(role="muted", wrap=True)
@@ -63,6 +64,8 @@ class CapabilityPanel(QDialog):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         page = QWidget()
         scroll.setWidget(page)
+        page.setAutoFillBackground(False)
+        scroll.setStyleSheet("QScrollArea { background:transparent; border:none; }")
         content = QVBoxLayout(page)
         content.setContentsMargins(0, 0, 6, 0)
         self.title = label(role="section", wrap=True)
@@ -103,6 +106,19 @@ class CapabilityPanel(QDialog):
             settings.addWidget(row)
         self.learned_methods = label(wrap=True)
         settings.addWidget(self.learned_methods)
+        toggles = QHBoxLayout()
+        self.auto_study = Toggle("自主学歌词和字幕")
+        self.auto_study.setToolTip("只从已允许的自主选歌和网站探索里挑短句。查歌词时向 QQ 音乐发送歌曲编号。")
+        self.auto_study.clicked.connect(lambda on: self.study.configure(automatic=on))
+        self.translate = Toggle("允许 DeepSeek 理解公开短句（每天 3 次）")
+        self.translate.setToolTip("每天最多 3 次，每次只发一句公开歌词或字幕和语种。可以随时关闭。")
+        self.translate.clicked.connect(lambda on: self.study.configure(cloud=on))
+        toggles.addWidget(self.auto_study)
+        toggles.addWidget(self.translate)
+        toggles.addStretch()
+        self.study_count = label("", "muted")
+        toggles.addWidget(self.study_count)
+        settings.addLayout(toggles)
         layout.addWidget(access)
 
     def refresh(self, rows, status, *, ffmpeg, can_install, installing, transcription, connected, methods,
@@ -117,7 +133,7 @@ class CapabilityPanel(QDialog):
             self._cards = cards
             self.items.clear()
             for key, purpose, state in cards:
-                origin = "聊天" if key[0] == "chat" else "探索"
+                origin = {"chat": "聊天", "study": "短句学习", "decoder": "听歌"}.get(key[0], "探索")
                 add_card(self.items, purpose, f"{origin} · {state}")
         self.items.setCurrentRow(next((i for i, row in enumerate(rows) if row[0] == target), 0 if rows else -1))
         self.items.blockSignals(False)
@@ -135,6 +151,10 @@ class CapabilityPanel(QDialog):
         self.learned_methods.setText("\n".join(
             f"三级 · {method_description(row['steps'])} · 成功 {row['uses']} 次" for row in methods))
         self.learned_methods.setVisible(bool(methods))
+        self.auto_study.setChecked(self.study.automatic)
+        self.translate.setChecked(self.study.cloud)
+        counts = self.study.book.summary()
+        self.study_count.setText(f"已理解 {counts['successes']} 条  ·  复用 {counts['reused']} 次")
 
     def _current(self):
         index = self.items.currentRow()
@@ -157,11 +177,22 @@ class CapabilityPanel(QDialog):
         action = ("允许安装 FFmpeg" if self.can_install else "查看安装说明") if install else {
             "permission": "去转写设置", "connection": "连接 Agent", "failed": "再试一次", "paused": "接着做",
         }.get(state, "")
+        study = bool(item and item[0][0] == "study")
+        if study:
+            action = {"permission": "仅这句发给 DeepSeek", "connection": "连接 Agent", "failed": "再试一次",
+                      "paused": "接着做"}.get(state, "")
+            self.chat.setVisible(bool(self.study.book.get(item[0][1])["line"]))
+        self.chat.setText(("纠正这句" if state == "done" else "我来教她") if study else "跟她聊这件事")
+        if item and item[0][0] == "decoder":
+            self.chat.hide()
+            if state == "validate":
+                action = "静音挑歌试试"
         self.action.setText(action)
         self.action.setVisible(bool(action))
         self.action.setEnabled(not install or not self.installing)
-        self.skip.setVisible(install)
-        self.skip.setEnabled(not self.installing)
+        self.skip.setVisible(install or (study and state not in ("paused", "done")))
+        self.skip.setText("先放下" if study else "这次先放下")
+        self.skip.setEnabled(study or not self.installing)
 
     def _chat(self):
         if item := self._current():

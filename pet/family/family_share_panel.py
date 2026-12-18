@@ -385,7 +385,9 @@ class FamilySharePanel(QDialog):
 
     def _update_composer(self):
         self.use_new.setVisible(not self.help_item and (self.selected_id is None or bool(LINK.search(self.input.toPlainText()))))
-        if self.help_item:
+        if self.help_item and self.help_item[0] == "study":
+            placeholder = "用「意思是……」教我这句，也可以再纠正我。"
+        elif self.help_item:
             placeholder = "告诉她接下来怎么试，或把能用的线索发给她…"
         else:
             placeholder = ("和她聊几句，或分享一段视频、一首歌…" if self.selected_id is None
@@ -1074,13 +1076,16 @@ class FamilyShareController(QObject):
         origin, task_id = item
         reply = self.use_help(origin, task_id, latest)
         self.refresh_capabilities()
+        if reply:
+            self.memory.finish_turn(*ticket, reply)
+            return
         details = self.help_details(origin, task_id, before=ticket[1])
-        fallback = reply or "我把这条线索记在这件事下面啦。"
-        if details and not reply:
+        fallback = "我把这条线索记在这件事下面啦。"
+        if details:
             fallback += details["next_step"]
         agent = self.chat_agent()
         secret = self.read_key(agent) if agent else None
-        if reply or not secret or not details:
+        if not secret or not details:
             self.memory.finish_turn(*ticket, fallback)
             return
         share_id, _ = ticket
