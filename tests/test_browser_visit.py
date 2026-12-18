@@ -52,6 +52,10 @@ class BrowserTests(unittest.TestCase):
         return [json.loads(line) for line in process.stdout.splitlines() if line.startswith("{")]
 
     @unittest.skipUnless(WEBENGINE, "Qt WebEngine is not installed")
+    def test_visible_window_close_cancels_without_fallback(self):
+        self.assertEqual(self.render("visible"), [{"url": "", "cancelled": True}])
+
+    @unittest.skipUnless(WEBENGINE, "Qt WebEngine is not installed")
     def test_deleted_bilibili_page_is_not_a_video_or_article(self):
         result, = self.render("deleted")
         self.assertEqual(result, {"url": "https://www.bilibili.com/video/BV1AM411i7om/", "issue": "missing"})
@@ -88,9 +92,11 @@ def render_fixture(mode):
     app = QApplication([])
     profile = QWebEngineProfile(app)
     movie = mode == "movie"
-    page = FixtureReader(profile, "example.org" if mode == "article" else "bilibili.com", movie)
+    page = FixtureReader(profile, "example.org" if mode == "article" else "bilibili.com", movie, visible=mode == "visible")
     assert profile.isOffTheRecord() and page.isAudioMuted()
-    if mode == "deleted":
+    if mode == "visible":
+        QTimer.singleShot(100, page.viewport.close)
+    elif mode == "deleted":
         page.setHtml("<title>视频去哪了呢？_哔哩哔哩_bilibili</title><main>视频内容已被UP主删除，视频无法观看，敬请谅解。</main>",
                      QUrl("https://www.bilibili.com/video/BV1AM411i7om/"))
     elif movie:

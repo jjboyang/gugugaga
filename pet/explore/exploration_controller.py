@@ -138,6 +138,7 @@ class ExplorationController(QObject):
         self.rig = rig
         self.is_active = is_active
         self.music_topics = music_topics
+        self.life = None
         self.credentials = credentials if credentials is not None else SystemCredentials()
         self.rng = random.Random()
         self.panel = None
@@ -653,6 +654,10 @@ class ExplorationController(QObject):
         return None
 
     def start_exploring(self, *, automatic=False):
+        if self.life and self.life.busy:
+            self.status = "我在听歌，等这一段结束再去逛吧。"
+            self._refresh()
+            return
         if self.outing is not None or not self.is_active() or self.diary is None or self.closing:
             return
         now = datetime.now()
@@ -928,6 +933,8 @@ class ExplorationController(QObject):
                 except sqlite3.Error:
                     self.status = DIARY_ERROR
             self._refresh()
+            if self.life:
+                self.life.explored(discovery, self.status)
 
     def _check_practice(self, fresh=None):
         if self.practice_job:
@@ -1054,6 +1061,8 @@ class ExplorationController(QObject):
         outing.stage = "browser"
         outing.use_browser = False  # At most one browser process per outing, even on fallback.
         visit = self.visit = BrowserVisit(self)
+        if self.life:
+            visit.visible = self.life.browsing(outing.automatic)
         visit.completed.connect(lambda result: self._browser_result(visit, result))
         visit.progress.connect(lambda step: self._browser_progress(visit, step))
         self.status = (f"我在独立浏览器里搜「{keywords}」。" if keywords else
@@ -1071,6 +1080,9 @@ class ExplorationController(QObject):
             return
         self.visit = None
         outing = self.outing
+        if result.get("cancelled"):
+            self._finish_outing("已关闭浏览窗口。")
+            return
         domain = outing.website.domain
         url = result.get("url", "")
         source = video_page(url)
@@ -1413,6 +1425,8 @@ class ExplorationController(QObject):
             return
         entry = self.diary.latest_unshared()
         if not entry or not (entry["answer"] or entry["goal_answer"]):
+            if self.life and self.life.settings.enabled and self.life.wants_share() and self.life.offer_song(day):
+                return
             request = self.diary.growth.pending_install()
             trial = self.diary.methods.waiting(unprompted=True)
             if (request or trial) and not shutil.which("ffmpeg"):
@@ -1475,6 +1489,13 @@ class ExplorationController(QObject):
                 self._refresh(day=day)
             self._check_practice()
             self.chat_trials.tick()
+            if self.life and self.life.busy:
+                return
+            if self.life and self.life.settings.enabled:
+                if not self.life.occupied() and 7 <= local_time.hour < 23:
+                    self._maybe_invite(now, day)
+                self.life.plan(now, local_time)
+                return
             self._maybe_invite(now, day)
             if (now - self.last_touch >= IDLE_BEFORE_EXPLORING and now >= self.next_outing
                     and self._automatic_quota_wait is None

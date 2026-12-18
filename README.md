@@ -26,6 +26,7 @@ python pet_app.py
 
 ## 使用指南
 
+- [鲸鲸的日常](docs/life.md) · 自主生活、桌面活动权限、QQ 音乐试听与一起听
 - [大肥鱼互动](docs/dafeiyu.md) · 叫过来、戳脸、投喂、连点回复
 - [工作和番茄时钟](docs/focus.md) · 输入计数、专注统计、提醒及数据保存
 - [鲸鲸的语音消息](docs/exploration.md#鲸鲸的语音消息) · 导入音色包、安装可选的本地合成、点按回放
@@ -39,6 +40,7 @@ python pet_app.py
 | --- | --- |
 | `pet_app.py` | 启动、角色切换和各功能之间的连接 |
 | `pet/` | 主窗口、动画状态机、气泡、IPC 和公共资源路径 |
+| `pet/life/` | 日常状态、活动调度、听歌与授权的客户端操作 |
 | `pet/motion/` | 动作播放、骨骼渲染、待机和互动手势 |
 | `pet/explore/`、`pet/family/` | 自主探索与视频读取、聊天与分享记忆 |
 | `pet/music/`、`pet/work/`、`pet/focus/` | 听歌记录、输入监听与番茄时钟 |

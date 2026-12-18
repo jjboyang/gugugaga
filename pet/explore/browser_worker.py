@@ -87,8 +87,14 @@ FRAME = """(() => {
 })()"""
 
 
+class VisitWindow(QWebEngineView):
+    def closeEvent(self, event):
+        self.page().cancel_from_window()
+        event.accept()
+
+
 class Reader(QWebEnginePage):
-    def __init__(self, profile, domain, searching):
+    def __init__(self, profile, domain, searching, visible=False):
         super().__init__(profile)
         self.domain = domain
         self.searching = searching
@@ -97,11 +103,20 @@ class Reader(QWebEnginePage):
         self.finished = False
         self.setAudioMuted(True)
         # Give Chromium a laid-out viewport for scrolling and lazy-loaded content.
-        self.viewport = QWebEngineView()
-        self.viewport.setAttribute(Qt.WA_DontShowOnScreen)
+        self.viewport = VisitWindow() if visible else QWebEngineView()
+        self.viewport.setAttribute(Qt.WA_DontShowOnScreen, not visible)
+        if visible:
+            self.viewport.setWindowTitle("鲸鲸在逛逛 · 关闭窗口可停止")
+            self.viewport.setAttribute(Qt.WA_TransparentForMouseEvents)
+            self.viewport.setFocusPolicy(Qt.NoFocus)
+            self.viewport.setWindowFlag(Qt.WindowDoesNotAcceptFocus)
         self.viewport.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.viewport.resize(1280, 800)
+        self.viewport.resize(*((940, 600) if visible else (1280, 800)))
         self.viewport.setPage(self)
+        # Chromium pages must die before their off-the-record profile, including on window close.
+        app = QApplication.instance()
+        app.aboutToQuit.connect(self.viewport.deleteLater)
+        app.aboutToQuit.connect(self.deleteLater)
         self.viewport.show()
         for option in ("JavascriptCanOpenWindows", "JavascriptCanAccessClipboard",
                        "LocalContentCanAccessFileUrls", "LocalContentCanAccessRemoteUrls",
@@ -119,6 +134,11 @@ class Reader(QWebEnginePage):
                 lambda origin, feature: self.setFeaturePermission(origin, feature, self.PermissionDeniedByUser)
             )
         self.renderProcessTerminated.connect(lambda *_: self.finish())
+
+    def cancel_from_window(self):
+        if not self.finished:
+            send(url="", cancelled=True)
+            self.finish()
 
     def chooseFiles(self, *_args):
         return []
@@ -217,7 +237,7 @@ class Reader(QWebEnginePage):
 
 
 def main():
-    domain, url, keywords = json.load(sys.stdin)
+    domain, url, keywords, *options = json.load(sys.stdin)
     if keywords and domain == BILIBILI_DOMAIN:
         url = "https://search.bilibili.com/video?" + urlencode({"keyword": keywords})
     if not allowed_page(url, domain):
@@ -227,7 +247,7 @@ def main():
     guard = PublicRequests(domain, profile)
     profile.setUrlRequestInterceptor(guard)
     profile.downloadRequested.connect(lambda item: item.cancel())
-    reader = Reader(profile, domain, bool(keywords))
+    reader = Reader(profile, domain, bool(keywords), visible=options == [True])
     QTimer.singleShot(20000, reader.finish)
     reader.load(QUrl(url))
     result = app.exec()

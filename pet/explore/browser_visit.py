@@ -49,12 +49,13 @@ class BrowserVisit(QObject):
         self.deadline.timeout.connect(self._timeout)
         self.result = {}
         self.done = False
+        self.visible = False
 
     def start(self, domain, url, keywords=""):
         self.deadline.start(23000)
         self.process.start(sys.executable, ["-m", "pet.explore.browser_worker"])
         # No credentials, previous notes or browser profiles are passed to the child.
-        self.process.write(json.dumps([domain, url, keywords]).encode("ascii"))
+        self.process.write(json.dumps([domain, url, keywords, self.visible]).encode("ascii"))
         self.process.closeWriteChannel()
 
     def _read(self):

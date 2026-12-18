@@ -10,6 +10,7 @@ from pet.motion.penguin import PenguinAnimator
 from pet.resources import DAFEIYU_DIR
 from pet.explore.exploration_controller import ExplorationController
 from pet.ipc import PetIPC
+from pet.life.controller import LifeController
 from pet.music.music_history import MusicMemory
 from pet.motion.rig_animator import RigAnimator
 from pet.focus.pomodoro_controller import PomodoroController
@@ -78,6 +79,9 @@ def main():
     exploration = ExplorationController(
         window, rig, is_active=lambda: selected_character[0] == "dafeiyu", music_topics=music.exploration_topics,
     )
+    window.life = LifeController(window, exploration, music,
+                                 lambda: work.active or pomodoro.model.phase != "idle")
+    app.aboutToQuit.connect(window.life.shutdown)
     app.aboutToQuit.connect(exploration.shutdown)
     app.aboutToQuit.connect(music.shutdown)
     app.aboutToQuit.connect(work.stop)

@@ -152,6 +152,7 @@ class MusicMemory(QObject):
         self.window = window
         self.panel = None
         self.error = ""
+        self.is_pet_playback = None
         self.previous = None
         self.next_poll = 0.0
         self.poll_in_progress = False
@@ -203,6 +204,9 @@ class MusicMemory(QObject):
             return []
 
     def _record(self, observation):
+        if observation.track and self.is_pet_playback and self.is_pet_playback(observation.track):
+            self.previous = None
+            return
         previous, self.previous = self.previous, observation
         track = observation.track
         if previous is None or track is None or previous.track is None or previous.track.playback_id != track.playback_id:

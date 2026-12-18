@@ -117,3 +117,22 @@ def lookup_track(song_id, title, artist, cancelled):
             if url := track_url(track.get("mid")):
                 matches.add(url)
     return matches.pop() if len(matches) == 1 else ""
+
+
+def search_songs(query, cancelled):
+    """Return a bounded list of public catalog entries, never URLs from search results."""
+    data = _catalog("music.search.SearchCgiService", "DoSearchForQQMusicDesktop",
+                    {"query": query[:100], "num_per_page": 10, "page_num": 1, "search_type": 0}, cancelled)
+    for key in ("body", "song", "list"):
+        data = data.get(key) if isinstance(data, dict) else None
+    found = {}
+    for row in data[:10] if isinstance(data, list) else ():
+        if not isinstance(row, dict) or not track_url(row.get("mid")):
+            continue
+        title, singers = row.get("title") or row.get("name"), row.get("singer")
+        if not isinstance(title, str) or not isinstance(singers, list):
+            continue
+        artist = " / ".join(s["name"] for s in singers if isinstance(s, dict) and isinstance(s.get("name"), str))
+        if all(x.strip() and x.isprintable() and len(x) <= 100 for x in (title, artist)):
+            found[row["mid"]] = (row["mid"], title.strip(), artist.strip())
+    return list(found.values())
