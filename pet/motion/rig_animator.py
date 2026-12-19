@@ -25,6 +25,7 @@ from pet.motion.attention_renderer import AttentionRenderer
 from pet.focus.pomodoro_renderer import PomodoroRenderer
 from pet.motion.social_gestures import SocialGestures
 from pet.motion.action_clips import ActionClips
+from pet.motion.expressions import DURATION, IDLE_WEIGHTS, Expressions
 
 
 class RigRenderer(OriginalMeshRenderer):
@@ -477,7 +478,9 @@ class RigAnimator(QObject):
         self._scroll_direction = 0
         self._pomodoro_elapsed = 0.0
         self._pomodoro_frame = None
-        self.idle_behavior = IdleBehavior(walk_mode="nearby")
+        self.expressions = Expressions(self) if use_clips else None
+        self.window.expressions_available = use_clips
+        self.idle_behavior = IdleBehavior(walk_mode="nearby", extra_weights=IDLE_WEIGHTS if use_clips else None)
         self.idle_behavior.enabled = False
         self._walk_origin = None
         self.call = None
@@ -496,6 +499,8 @@ class RigAnimator(QObject):
         if enabled == self.enabled:
             return
         self.clips.reset()
+        if self.expressions:
+            self.expressions.reset()
         self.enabled = enabled
         self.cancel_interaction()
         self.idle_behavior.enabled = enabled
@@ -585,7 +590,14 @@ class RigAnimator(QObject):
         self._exploration_gesture = (action, prompt, age)
         return IdleCue(action=action, elapsed=age, duration=duration)
 
+    def show_pride(self, bubble=None):
+        if self.expressions:
+            self.expressions.proud(bubble)
+
     def cancel_interaction(self):
+        if self.expressions:
+            self.expressions.stop()
+            self.expressions.pressed = None
         self._exploration_gesture = None
         self.social.clear()
         self.call = None
@@ -603,22 +615,32 @@ class RigAnimator(QObject):
     def touch_face(self, region, side):
         if self.enabled and self.engine.current_phase != "angry":
             self.social.clear()
-            self.clips.react("shy" if region == "cheek" else "tap")
-            if self.face.tap(region, side):
+            covered = self.face.tap(region, side)
+            if covered:
                 self.window.say("别吵别吵", "hush")
+            if self.expressions and not (self.work_mode or self.pomodoro_mode != "idle"):
+                if not side:
+                    side = -1 if QCursor.pos().x() < self.window.frameGeometry().center().x() else 1
+                if self.expressions.touch(region, side, covered):
+                    return
+            self.clips.react("shy" if region == "cheek" else "tap")
 
     def notify_tap(self):
         if self.enabled:
             self.notify_user_activity()
             self.face.clear()
             self.social.clear()
-            self.clips.react("tap")
+            if not (self.expressions and self.expressions.pressed
+                    and self.expressions.pressed[0] == "stash" and self.expressions.touch("body", 1)):
+                self.clips.react("tap")
             self.motion.tap()
 
     def notify_user_activity(self):
         """Freeze any local walk at its current position before handling input."""
         self._exploration_gesture = None
         self.call = None
+        if self.expressions:
+            self.expressions.stop()
         self.idle_behavior.notify_activity()
         self.motion.cancel_idle_actions()
         self._walk_origin = None
@@ -675,6 +697,11 @@ class RigAnimator(QObject):
         dragging = getattr(self.window, "_dragging", False) or self.engine.current_phase == "dragged"
         if dragging or not self.window.isVisible() or elapsed > IdleBehavior.RESUME_GAP_S:
             self.cancel_interaction()
+        # Hold the visible contact pose until release, unless a drag or task takes over.
+        if (self.expressions and self.expressions.pressed and self.window._left_down
+                and self.engine.current_phase == "idle" and not self._exploring
+                and not self.work_mode and self.pomodoro_mode == "idle"):
+            return
         if self.social.kind == "rice" and (self.engine.current_phase != "idle" or self._exploring
                                           or self._idle_blocked(allow_mouse_hold=self.window.rice_visible)):
             self.social.clear()
@@ -692,6 +719,14 @@ class RigAnimator(QObject):
             return
         phase = "dragged" if dragging else "idle" if work or pomodoro or interacting or exploring else self.engine.current_phase or "idle"
         gesture = self._advance_exploration_gesture(elapsed)
+        expressions = self.expressions
+        if expressions:
+            busy = (self.engine.current_phase != "idle" or dragging or exploring or self._exploring
+                    or self.call or gesture or self.social.kind or self.work_mode or pomodoro
+                    or (self.face.kind and not expressions.reactive) or elapsed > IdleBehavior.RESUME_GAP_S)
+            quiet = not (self.idle_behavior.active or self.clips.remaining or self.clips.state in
+                         ("sleep", "wake", "dragged", "land", "typing_end", "scroll_end"))
+            expressions.advance(elapsed, cursor, busy=busy, quiet=quiet)
         if self.call:
             cue = self.call.advance(elapsed, self.window, cursor)
             if self.call.finished:
@@ -701,16 +736,27 @@ class RigAnimator(QObject):
                 self.idle_behavior.notify_activity()
         elif gesture:
             phase, cue = "idle", gesture
+        elif expressions and expressions.name:
+            cue = IdleCue()
         elif self.social.kind == "rice":
             # The bowl can pause or be put away early when clicked.
             cue = IdleCue()
         else:
             blocked = interacting or exploring or self._idle_blocked()
+            # Finish an ongoing walk, but leave room for the nod before sleep.
             room = self._walk_room() if phase == "idle" and not blocked else None
             cue = self.idle_behavior.step(
                 elapsed, phase, blocked=blocked, walk_room=room,
                 step_length=IdleBehavior.WALK_STEP_PX * self.window.width() / 140,
             )
+            if expressions and cue.action and cue.elapsed == 0 and self.engine.idle_sleep_ms >= 8000:
+                duration = DURATION.get(cue.action, cue.duration)
+                if 0 < self.engine.sleep_in_ms < 1000 * (duration + DURATION["nod"] + .15):
+                    cue = self.idle_behavior.cancel()
+            if expressions and cue.action in IDLE_WEIGHTS:
+                expressions.start(cue.action, -1 if pointer[0] < 0 else 1)
+                expressions.was_far = not self.window.frameGeometry().contains(cursor)
+                cue = IdleCue()
             if cue.action == "rice" and not cue.finished:
                 self.social.kind = "rice"
                 self.idle_behavior.finish_action()
@@ -724,7 +770,7 @@ class RigAnimator(QObject):
         )
         # Small background motions can update less often. Keep the original
         # cadence for gestures, movement, and immediate reactions.
-        if (dragging or interacting or cue.action or self.motion.reacting_to_tap
+        if (dragging or interacting or cue.action or (expressions and expressions.name) or self.motion.reacting_to_tap
                 or phase not in {"idle", "sleep"}
                 or (pomodoro and self.pomodoro_mode == "focus_done")):
             interval = self.ACTIVE_FRAME_MS
@@ -764,7 +810,9 @@ class RigAnimator(QObject):
                 state = "typing" if mode == "focus" else mode
             elif exploring:
                 state = "browsing"
-            clip = self.clips.play(state, elapsed, cue, self.social)
+            clip = expressions.frame() if expressions and expressions.name else None
+            if clip is None:
+                clip = self.clips.play(state, elapsed, cue, self.social)
             if clip is not None:
                 self.window.face_rise_ratio = 0.04
                 self.window.mouth_y_ratio = 0.625

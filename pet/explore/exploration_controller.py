@@ -1613,7 +1613,9 @@ class ExplorationController(QObject):
                 trial = wishes.trials(work["id"])[0]
                 text = "爸爸，看看我练的「" + current["name"] + "」！\n" + trial["output"]
                 image = QImage.fromData(trial["picture"], "PNG") if trial["picture"] else QImage()
-                self.window.share_exploration_note(text, image)
+                bubble = self.window.share_exploration_note(text, image)
+                if current["state"] == "mastered":
+                    self.rig.show_pride(bubble)
 
         self._show_invitation(self.window.ask_to_share_exploration(reveal, INVITATION_HOLD_MS))
         return True

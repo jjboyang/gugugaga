@@ -315,6 +315,10 @@ class AnimationEngine(QObject):
     def idle_sleep_ms(self):
         return self._idle_to_sleep_ms
 
+    @property
+    def sleep_in_ms(self):
+        return self._idle_sleep_timer.remainingTime()
+
     def set_idle_sleep_ms(self, milliseconds):
         self._idle_to_sleep_ms = max(0, int(milliseconds))
         self._schedule_idle_sleep()

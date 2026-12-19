@@ -53,6 +53,8 @@ class PetWindow(QWidget):
     interaction_started = Signal()
     character_switch_requested = Signal()
     penguin_menu_requested = Signal()
+    expressions_requested = Signal()
+    expressions_available = False
     penguin_tapped = Signal(float)
     pomodoro_requested = Signal()
     work_mode_requested = Signal()
@@ -697,6 +699,11 @@ class PetWindow(QWidget):
             actions.clicked.connect(lambda: self._on_menu_action(popup, "penguin"))
             layout.addWidget(actions)
         else:
+            if self.expressions_available:
+                actions = QPushButton("鲸鲸动作")
+                actions.setCursor(Qt.PointingHandCursor)
+                actions.clicked.connect(lambda: self._on_menu_action(popup, "expressions"))
+                layout.addWidget(actions)
             feed_btn = QPushButton("收起小鱼干" if self.snack_offered else "递小鱼干")
             feed_btn.setCursor(Qt.PointingHandCursor)
             feed_btn.clicked.connect(lambda: self._on_menu_action(popup, "feed"))
@@ -783,6 +790,8 @@ class PetWindow(QWidget):
         popup.close()
         if action == "settings":
             self._show_settings_popup()
+        elif action == "expressions":
+            self.expressions_requested.emit()
         elif action == "penguin":
             self.penguin_menu_requested.emit()
         elif action == "feed":

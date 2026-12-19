@@ -46,11 +46,14 @@ class IdleBehavior:
     WALK_SETTLE_SECONDS = 0.30
     RESUME_GAP_S = 30.0
 
-    def __init__(self, seed=None, walk_mode="nearby"):
+    def __init__(self, seed=None, walk_mode="nearby", *, extra_weights=None):
         if walk_mode not in ("nearby", "none", "desktop"):
             raise ValueError("walk_mode must be nearby, none, or desktop")
         self.enabled = True
         self.walk_mode = walk_mode
+        self.weights = {name: 1 if name == "rice" else 6 for name in self.ACTIONS}
+        if extra_weights:
+            self.weights.update(extra_weights)
         self._random = random.Random(seed)
         self._action = ""
         self._elapsed = 0.0
@@ -68,6 +71,10 @@ class IdleBehavior:
         self._elapsed = self._duration = 0.0
         self._idle_elapsed = 0.0
         self._wait = self._random.uniform(8.0, 12.0) if first else self._random.uniform(10.0, 18.0)
+
+    @property
+    def active(self):
+        return bool(self._action)
 
     def notify_activity(self):
         """Stop attention seeking and require a new full quiet interval."""
@@ -89,7 +96,7 @@ class IdleBehavior:
         Eligibility is still checked by the next ``step``; this cannot make a
         sleeping/working/disabled pet run a gesture in the background.
         """
-        if action not in self.ACTIONS:
+        if action not in self.weights:
             raise ValueError(f"Unknown idle action: {action}")
         if not self.enabled:
             return IdleCue()
@@ -198,7 +205,7 @@ class IdleBehavior:
         self._idle_elapsed += elapsed
         if self._idle_elapsed < self._wait:
             return IdleCue()
-        choices = [action for action in self.ACTIONS if action != self._last_action]
+        choices = [action for action in self.weights if action != self._last_action]
         # Start one gesture, never a catch-up loop of missed attention events.
-        weights = [1 if action == "rice" else 6 for action in choices]
+        weights = [self.weights[action] for action in choices]
         return self.force_action(self._random.choices(choices, weights=weights, k=1)[0])

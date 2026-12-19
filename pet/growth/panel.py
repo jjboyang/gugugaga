@@ -287,7 +287,8 @@ class WishPanel(QDialog):
         self.refresh()
 
     def rate(self, passed):
-        self.book.evaluate(self.work[0]["id"], passed)
+        if self.book.evaluate(self.work[0]["id"], passed) and passed:
+            self.controller.rig.show_pride()
         self.refresh()
 
     def change_automatic(self, enabled):

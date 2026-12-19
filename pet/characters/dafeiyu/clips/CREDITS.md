@@ -30,3 +30,20 @@
 | shy.zip | 点击回应-害羞惊讶 |
 
 重新导入素材时，请安装带 libvpx 的 FFmpeg 并执行 `python scripts/import_dafeiyu.py /path/to/dsh-pet/assets/webm`。可用 `--clip idle` 单独更新待机。仅支持本版 640×360、241 帧的源文件。
+
+## 鲸鲸动作
+
+12 个动作沿用本目录原有的 360 × 360 透明整帧和上方署名、许可。动作编排在 `pet/motion/expression_frames.py` 中。角色素材源帧率为 24 fps，播放时按动作节奏选帧，部分动作按方向做整帧镜像。小鱼干复用现有喂食道具。汗滴、爱心、喷嚏线等由播放器叠加到副本上，原素材和帧缓存保持不变。
+
+| 动作 | 使用原片段 |
+| --- | --- |
+| 偷偷看你、假装没看你 | idle |
+| 求摸摸、开心蹭蹭 | tap |
+| 偷藏零食和护食、心虚、打喷嚏 | shy |
+| 鼓脸生闷气 | angry |
+| 得意 | wave |
+| 玩手指 | done |
+| 发呆回神 | look |
+| 小鸡啄米 | hop |
+
+动作时长和触发条件在 `pet/motion/expressions.py` 中。更新编排后运行 `python -m unittest discover -s tests -p "test_expressions.py"`，检查角色取帧、贴图和鼠标衔接。

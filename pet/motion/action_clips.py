@@ -5,6 +5,8 @@ from pet.resources import DAFEIYU_DIR
 
 from PySide6.QtGui import QPixmap, QTransform
 
+from pet.motion.expression_frames import Accents, source
+from pet.motion.expressions import FPS, DURATION
 from pet.motion.rice_motion import DURATION as RICE_DURATION
 
 ROOT = DAFEIYU_DIR / "clips"
@@ -13,6 +15,7 @@ ROOT = DAFEIYU_DIR / "clips"
 class ActionClips:
     def __init__(self):
         self.failed = set()
+        self.accents = Accents()
         self.archive = None
         self.reset()
 
@@ -20,6 +23,7 @@ class ActionClips:
         if self.archive:
             self.archive.close()
         self.archive = self.key = self.frame = None
+        self.accent_key = self.accent_frame = None
         self.state = self.name = self.reaction = ""
         self.age = self.remaining = 0.0
 
@@ -29,6 +33,24 @@ class ActionClips:
         self.reaction, self.remaining = name, 2.8
 
     def sample(self, name, seconds, mirror=False):
+        return self._sample(name, int(seconds * 24), mirror)
+
+    def expression(self, name, seconds, left=False, from_age=None):
+        tick = max(0, int(seconds * FPS + 1e-7))
+        t = tick / FPS
+        if from_age is not None:
+            from_age = int(from_age * FPS + 1e-7) / FPS
+        clip, index, mirror = source(name, t, left, from_age)
+        frame = self._sample(clip, index, mirror)
+        if frame is None:
+            return None
+        key = name, tick, left, from_age, frame.cacheKey()
+        if key != self.accent_key:
+            self.accent_frame = self.accents.apply(frame, name, t, index, left, from_age)
+            self.accent_key = key
+        return self.accent_frame
+
+    def _sample(self, name, index, mirror):
         if name in self.failed:
             return None
         try:
@@ -38,7 +60,8 @@ class ActionClips:
                 self.name = ""
                 self.archive = zipfile.ZipFile(ROOT / (name + ".zip"))
                 self.name = name
-            index = min(len(self.archive.filelist) - 1, max(0, int(seconds * 24)))
+                self.last_index = max((int(n) for n in self.archive.namelist() if n.isdigit()), default=0)
+            index = min(self.last_index, max(0, index))
             key = name, index, mirror
             if key != self.key:
                 frame = QPixmap()
@@ -91,7 +114,8 @@ class ActionClips:
             return self.sample(state, cue.elapsed * 10 / max(0.1, cue.duration))
         if state == "rice":
             if social.caught_at is not None:
-                return self.sample("shy", (social.age - social.caught_at) * 5)
+                since = social.age - social.caught_at
+                return self.expression("guilty", since * DURATION["guilty"] / 2) or self.sample("shy", since * 5)
             return self.sample("rice", social.age * 10 / RICE_DURATION)
         if state in ("typing", "scroll"):
             # Loop similar poses while input continues. Keep the prop visible.

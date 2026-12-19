@@ -1,0 +1,252 @@
+"""Validate native frame playback and mouse-driven transitions in real Qt."""
+import os
+import unittest
+from unittest.mock import patch, PropertyMock
+from zipfile import ZipFile
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QPixmap, QTransform
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QPushButton
+
+from pet.animation import AnimationEngine
+from pet.motion.action_clips import ActionClips, ROOT
+from pet.motion.expression_frames import PREVIOUS, source
+from pet.motion.expressions import DURATION, FPS, DIRECTIONAL, MENU
+from pet.motion.rig_animator import RigAnimator
+from pet.resources import DAFEIYU_DIR
+from pet.window import PetWindow
+
+
+class TestExpressions(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        with patch("pet.window._load_config", return_value={}):
+            self.window = w = PetWindow()
+        self.engine = e = AnimationEngine(str(DAFEIYU_DIR))
+        e.set_state("idle")
+        e.set_idle_sleep_ms(120000)
+        self.rig = r = RigAnimator(e, w, DAFEIYU_DIR / "rig", use_clips=True)
+        self.expr = r.expressions
+        w.interaction_started.connect(e.notify_user_activity)
+        w.interaction_started.connect(r.notify_user_activity)
+        w.pet_tapped.connect(e.notify_pet_tap)
+        w.pet_tapped.connect(r.notify_tap)
+        w.face_tapped.connect(r.touch_face)
+        r.frame_changed.connect(w.set_pixmap)
+        w.show()
+        self.app.processEvents()
+        r.set_enabled(True)
+        r.timer.stop()
+        self.point = QPoint(w.width()//3, w.height()//3)
+        self.head = w.mapToGlobal(self.point)
+        self.far = self.head - QPoint(600, 0)
+
+    def tearDown(self):
+        self.rig.stop()
+        self.window.close()
+        self.window.deleteLater()
+        self.engine.deleteLater()
+        self.app.processEvents()
+
+    def tick(self, seconds, location=None):
+        with patch("pet.motion.rig_animator.QCursor.pos", return_value=location or self.far):
+            self.rig._paint(seconds)
+
+    def test_menu_lists_twelve_and_plays_once(self):
+        self.window.contextMenuEvent(None)
+        self.app.processEvents()
+        popup = QApplication.activePopupWidget()
+        next(b for b in popup.findChildren(QPushButton) if b.text() == "鲸鲸动作").click()
+        menu = self.expr.menu
+        labels = [a.text() for group in menu.actions() for a in group.menu().actions()]
+        names = {label: name for items in MENU.values() for label, name in items.items()}
+        self.assertEqual(labels, list(names))
+        self.assertEqual(set(names.values()), set(DURATION))
+        group = menu.actions()[-1]
+        sub = group.menu()
+        menu.setActiveAction(group)
+        QTest.keyClick(menu, Qt.Key_Right)
+        self.app.processEvents()
+        self.assertTrue(sub.isVisible())
+        QTest.mouseClick(sub, Qt.LeftButton, pos=sub.actionGeometry(sub.actions()[-1]).center())
+        self.assertIsNone(self.expr.menu)
+        self.tick(.4)
+        self.assertEqual(self.expr.name, "stash")
+        self.assertEqual(self.rig.clips.name, "shy")
+        self.tick(4.15)
+        self.assertEqual(self.rig.clips.name, "idle")
+        self.assertEqual(self.expr.name, "")
+
+    def test_full_sequence_uses_existing_cels(self):
+        player = ActionClips()
+        self.addCleanup(player.reset)
+        archives = {}
+        for name, sec in DURATION.items():
+            for left in ([False, True] if name in DIRECTIONAL else [False]):
+                with self.subTest(name=name, left=left):
+                    for tick in range(round(sec*FPS)):
+                        t = tick / FPS
+                        clip, index, flip = source(name, t, left)
+                        self.assertIn(clip, {"idle", "shy", "angry", "tap", "wave", "look", "hop", "done"})
+                        if clip not in archives:
+                            archives[clip] = ZipFile(ROOT / (clip + ".zip"))
+                            self.addCleanup(archives[clip].close)
+                        self.assertIn(str(index), archives[clip].NameToInfo)
+                        frame = player.expression(name, t, left)
+                        self.assertEqual(player.key, (clip, index, flip))
+                        self.assertTrue(frame.hasAlphaChannel())
+                        self.assertEqual((frame.width(), frame.height()), (360, 360))
+                        if tick % 6:
+                            continue
+                        expected = QPixmap()
+                        self.assertTrue(expected.loadFromData(archives[clip].read(str(index)), "WEBP"))
+                        if flip:
+                            expected = expected.transformed(QTransform().scale(-1, 1))
+                        self.assertEqual(player.frame.toImage(), expected.toImage())
+                        # Compare the delivered face, fringe, outfit and lower hair against
+                        # independently decoded project frames. The cookie sits below the eyes.
+                        for region in [(113, 100, 130, 95), (85, 277, 190, 56)]:
+                            self.assertEqual(frame.copy(*region).toImage(), expected.copy(*region).toImage())
+
+    def test_link_starts_on_the_exact_visible_frame(self):
+        player = ActionClips()
+        self.addCleanup(player.reset)
+        for name, previous in PREVIOUS.items():
+            for left in ([False, True] if name in DIRECTIONAL else [False]):
+                for age in (1.07, 1.44, 2.32, 2.57):
+                    with self.subTest(name=name, age=age, left=left):
+                        end = player.expression(previous, age, left).toImage()
+                        begin = player.expression(name, 0, left, age).toImage()
+                        self.assertEqual(end, begin)
+
+    def test_accents_never_leak_into_the_cached_original(self):
+        player = ActionClips()
+        self.addCleanup(player.reset)
+        snack = player.expression("stash", 2.42)
+        clip, index, mirror = player.key
+        clean = player.sample(clip, index/24, mirror)
+        self.assertNotEqual(snack.toImage(), clean.toImage())
+        raw = QPixmap()
+        with ZipFile(ROOT / (clip + ".zip")) as pack:
+            self.assertTrue(raw.loadFromData(pack.read(str(index)), "WEBP"))
+        self.assertEqual(clean.toImage(), raw.toImage())
+
+    def test_auto_peek_then_approach_has_a_directional_bridge(self):
+        self.rig.idle_behavior.force_action("peek")
+        self.tick(0)
+        self.tick(1.1)
+        self.assertEqual((self.expr.name, self.expr.side), ("peek", -1))
+        before = self.rig.clips.key
+        self.tick(.02, self.head)
+        self.assertEqual((self.expr.name, self.expr.side), ("aloof", -1))
+        self.assertEqual(self.rig.clips.key, before)
+        self.tick(.8, self.head)
+        self.assertGreater(self.rig.clips.key[1], 121)
+        self.tick(1.8, self.head)
+        self.assertFalse(self.expr.name)
+
+    def test_hover_head_click_link_and_cooldown(self):
+        for _ in range(9):
+            self.tick(.1, self.head)
+        self.assertEqual(self.expr.name, "request")
+        self.tick(1.3, self.head)
+        key = self.rig.clips.key
+        QTest.mousePress(self.window, Qt.LeftButton, pos=self.point)
+        self.tick(.13, self.head)
+        self.assertEqual(self.rig.clips.key, key)
+        QTest.mouseRelease(self.window, Qt.LeftButton, pos=self.point)
+        self.tick(.04, self.head)
+        self.assertEqual((self.expr.name, self.expr.side), ("nuzzle", -1))
+        self.assertAlmostEqual(self.expr.from_age, 1.3)
+        self.assertEqual(self.rig.clips.name, "tap")
+        self.tick(2.6, self.head)
+        for _ in range(16):
+            self.tick(.1, self.head)
+        self.assertEqual(self.expr.name, "")
+        self.expr.cooldown = 0
+        for _ in range(11):
+            self.tick(.1, self.head)
+        self.assertEqual(self.expr.name, "")
+        self.tick(.1, self.far)
+        for _ in range(11):
+            self.tick(.1, self.head)
+        self.assertEqual(self.expr.name, "request")
+
+    def test_caught_snacks_and_rapid_cheeks(self):
+        self.expr.play("stash")
+        self.tick(2.42)
+        QTest.mouseClick(self.window, Qt.LeftButton, pos=QPoint(70, 97))
+        self.tick(.24)
+        self.assertEqual(self.expr.name, "guilty")
+        self.assertAlmostEqual(self.expr.from_age, 2.42)
+        self.assertEqual(self.rig.clips.name, "shy")
+        self.tick(3)
+        for _ in range(3):
+            QTest.mouseClick(self.window, Qt.LeftButton, pos=QPoint(75, 86))
+        self.tick(.32)
+        self.assertEqual(self.expr.name, "pout")
+        self.assertEqual(self.rig.clips.name, "angry")
+        self.assertEqual(self.window._speech_popup.reply.text, "别吵别吵")
+
+    def test_doze_does_not_delay_sleep_or_repeat(self):
+        with patch.object(AnimationEngine, "sleep_in_ms", new_callable=PropertyMock, return_value=3800):
+            with patch.object(self.engine, "notify_user_activity") as reset:
+                self.tick(.01)
+                self.assertEqual(self.expr.name, "nod")
+                self.tick(3.8)
+                self.tick(.03)
+                self.assertFalse(self.expr.name)
+                reset.assert_not_called()
+        self.engine.set_state("sleep")
+        self.tick(.1)
+        self.assertEqual(self.rig.clips.name, "start")
+
+    def test_new_idle_gesture_does_not_displace_nod(self):
+        with patch.object(AnimationEngine, "sleep_in_ms", new_callable=PropertyMock, return_value=6500):
+            self.rig.idle_behavior.force_action("stash")
+            self.tick(0)
+            self.assertFalse(self.expr.name)
+            self.assertFalse(self.rig.idle_behavior.active)
+        self.engine.set_idle_sleep_ms(0)
+        self.rig.idle_behavior.force_action("stash")
+        self.tick(0)
+        self.assertEqual(self.expr.name, "stash")
+
+    def test_pride_never_preempts_work_drag_or_penguin(self):
+        self.rig.show_pride()
+        self.tick(.27)
+        self.assertEqual(self.expr.name, "proud")
+        self.assertEqual(self.rig.clips.name, "wave")
+        self.rig.set_work_mode(True)
+        self.rig.set_work_action("typing")
+        self.rig.show_pride()
+        self.tick(.13)
+        self.assertEqual(self.rig.clips.name, "typing")
+        self.rig.set_work_mode(False)
+        self.expr.play("sneeze")
+        self.engine.begin_drag()
+        self.rig.notify_drag_started()
+        self.assertFalse(self.expr.name)
+        self.assertEqual(self.rig.clips.name, "drag")
+        self.rig.set_enabled(False)
+        self.window.set_character("penguin")
+        self.rig.show_pride()
+        self.assertFalse(self.expr.name)
+        self.assertIsNone(self.rig.clips.archive)
+
+    def test_background_tasks_do_not_awaken_or_interrupt(self):
+        self.engine.set_state("sleep")
+        self.rig.show_pride()
+        self.tick(.03)
+        self.assertFalse(self.expr.name)
+        self.engine.set_state("idle")
+        self.expr.play("fidget")
+        self.rig.set_exploring(True)
+        self.tick(.04)
+        self.assertEqual(self.rig.clips.name, "read")
+        self.assertFalse(self.expr.name)
