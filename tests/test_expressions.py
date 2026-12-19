@@ -113,6 +113,30 @@ class TestExpressions(unittest.TestCase):
                         for region in [(113, 100, 130, 95), (85, 277, 190, 56)]:
                             self.assertEqual(frame.copy(*region).toImage(), expected.copy(*region).toImage())
 
+    def test_request_changes_at_native_cadence_in_both_directions(self):
+        player = ActionClips()
+        self.addCleanup(player.reset)
+        self.assertEqual(DURATION["request"], 3.5)
+        for left in (False, True):
+            previous = None
+            for tick in range(round(DURATION["request"] * FPS)):
+                image = player.expression("request", tick / FPS, left).toImage()
+                # Compare decoded pixels, since distinct ZIP entries may be duplicates.
+                if previous is not None:
+                    changed = tick * 24 // FPS != (tick - 1) * 24 // FPS
+                    self.assertEqual(image != previous, changed, (left, tick))
+                previous = image
+
+    def test_head_tap_continues_forward_from_every_request_pose(self):
+        for left in (False, True):
+            for tick in range(round(DURATION["request"] * FPS)):
+                age = tick / FPS
+                pose = source("request", age, left)
+                self.assertEqual(source("nuzzle", 0, left, age), pose)
+                steps = [source("nuzzle", i / FPS, left, age)[1] for i in range(40)]
+                self.assertEqual(steps, sorted(steps))
+                self.assertGreater(steps[2], pose[1])
+
     def test_link_starts_on_the_exact_visible_frame(self):
         player = ActionClips()
         self.addCleanup(player.reset)

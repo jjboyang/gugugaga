@@ -8,13 +8,17 @@ from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 
 from pet.motion.social_gestures import fish_snack
 
+# In tap.zip, 55 and 61 are exact duplicates of their predecessors. Play
+# the lift at native cadence, rock once with both hands up, then settle.
+# Keep the ends of each pass only once, even at a direction change.
+_LIFT = tuple(i for i in range(49, 82) if i not in (55, 61))
+_REQUEST = _LIFT + tuple(range(80, 68, -1)) + tuple(range(70, 82)) + _LIFT[-2:0:-1]
+
 # Time in seconds -> original WebP number. Reversals keep the feet, lace,
 # hair and face together. Stay clear of the full-body jump in 'done'.
 TAKES = {
     "daze": ("look", ((0, 0), (.39, 10), (.85, 20), (2.24, 34), (2.71, 38),
                       (2.92, 42), (3.08, 36), (3.52, 12), (3.75, 6))),
-    "request": ("tap", ((0, 49), (.49, 58), (.76, 62), (1.2, 65), (1.73, 63),
-                         (2.31, 65), (2.73, 62), (3, 59), (3.5, 51))),
     "pout": ("angry", ((0, 236), (.49, 217), (.92, 202), (1.24, 193), (2.52, 163),
                         (2.69, 191), (2.98, 208), (3.25, 222))),
     "proud": ("wave", ((0, 222), (.46, 203), (.85, 191), (1.4, 164), (1.86, 146),
@@ -49,6 +53,9 @@ def source(name, t, left=False, from_age=None):
     before = None
     if from_age is not None:
         before = source(PREVIOUS[name], from_age, left)[1]
+    if name == "request":
+        step = min(len(_REQUEST) - 1, max(0, int(t * 24)))
+        return "tap", _REQUEST[step], left
     if name == "peek":
         # The idle clip contains both turns. Keep its own accessories and handedness.
         direction = -1 if left else 1
@@ -63,7 +70,10 @@ def source(name, t, left=False, from_age=None):
                  (2.13, 121 + direction*19), (2.5, 121))
         return "idle", round(_position(t, track)), False
     if name == "nuzzle":
-        track = ((0, before if before is not None else 54), (.35, 72), (.83, 102),
+        # A late click can already be past cel 72. Continue into the lean
+        # from the held pose without pulling the hands back first.
+        start = before if before is not None else 54
+        track = ((0, start), (.35, max(72, start + 9)), (.83, 102),
                  (1.14, 86), (1.56, 111), (1.78, 106), (2.23, 68), (2.5, 55))
         return "tap", round(_position(t, track)), left
     if name == "guilty":
@@ -71,7 +81,7 @@ def source(name, t, left=False, from_age=None):
                  (1.43, 73), (1.94, 48), (2.15, 41), (2.5, 21), (2.75, 10))
         return "shy", round(_position(t, track)), False
     clip, track = TAKES[name]
-    mirror = (name == "request" and left) or (name == "pout" and not left)
+    mirror = name == "pout" and not left
     return clip, round(_position(t, track)), mirror
 
 
