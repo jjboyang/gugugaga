@@ -4,6 +4,7 @@ import sys
 import signal
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
+from pet.diagnostics import diagnostics
 from pet.window import PetWindow
 from pet.animation import AnimationEngine
 from pet.motion.penguin import PenguinAnimator
@@ -26,6 +27,7 @@ def _dlog(*args):
 
 
 def main():
+    diagnostics.start()
     _dlog("starting; platform=", sys.platform, "python=", sys.version.split()[0])
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
@@ -59,6 +61,7 @@ def main():
         fish = selected_character[0] == "penguin"
         selected_character[0] = "dafeiyu" if fish else "penguin"
         window.set_character(selected_character[0])
+        diagnostics.record("app.character", character=selected_character[0])
         engine.angry_hold_ms = 3500 if fish else 450
         engine.set_idle_sleep_ms(fish_idle_sleep_ms if fish else original_idle_sleep_ms)
         engine.frame_index = 0
@@ -146,6 +149,8 @@ def main():
     window.show()
     window.raise_()
     window.activateWindow()
+    diagnostics.window(window)
+    diagnostics.record("app.ready")
 
     _dlog("window.show() called")
     _dlog("  geometry        =", window.geometry())
@@ -159,7 +164,9 @@ def main():
         _dlog("  screen avail    =", scr.availableGeometry())
         _dlog("  devicePixelRatio=", scr.devicePixelRatio())
 
-    sys.exit(app.exec())
+    result = app.exec()
+    diagnostics.stop()
+    sys.exit(result)
 
 
 if __name__ == "__main__":

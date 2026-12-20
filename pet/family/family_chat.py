@@ -8,6 +8,7 @@ import re
 from PySide6.QtCore import QObject, QTimer, QUrl
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
+from pet.diagnostics import diagnostics
 from pet.explore.exploration import OPENAI_ENDPOINT
 from pet.explore.exploration_agents import DAFEIYU_IDENTITY, DEEPSEEK_CHAT_ENDPOINT
 from pet.explore.exploration_methods import ShareNeed
@@ -371,6 +372,7 @@ class FamilyChatClient(QObject):
         request.setRawHeader(b"Authorization", ("Bearer " + secret).encode("ascii"))
         request.setAttribute(QNetworkRequest.RedirectPolicyAttribute, QNetworkRequest.ManualRedirectPolicy)
         reply = self.network.post(request, json.dumps(body, ensure_ascii=False).encode("utf-8"))
+        diagnostics.watch_reply(reply, "chat", timeout_ms=18_000)
         self.reply = reply
         reply.setReadBufferSize(MAX_REPLY_BYTES + 1)
         reply.readyRead.connect(lambda: reply.abort() if reply.bytesAvailable() > MAX_REPLY_BYTES else None)

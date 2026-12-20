@@ -4,8 +4,9 @@ import json
 import math
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
-from PySide6.QtCore import Qt, QPoint, QTimer, Signal
+from PySide6.QtCore import Qt, QPoint, QStandardPaths, QTimer, Signal
 from PySide6.QtGui import (
     QGuiApplication,
     QMouseEvent,
@@ -16,8 +17,9 @@ from PySide6.QtGui import (
     QTransform,
 )
 from PySide6.QtWidgets import (
-    QWidget, QLabel, QVBoxLayout, QHBoxLayout, QPushButton, QSlider,
+    QFileDialog, QMessageBox, QWidget, QLabel, QVBoxLayout, QHBoxLayout, QPushButton, QSlider,
 )
+from pet.diagnostics import diagnostics
 from pet.speech_bubble import DiscoveryBubble, Reply, SpeechBubble, choose_reply
 
 
@@ -788,6 +790,7 @@ class PetWindow(QWidget):
 
     def _on_menu_action(self, popup, action):
         popup.close()
+        diagnostics.record("menu.select", action=action)
         if action == "settings":
             self._show_settings_popup()
         elif action == "expressions":
@@ -846,6 +849,15 @@ class PetWindow(QWidget):
                 font-size: 14px;
                 min-width: 40px;
             }
+            QPushButton {
+                color: #f0f0f0;
+                background: rgba(255, 255, 255, 0.10);
+                border: none;
+                border-radius: 7px;
+                padding: 7px;
+                font-size: 13px;
+            }
+            QPushButton:hover { background: rgba(255, 255, 255, 0.18); }
             QSlider::groove:horizontal {
                 height: 6px;
                 background: rgba(255, 255, 255, 0.12);
@@ -891,6 +903,12 @@ class PetWindow(QWidget):
 
         layout.addLayout(row)
 
+        export = QPushButton("导出诊断日志")
+        export.setCursor(Qt.PointingHandCursor)
+        export.setToolTip("保存最近的运行记录，不含聊天正文、网址和密钥。仅保存在本机。")
+        export.clicked.connect(self._export_diagnostics)
+        layout.addWidget(export)
+
         panel_layout = QVBoxLayout(popup)
         panel_layout.setContentsMargins(0, 0, 0, 0)
         panel_layout.addWidget(panel)
@@ -919,6 +937,19 @@ class PetWindow(QWidget):
         slider.valueChanged.connect(on_slider_changed)
         self._settings_popup = popup
         popup.show()
+
+    def _export_diagnostics(self):
+        self._settings_popup.close()
+        desktop = QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)
+        folder = Path(desktop) if desktop and Path(desktop).is_dir() else Path.home()
+        proposed = folder / f"大肥鱼_诊断日志_{datetime.now():%Y%m%d_%H%M%S}.log"
+        filename, _ = QFileDialog.getSaveFileName(self, "导出诊断日志", str(proposed), "诊断日志 (*.log)")
+        if not filename:
+            return
+        try:
+            diagnostics.export(filename)
+        except OSError:
+            QMessageBox.warning(self, "导出诊断日志", "未能导出日志，请检查本机存储空间和文件夹写入权限。")
 
     def _on_size_changed(self, size):
         self._pet_size = size

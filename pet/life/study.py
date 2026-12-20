@@ -10,6 +10,7 @@ from time import monotonic, time
 from PySide6.QtCore import QUrl
 from PySide6.QtNetwork import QNetworkReply, QNetworkRequest
 
+from pet.diagnostics import diagnostics
 from pet.explore.exploration import video_page, within_website
 from pet.explore.exploration_agents import DEEPSEEK_CHAT_ENDPOINT
 from pet.life.learning import (
@@ -266,6 +267,7 @@ class StudyRunner:
         work.agent, work.secret = agent, secret
         work.one_shot = task["id"] in self.once
         reply = work.reply = self.owner.network.post(request, json.dumps(body).encode())
+        diagnostics.watch_reply(reply, "translation", timeout_ms=22_000)
         reply.setReadBufferSize(32769)
         reply.readyRead.connect(lambda: reply.abort() if reply.bytesAvailable() > 32768 else None)
         self.once.discard(task["id"])

@@ -20,6 +20,7 @@ from PySide6.QtCore import QObject, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QImage
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
+from pet.diagnostics import diagnostics
 from pet.explore.browser_visit import BrowserVisit, allowed_page, page_issue
 from pet.explore.exploration import (
     BILIBILI_DOMAIN, DAILY_LIMIT_REACHED, Activity, AgentConnection, ExplorationDiary,
@@ -206,7 +207,7 @@ class ExplorationController(QObject):
         self.deadline.timeout.connect(lambda: self._abort_request("这次逛得有点久，下次再去。", timeout=True))
         self.outing_deadline = QTimer(self)
         self.outing_deadline.setSingleShot(True)
-        self.outing_deadline.timeout.connect(lambda: self._cancel("这一轮用时太久，先停一下。"))
+        self.outing_deadline.timeout.connect(lambda: self._cancel("这一轮用时太久，先停一下。", cause="outing_timeout"))
         self.media_timer = QTimer(self)
         self.media_timer.setInterval(70)
         self.media_timer.timeout.connect(self._check_media)
@@ -234,6 +235,7 @@ class ExplorationController(QObject):
                     self.panel.history.setCurrentRow(index)
                     break
         self.panel.show()
+        diagnostics.window(self.panel)
         self.panel.raise_()
         self.panel.activateWindow()
         self.panel.begin_reading()
@@ -825,6 +827,7 @@ class ExplorationController(QObject):
 
         self.next_outing = time.monotonic() + OUTING_INTERVAL
         self.outing = Outing(outing_id, agent, automatic, activity, website)
+        diagnostics.record("exploration.start", outing=outing_id, automatic=automatic)
         self.request_key = key
         if website:
             # Stay inside the diary's cross-instance reservation even with retries.
@@ -859,11 +862,12 @@ class ExplorationController(QObject):
         self.buffer.clear()
         self.request_error = ""
         self.reply = self.network.post(request, payload)
+        timeout = {"site_search": SITE_SEARCH_TIMEOUT_MS, "fetch": FETCH_TIMEOUT_MS,
+                   "transcribe": ASR_TIMEOUT_MS}.get(stage, REQUEST_TIMEOUT_MS)
+        diagnostics.watch_reply(self.reply, stage, outing=self.outing.id, timeout_ms=timeout)
         self.reply.setReadBufferSize(MAX_RESPONSE_BYTES + 1)
         self.reply.readyRead.connect(self._read)
         self.reply.finished.connect(self._finished)
-        timeout = {"site_search": SITE_SEARCH_TIMEOUT_MS, "fetch": FETCH_TIMEOUT_MS,
-                   "transcribe": ASR_TIMEOUT_MS}.get(stage, REQUEST_TIMEOUT_MS)
         self.deadline.start(timeout)
 
     def _read_key(self, agent):
@@ -880,7 +884,7 @@ class ExplorationController(QObject):
         return key
 
     def _read(self):
-        if self.reply is None:
+        if self.reply is None or not self.reply.isReadable():
             return
         self.buffer.extend(bytes(self.reply.readAll()))
         if len(self.buffer) > MAX_RESPONSE_BYTES:
@@ -889,17 +893,20 @@ class ExplorationController(QObject):
     def _abort_request(self, reason, *, timeout=False):
         if self.outing and self.outing.stage in {"search", "site_search", "fetch"} and timeout:
             self.outing.access_failed = True
-            self._cancel("网站搜索或读取服务超时。")
-        else:
-            self._cancel("" if self.outing and self.outing.stage == "transcribe" else reason)
+            reason = "网站搜索或读取服务超时。"
+        elif self.outing and self.outing.stage == "transcribe":
+            reason = ""
+        self._cancel(reason, cause="timeout" if timeout else "response_too_large")
 
     def stop_exploring(self):
         if self.outing:
             if self.outing.activity.wish_id:
                 self.diary.wishes.cancel(self.outing.id)
-            self._cancel("已停止本轮探索。")
+            self._cancel("已停止本轮探索。", cause="user_stop")
 
-    def _cancel(self, reason):
+    def _cancel(self, reason, *, cause="cancelled"):
+        if self.outing:
+            diagnostics.record("exploration.abort", outing=self.outing.id, stage=self.outing.stage, cause=cause)
         if self.visit is not None:
             visit, self.visit = self.visit, None
             visit.stop()
@@ -925,7 +932,9 @@ class ExplorationController(QObject):
         discovery = None
         learned = None
         if not problem:
-            self.buffer.extend(bytes(reply.readAll()))
+            # abort() also emits finished. A cancelled transcription still needs its fallback below.
+            if reply.isReadable():
+                self.buffer.extend(bytes(reply.readAll()))
             if len(self.buffer) > MAX_RESPONSE_BYTES:
                 problem = "这次返回的内容太长了。"
             elif status in {401, 403}:
@@ -934,7 +943,7 @@ class ExplorationController(QObject):
                 problem = f"「{agent.name}」暂时限流或额度用完了。"
             elif status is not None and not 200 <= status < 300:
                 problem = f"「{agent.name}」返回了 HTTP {status}。"
-            elif reply.error() != QNetworkReply.NoError or status is None:
+            elif reply.error() != QNetworkReply.NoError or status is None or not reply.isReadable():
                 problem = f"这次没连上「{agent.name}」。"
                 if outing.stage in {"search", "site_search", "fetch"}:
                     outing.access_failed = True
@@ -1035,6 +1044,9 @@ class ExplorationController(QObject):
                 self.status = " ".join(filter(None, (self.status, outing.browser_status, outing.video_status)))
         except sqlite3.Error:
             self.status = DIARY_ERROR
+        diagnostics.record("exploration.end", outing=outing.id, stage=outing.stage,
+                           discovered=bool(discovery), access_failed=outing.access_failed,
+                           diary_error=self.status == DIARY_ERROR)
         if not self.closing:
             if discovery and discovery.share_need:
                 self.next_practice_check = 0
@@ -1190,6 +1202,8 @@ class ExplorationController(QObject):
             return
         self.visit = None
         outing = self.outing
+        diagnostics.record("exploration.browser", outing=outing.id, cancelled=bool(result.get("cancelled")),
+                           played=bool(result.get("played")), restricted=result.get("issue") == "restricted")
         if result.get("cancelled"):
             self._finish_outing("已关闭浏览窗口。")
             return
@@ -1324,6 +1338,8 @@ class ExplorationController(QObject):
             video, pictures = VideoMaterial(status=status, access_failed=bool(status)), []
         self._stop_media()
         outing = self.outing
+        diagnostics.record("exploration.media", outing=outing.id, access_failed=video.access_failed,
+                           audio=len(video.audio), captions=len(video.captions), pictures=len(pictures))
         if video.access_failed and not outing.browser_frame:
             outing.access_failed = True
             self._finish_outing(video.status)
@@ -1713,7 +1729,7 @@ class ExplorationController(QObject):
             self.panel.finish_reading()
         self._cancel_invitation()
         if self.outing is not None:
-            self._cancel("桌宠已退出。")
+            self._cancel("桌宠已退出。", cause="shutdown")
             if self.reply is not None:
                 self._finished()
         if self.diary is not None:

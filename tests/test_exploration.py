@@ -725,6 +725,56 @@ class ExplorationIntegrationTests(unittest.TestCase):
         finally:
             controller.outing = None
 
+    def test_transcription_timeout_records_stage_and_preserves_subtitles_without_reading_closed_reply(self):
+        from PySide6.QtNetwork import QHostAddress, QTcpServer
+        from pet.diagnostics import diagnostics
+
+        # Hold the transcription connection open. All other stages have real local HTTP responses.
+        silent = QTcpServer()
+        self.assertTrue(silent.listen(QHostAddress.LocalHost))
+        self.addCleanup(silent.close)
+        diagnostics.start(self.path.parent / "logs")
+        self.addCleanup(diagnostics.stop)
+        controller = self.controller
+        secret = "private-test-key"
+        self.credentials.get.return_value = secret
+        self.assertEqual(controller.save_connection(deepseek_connection(), None, secret), "")
+        self.assertEqual(controller.save_settings(ExplorationSettings(transcribe_public_video=True)), "")
+        self.video_read.return_value = VideoMaterial(
+            captions=[TimedText("subtitle", 0, 2300, "海鸟的私密字幕")],
+            audio=[AudioSample(0, 1000, b"RIFFprivate")],
+        )
+        send = controller.network.post
+        paths = {DEEPSEEK_SEARCH_ENDPOINT: "/deepseek-search", DEEPSEEK_FETCH_ENDPOINT: "/deepseek-bilibili-page",
+                 DEEPSEEK_CHAT_ENDPOINT: "/deepseek-chat"}
+
+        def fixture(request, body):
+            endpoint = request.url().toString()
+            if endpoint == DEEPSEEK_ASR_ENDPOINT:
+                request.setUrl(QUrl(f"http://127.0.0.1:{silent.serverPort()}/private"))
+            else:
+                request.setUrl(QUrl(f"http://127.0.0.1:{self.server.server_port}{paths[endpoint]}"))
+            return send(request, body)
+
+        with patch.object(controller.network, "post", side_effect=fixture), \
+                patch("pet.explore.exploration_controller.ASR_TIMEOUT_MS", 80):
+            controller.start_exploring()
+            self.finish_round()
+        self.assertEqual(controller.diary.recent()[0]["evidence_kind"], "subtitle")
+        target = self.path.parent / "export.log"
+        diagnostics.export(target)
+        rows = [json.loads(line) for line in target.read_text("utf-8").splitlines()]
+        ends = [row for row in rows if row["event"] == "network.end"]
+        self.assertEqual([row["stage"] for row in ends], ["search", "fetch", "transcribe", "reaction"])
+        self.assertEqual(len({row["outing"] for row in ends}), 1)
+        self.assertEqual(ends[2]["error"], "OperationCanceledError")
+        self.assertFalse(ends[2]["readable"])
+        self.assertEqual(ends[-1]["http"], 200)
+        self.assertTrue(any(row.get("cause") == "timeout" for row in rows))
+        self.assertNotIn("qt.network_read_closed", str(rows))
+        for private in (secret, "海鸟的私密字幕", "RIFFprivate", "127.0.0.1", "bilibili.com", "Bearer"):
+            self.assertNotIn(private, str(rows))
+
     def test_music_topic_and_daughter_persona_reach_agent_with_legacy_fallback(self):
         self.controller.save_connection(self.connection("strict-agent", "web"), None, "")
         self.controller.music_topics = lambda _today: [("合唱", 1)]

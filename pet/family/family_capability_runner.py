@@ -8,6 +8,7 @@ from time import monotonic, time
 from PySide6.QtCore import QObject, QUrl
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
+from pet.diagnostics import diagnostics
 from pet.explore.exploration_agents import DEEPSEEK_ASR_ENDPOINT, build_audio_request, read_audio_transcript
 from pet.explore.exploration_methods import practice
 from pet.explore.exploration_video import VIDEO_TIMEOUT, collect_video, timestamp_text, video_page
@@ -122,6 +123,7 @@ class ChatCapabilityRunner(QObject):
         request.setRawHeader(b"Authorization", ("Bearer " + secret).encode("ascii"))
         request.setAttribute(QNetworkRequest.RedirectPolicyAttribute, QNetworkRequest.ManualRedirectPolicy)
         reply = self.network.post(request, body)
+        diagnostics.watch_reply(reply, "trial_audio", timeout_ms=24_000)
         trial.reply, trial.secret, trial.sample = reply, secret, sample
         trial.deadline = monotonic() + 24
         reply.setReadBufferSize(65_537)

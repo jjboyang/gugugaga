@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QDialog, QHBoxLayout, QPlainTextEdit, QScrollArea, QSizePolicy, QStackedWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
+from pet.diagnostics import diagnostics
 from pet.explore.exploration_agents import DEEPSEEK_ASR_ENDPOINT, build_audio_request, read_audio_transcript
 from pet.explore.exploration_panel import MemoryImage
 from pet.explore.exploration_ui import Toggle, add_card, button, card_list, character, label, surface, themed_layout
@@ -1267,6 +1268,7 @@ class FamilyShareController(QObject):
         request.setRawHeader(b"Authorization", ("Bearer " + secret).encode("ascii"))
         request.setAttribute(QNetworkRequest.RedirectPolicyAttribute, QNetworkRequest.ManualRedirectPolicy)
         reply = self.transcription_network.post(request, body)
+        diagnostics.watch_reply(reply, "shared_audio", timeout_ms=18_000)
         self.transcription_reply = reply
         limit = 64 * 1024
         reply.setReadBufferSize(limit + 1)

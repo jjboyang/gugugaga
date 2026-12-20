@@ -15,6 +15,7 @@ import time
 from PySide6.QtCore import QObject, QTimer, Qt
 from PySide6.QtWidgets import QComboBox, QDialog, QHBoxLayout
 
+from pet.diagnostics import diagnostics
 from pet.explore.exploration_ui import Toggle, add_card, card_list, label, themed_layout
 from pet.music.music_sources import PlayingTrack, mac_media_control_path, read_playback
 
@@ -264,6 +265,7 @@ class MusicMemory(QObject):
             self.panel = MusicHistoryPanel(self)
         self._refresh()
         self.panel.show()
+        diagnostics.window(self.panel)
         self.panel.raise_()
 
     def _refresh(self):
