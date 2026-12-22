@@ -122,13 +122,19 @@ def read_audio_transcript(raw, sample):
     return TimedText("audio_transcript", sample.start_ms, sample.end_ms, text) if text else None
 
 
-def build_request(connection, activity, *, website=None):
+def build_request(connection, activity, *, website=None, refresh=False):
     if connection.provider == "deepseek":
         topic = activity.topic
         domain = website.domain
         # Keep the actual question when trimming contextual keywords for site search.
         if activity.question:
             topic = activity.question + " " + topic.removesuffix(activity.question)
+        if refresh:
+            # Change the query without losing a pending question or the site restriction.
+            extra = activity.interest.strip()
+            if not extra or extra in topic:
+                extra = "视频" if domain in {BILIBILI_DOMAIN, "youtube.com"} else "介绍"
+            topic = f"{extra[:16]} {topic}"
         topic = re.sub(r"[^\w\s]", " ", topic)
         topic = re.sub(r"\bOR\b", " ", topic, flags=re.IGNORECASE)
         keywords = (" ".join(topic.split()) or "海边 小动物")[:max(1, 122 - len(domain))]

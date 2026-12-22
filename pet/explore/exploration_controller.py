@@ -25,7 +25,7 @@ from pet.explore.browser_visit import BrowserVisit, allowed_page, page_issue
 from pet.explore.exploration import (
     BILIBILI_DOMAIN, DAILY_LIMIT_REACHED, Activity, AgentConnection, ExplorationDiary,
     ExplorationQuotaWait, ExplorationWebsite, choose_activity, choose_website, exploration_source,
-    read_url, within_website,
+    project_source, read_url, website_domain, within_website,
 )
 from pet.explore.exploration_agents import (
     DEEPSEEK_ASR_ENDPOINT, DEEPSEEK_CHAT_ENDPOINT, DEEPSEEK_FETCH_ENDPOINT, build_audio_request,
@@ -58,7 +58,7 @@ REQUEST_TIMEOUT_MS = 40_000
 SITE_SEARCH_TIMEOUT_MS = 12_000
 FETCH_TIMEOUT_MS = 8_000
 ASR_TIMEOUT_MS = 24_000
-MAX_CANDIDATES = 3
+MAX_CANDIDATES = 3  # Per site, at most one site change within the original deadline.
 NO_EVIDENCE = "只找到了标题或简介，没读到可核实的内容。"
 MISSING = "原内容已删除或页面不存在。"
 RESTRICTED = "网站要求登录或验证，这次没有继续。"
@@ -80,7 +80,12 @@ class Outing:
     results: list = field(default_factory=list)
     remaining: list = field(default_factory=list)
     attempted: set[str] = field(default_factory=set)
+    site_misses: int = 0
     searched: bool = False
+    refreshed: bool = False
+    switched: bool = False
+    fetch_retried: bool = False
+    stop_cause: str = ""
     access_failed: bool = False
     retry_until: float = field(default_factory=lambda: time.monotonic() + 100)
     last_miss: str = ""
@@ -95,6 +100,14 @@ class Outing:
     use_browser: bool = False
     browser_status: str = ""
     browser_frame: PictureCandidate | None = None
+
+    @property
+    def domain(self):
+        # Never log a candidate URL, the search query or the service endpoint.
+        return website_domain(self.website.domain) if self.website else None
+
+    def log(self, event, **fields):
+        diagnostics.record(f"exploration.{event}", outing=self.id, domain=self.domain, **fields)
 
 
 @dataclass
@@ -827,7 +840,7 @@ class ExplorationController(QObject):
 
         self.next_outing = time.monotonic() + OUTING_INTERVAL
         self.outing = Outing(outing_id, agent, automatic, activity, website)
-        diagnostics.record("exploration.start", outing=outing_id, automatic=automatic)
+        self.outing.log("start", automatic=automatic)
         self.request_key = key
         if website:
             # Stay inside the diary's cross-instance reservation even with retries.
@@ -849,6 +862,7 @@ class ExplorationController(QObject):
 
     def _post(self, endpoint, body, *, stage, content_type="application/json"):
         self.outing.stage = stage
+        self.outing.stop_cause = ""
         if stage in {"search", "site_search"}:
             self.outing.searched = True
         request = QNetworkRequest(QUrl(endpoint))
@@ -864,7 +878,8 @@ class ExplorationController(QObject):
         self.reply = self.network.post(request, payload)
         timeout = {"site_search": SITE_SEARCH_TIMEOUT_MS, "fetch": FETCH_TIMEOUT_MS,
                    "transcribe": ASR_TIMEOUT_MS}.get(stage, REQUEST_TIMEOUT_MS)
-        diagnostics.watch_reply(self.reply, stage, outing=self.outing.id, timeout_ms=timeout)
+        diagnostics.watch_reply(self.reply, stage, outing=self.outing.id, timeout_ms=timeout,
+                                domain=self.outing.domain)
         self.reply.setReadBufferSize(MAX_RESPONSE_BYTES + 1)
         self.reply.readyRead.connect(self._read)
         self.reply.finished.connect(self._finished)
@@ -906,7 +921,8 @@ class ExplorationController(QObject):
 
     def _cancel(self, reason, *, cause="cancelled"):
         if self.outing:
-            diagnostics.record("exploration.abort", outing=self.outing.id, stage=self.outing.stage, cause=cause)
+            self.outing.stop_cause = cause
+            self.outing.log("abort", stage=self.outing.stage, cause=cause)
         if self.visit is not None:
             visit, self.visit = self.visit, None
             visit.stop()
@@ -936,6 +952,7 @@ class ExplorationController(QObject):
             if reply.isReadable():
                 self.buffer.extend(bytes(reply.readAll()))
             if len(self.buffer) > MAX_RESPONSE_BYTES:
+                outing.stop_cause = "response_too_large"
                 problem = "这次返回的内容太长了。"
             elif status in {401, 403}:
                 problem = f"「{agent.name}」拒绝了请求，请检查凭据和权限。"
@@ -947,6 +964,13 @@ class ExplorationController(QObject):
                 problem = f"这次没连上「{agent.name}」。"
                 if outing.stage in {"search", "site_search", "fetch"}:
                     outing.access_failed = True
+            if problem and not outing.stop_cause:
+                if status is not None and not 200 <= status < 300:
+                    outing.stop_cause = f"http_{status}"
+                elif reply.error() == QNetworkReply.TimeoutError:
+                    outing.stop_cause = "timeout"
+                else:
+                    outing.stop_cause = "network_error"
         reply.deleteLater()
 
         if (agent.provider == "http" and outing.stage == "agent" and status == 422 and not self.request_error):
@@ -990,6 +1014,7 @@ class ExplorationController(QObject):
             if outing.stage == "reaction" and outing.pictures and not problem:
                 self._post_website_reaction(with_pictures=False)
                 return
+            outing.stop_cause = "invalid_response"
             problem = str(error)
         except sqlite3.Error:
             problem = DIARY_ERROR
@@ -1002,7 +1027,7 @@ class ExplorationController(QObject):
             return
         self._finish_outing(problem, discovery, learned)
 
-    def _finish_outing(self, problem, discovery=None, learned=None):
+    def _finish_outing(self, problem, discovery=None, learned=None, *, cause=""):
         outing, self.outing = self.outing, None
         self.outing_deadline.stop()
         self.request_key = ""
@@ -1044,9 +1069,15 @@ class ExplorationController(QObject):
                 self.status = " ".join(filter(None, (self.status, outing.browser_status, outing.video_status)))
         except sqlite3.Error:
             self.status = DIARY_ERROR
-        diagnostics.record("exploration.end", outing=outing.id, stage=outing.stage,
-                           discovered=bool(discovery), access_failed=outing.access_failed,
-                           diary_error=self.status == DIARY_ERROR)
+        diary_error = self.status == DIARY_ERROR
+        result = cause or outing.stop_cause or ("access_failed" if outing.access_failed else "no_discovery")
+        if diary_error:
+            result = "diary_error"
+        elif discovery:
+            result = "discovered"
+        outing.log("end", stage=outing.stage, cause=result, discovered=bool(discovery),
+                   access_failed=outing.access_failed, diary_error=diary_error,
+                   remaining=len(outing.remaining), switched=outing.switched)
         if not self.closing:
             if discovery and discovery.share_need:
                 self.next_practice_check = 0
@@ -1104,65 +1135,153 @@ class ExplorationController(QObject):
             self.practice_job = None
             self.diary.methods.release(job.row["outing_id"], job.lease)
 
-    def _next_candidate(self, reason):
-        """Reuse the reservation and the original question. Never carry evidence across works."""
+    def _can_retry(self, reason):
+        outing = self.outing
+        if self.closing or not self.is_active():
+            self._finish_outing(reason, cause="inactive")
+        elif time.monotonic() >= outing.retry_until:
+            self._finish_outing(reason, cause="retry_deadline")
+        else:
+            return True
+        return False
+
+    def _switch_site(self, reason, cause):
+        old = self.outing
+        if not self._can_retry(reason):
+            return
+        if old.switched:
+            self._finish_outing(reason, cause="site_limit")
+            return
+        try:
+            now = time.time()
+            other = self.diary.alternate_website(old.website, now)
+            if other and old.access_failed:
+                self.diary.record_site_access(old.website.domain, False, now)
+        except (sqlite3.Error, ValueError):
+            self._finish_outing(DIARY_ERROR, cause="site_selection_failed")
+            return
+        if not other:
+            self._finish_outing(reason, cause="no_alternate_site")
+            return
+        old.log("retry", action="switch_site", cause=cause, remaining=0, next_domain=website_domain(other.domain))
+        # Preserve the outing reservation and question, but never carry media to the new source.
+        new = self.outing = Outing(old.id, old.agent, old.automatic, old.activity, other,
+                                   switched=True, attempted=old.attempted, retry_until=old.retry_until,
+                                   alternative_tried=old.alternative_tried, blocked_video=old.blocked_video)
+        self.status = f"我换到 {other.domain} 继续找。"
+        self._post(new.agent.endpoint, build_request(new.agent, new.activity, website=other), stage="search")
+        self._refresh()
+
+    def _next_candidate(self, reason, *, cause="no_evidence"):
+        """Retain only the question, quota and search progress between different works."""
         old = self.outing
         if old.page_url:
-            old.attempted.add(exploration_source(old.page_url))
-        if len(old.attempted) >= MAX_CANDIDATES or time.monotonic() >= old.retry_until:
-            self._finish_outing(reason)
+            old.attempted.add(project_source(exploration_source(old.page_url)))
+            old.site_misses += 1
+        old.log("miss", cause=cause, remaining=len(old.remaining), attempted=old.site_misses)
+        if not self._can_retry(reason):
             return
-        if not old.remaining and (old.searched or old.activity.retry_url):
-            self._finish_outing(reason)
+        if old.activity.retry_url and not old.searched:
+            # Reopening one specific video after installing a decoder is not a free search.
+            self._finish_outing(reason, cause="specific_video")
             return
+        if old.site_misses >= MAX_CANDIDATES:
+            self._switch_site(reason, "candidate_limit")
+            return
+        if not old.remaining and old.searched:
+            if old.refreshed or cause == "no_evidence":
+                self._switch_site(reason, "candidates_exhausted")
+                return
+            old.refreshed = True
         new = self.outing = Outing(old.id, old.agent, old.automatic, old.activity, old.website,
                                    remaining=old.remaining, attempted=old.attempted, searched=old.searched,
+                                   switched=old.switched, site_misses=old.site_misses, refreshed=old.refreshed,
                                    alternative_tried=old.alternative_tried, blocked_video=old.blocked_video,
                                    retry_until=old.retry_until, last_miss=reason)
-        self.status = f"{reason} 我换一条试试。"
-        self._refresh()
         if new.remaining:
+            self.status = "这条没读到，我换一条试试。"
             new.results = [new.remaining.pop(0)]
             new.page_url = new.results[0]["url"]
+            new.log("retry", action="next_candidate", cause=cause, remaining=len(new.remaining))
             self._fetch_page()
         else:
-            self._post(new.agent.endpoint, build_request(new.agent, new.activity, website=new.website), stage="search")
+            self.status = "这批没找到能读的内容，我再搜一次。"
+            new.access_failed = old.access_failed
+            new.log("retry", action="search_again", cause=cause, remaining=0)
+            body = build_request(new.agent, new.activity, website=new.website, refresh=new.refreshed)
+            self._post(new.agent.endpoint, body, stage="search")
+        self._refresh()
+
+    def _search_results(self, outing):
+        website = outing.website
+        rows = parse_website_search(self.buffer, website, allow_articles=bool(outing.activity.avoid_url))
+        seen = set(outing.attempted)
+        if outing.activity.avoid_url:
+            outing.alternative_tried = True
+            seen.add(project_source(exploration_source(outing.activity.avoid_url)))
+        candidates = []
+        for row in rows:
+            key = project_source(exploration_source(row["url"]))
+            if key not in seen:
+                seen.add(key)
+                candidates.append(row)
+        outing.results = candidates[:1]
+        outing.remaining = candidates[1:MAX_CANDIDATES - outing.site_misses]
+        outing.log("candidates", stage=outing.stage, count=len(candidates), remaining=len(outing.remaining),
+                   refreshed=outing.refreshed)
+        if (outing.last_miss or outing.switched) and not self._can_retry(outing.last_miss or "这轮先找到这里。"):
+            return
+        if outing.refreshed and not candidates:
+            self._switch_site(outing.last_miss, "no_new_candidates")
+            return
+        outing.page_url = outing.results[0]["url"] if outing.results else website.link_url
+        if outing.page_url and not outing.results and project_source(exploration_source(outing.page_url)) in seen:
+            outing.page_url = ""
+        if not outing.page_url and outing.stage == "site_search":
+            if website.domain == "youtube.com":
+                raise ValueError("这次没找到可读取的 YouTube 视频。")
+            homepage = f"https://{website.domain}/"
+            if project_source(homepage) not in seen:
+                outing.page_url = homepage
+        elif not outing.page_url and website.kind == "preset" and website.domain != BILIBILI_DOMAIN:
+            self._post(outing.agent.endpoint, {"query": f"site:{website.domain}", "count": 8}, stage="site_search")
+            self.status = f"刚才的话题没搜到，我在看看 {website.domain} 上的其他内容。"
+            self._refresh()
+            return
+        if not outing.page_url:
+            self._finish_outing(outing.last_miss or f"这次没在 {website.domain} 找到合适的公开内容。",
+                                cause="no_candidates")
+            return
+        outing.access_failed = False
+        self._fetch_page()
 
     def _continue_website(self, outing, problem, status=None):
         if outing.stage in {"search", "site_search"} and not problem:
-            website = outing.website
-            outing.results = parse_website_search(self.buffer, website, allow_articles=bool(outing.activity.avoid_url))
-            if outing.activity.avoid_url:
-                outing.alternative_tried = True
-                outing.results = [result for result in outing.results
-                                  if exploration_source(result["url"]) != outing.activity.avoid_url]
-            candidates = [row for row in outing.results if exploration_source(row["url"]) not in outing.attempted]
-            outing.results = candidates[:1]
-            outing.remaining = candidates[1:MAX_CANDIDATES - len(outing.attempted)]
-            outing.page_url = outing.results[0]["url"] if outing.results else website.link_url
-            if exploration_source(outing.page_url) in outing.attempted:
-                outing.page_url = ""
-            if outing.page_url and exploration_source(outing.page_url) == outing.activity.avoid_url:
-                outing.page_url = ""
-            if not outing.page_url and outing.stage == "site_search":
-                if website.domain == "youtube.com":
-                    raise ValueError("这次没找到可读取的 YouTube 视频。")
-                outing.page_url = f"https://{website.domain}/"
-            if not outing.page_url and website.kind == "preset" and website.domain != BILIBILI_DOMAIN:
-                self._post(outing.agent.endpoint, {"query": f"site:{website.domain}", "count": 8}, stage="site_search")
-                self.status = f"刚才的话题没搜到，我在看看 {website.domain} 上的其他内容。"
-                self._refresh()
-                return True
-            if not outing.page_url:
-                raise ValueError(outing.last_miss or f"这次没在 {website.domain} 找到合适的公开内容。")
-            self._fetch_page()
+            self._search_results(outing)
             return True
-        if outing.stage != "fetch" or self.request_error:
+        if outing.stage != "fetch":
             return False
-
+        # abort() emits finished as well. Only a read timeout is eligible for a repeat.
+        if outing.stop_cause == "response_too_large" or (self.request_error and outing.stop_cause != "timeout"):
+            return False
+        if outing.stop_cause == "timeout" or status in {408, 504}:
+            reason = "这次读取网页超时了。"
+            if not self._can_retry(reason):
+                return True
+            if not outing.fetch_retried:
+                outing.fetch_retried = True
+                outing.access_failed = False
+                outing.log("retry", action="same_page", cause="timeout", remaining=len(outing.remaining))
+                self.status = "刚才没读完，我再试一次。"
+                self._fetch_page()
+                self._refresh()
+            else:
+                outing.access_failed = True
+                self._next_candidate(reason, cause="timeout")
+            return True
         if problem:
             if status in {404, 410}:
-                self._next_candidate(f"网页读取服务返回 HTTP {status}，未取得原内容。")
+                self._next_candidate(f"网页读取服务返回 HTTP {status}，未取得原内容。", cause=f"http_{status}")
                 return True
             return False
         try:
@@ -1202,9 +1321,10 @@ class ExplorationController(QObject):
             return
         self.visit = None
         outing = self.outing
-        diagnostics.record("exploration.browser", outing=outing.id, cancelled=bool(result.get("cancelled")),
-                           played=bool(result.get("played")), restricted=result.get("issue") == "restricted")
+        outing.log("browser", cancelled=bool(result.get("cancelled")), played=bool(result.get("played")),
+                   restricted=result.get("issue") == "restricted")
         if result.get("cancelled"):
+            outing.stop_cause = "browser_closed"
             self._finish_outing("已关闭浏览窗口。")
             return
         domain = outing.website.domain
@@ -1215,9 +1335,9 @@ class ExplorationController(QObject):
                 outing.page_url = source[1]
             if result["issue"] == "restricted":
                 outing.access_failed = True
-                self._finish_outing(RESTRICTED)
+                self._finish_outing(RESTRICTED, cause="restricted")
             else:
-                self._next_candidate(MISSING)
+                self._next_candidate(MISSING, cause="missing")
             return
         title = " ".join(result.get("title", "").split())[:150]
         page = result.get("text", "")[:12000]
@@ -1258,18 +1378,18 @@ class ExplorationController(QObject):
     def _use_page(self, outing, title, page, image=""):
         issue = page_issue(title, page)
         if issue == "missing":
-            self._next_candidate(MISSING)
+            self._next_candidate(MISSING, cause="missing")
             return True
         if issue == "restricted":
             outing.access_failed = True
-            self._finish_outing(RESTRICTED)
+            self._finish_outing(RESTRICTED, cause="restricted")
             return True
         source = video_page(outing.page_url)
         excerpt = " ".join(page.split())[:1800]
         if not source and (not excerpt or excerpt in {title, outing.page_url}
                            or (outing.results and excerpt == outing.results[0]["title"])):
             outing.access_failed = not outing.remaining
-            self._next_candidate(f"{outing.website.domain} 没有返回可读正文。")
+            self._next_candidate(f"{outing.website.domain} 没有返回可读正文。", cause="empty_page")
             return True
         if not outing.results:
             outing.results = [{"url": outing.page_url, "title": title or outing.website.domain,
@@ -1338,8 +1458,8 @@ class ExplorationController(QObject):
             video, pictures = VideoMaterial(status=status, access_failed=bool(status)), []
         self._stop_media()
         outing = self.outing
-        diagnostics.record("exploration.media", outing=outing.id, access_failed=video.access_failed,
-                           audio=len(video.audio), captions=len(video.captions), pictures=len(pictures))
+        outing.log("media", access_failed=video.access_failed, audio=len(video.audio),
+                   captions=len(video.captions), pictures=len(pictures))
         if video.access_failed and not outing.browser_frame:
             outing.access_failed = True
             self._finish_outing(video.status)

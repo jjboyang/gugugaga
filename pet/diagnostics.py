@@ -116,10 +116,12 @@ class Diagnostics:
                     available=screen.availableGeometry().getRect() if screen else None,
                     scale=widget.devicePixelRatioF())
 
-    def watch_reply(self, reply, stage, *, outing=None, timeout_ms=None):
+    def watch_reply(self, reply, stage, *, outing=None, timeout_ms=None, domain=None):
         if self._handler is None:
             return
         fields = dict(request=next(self._requests), stage=stage, outing=outing)
+        if domain:
+            fields["domain"] = domain
         started = time.monotonic()
         self.record("network.start", **fields, timeout_ms=timeout_ms)
 

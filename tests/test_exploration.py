@@ -283,6 +283,10 @@ class AgentHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(int(self.headers["Content-Length"]))
         received = raw if self.path == "/deepseek-asr" else json.loads(raw)
         self.server.received.append((self.path, received, self.headers.get("Authorization")))
+        if self.path.startswith("/status/"):
+            self.send_response(int(self.path.rsplit("/", 1)[1]))
+            self.end_headers()
+            return
         if self.path == "/redirect":
             self.send_response(307)
             self.send_header("Location", "/video")
@@ -772,7 +776,8 @@ class ExplorationIntegrationTests(unittest.TestCase):
         self.assertEqual(ends[-1]["http"], 200)
         self.assertTrue(any(row.get("cause") == "timeout" for row in rows))
         self.assertNotIn("qt.network_read_closed", str(rows))
-        for private in (secret, "海鸟的私密字幕", "RIFFprivate", "127.0.0.1", "bilibili.com", "Bearer"):
+        self.assertEqual({r["domain"] for r in ends}, {BILIBILI_DOMAIN})
+        for private in (secret, "海鸟的私密字幕", "RIFFprivate", "127.0.0.1", "BV1TestFish", "https://", "Bearer"):
             self.assertNotIn(private, str(rows))
 
     def test_music_topic_and_daughter_persona_reach_agent_with_legacy_fallback(self):
@@ -1604,6 +1609,171 @@ class ExplorationIntegrationTests(unittest.TestCase):
         self.assertFalse(entry["has_picture"])
         self.assertNotIn(LINKED_SITE, c.diary.known_website_domains())
         self.assertEqual(c.diary.site_delays(time.time()), {})
+
+    def start_recovery(self, searches, fetches, *, automatic=False):
+        """Real QNetworkReply objects, including a silent HTTP server for the Qt timeout path."""
+        from PySide6.QtNetwork import QHostAddress, QTcpServer
+        from pet.diagnostics import diagnostics
+
+        silent = QTcpServer()
+        self.assertTrue(silent.listen(QHostAddress.LocalHost))
+        self.addCleanup(silent.close)
+        diagnostics.start(self.path.parent / "logs")
+        self.addCleanup(diagnostics.stop)
+        self.credentials.get.return_value = "private-recovery-key"
+        c = self.controller
+        self.assertEqual(c.save_connection(deepseek_connection(), None, "private-recovery-key"), "")
+        self.assertEqual(c.save_settings(ExplorationSettings(automatic, 1, False)), "")
+        self.video_read.return_value = VideoMaterial(captions=[TimedText("subtitle", 0, 2300, "水里的海鸟")])
+        self.urls, self.queries = [], []
+        send = c.network.post
+        searches, fetches = iter(searches), iter(fetches)
+
+        def local(request, body):
+            endpoint = request.url().toString()
+            if endpoint == DEEPSEEK_SEARCH_ENDPOINT:
+                self.queries.append(json.loads(body)["query"])
+                path = next(searches, "/status/500")
+            elif endpoint == DEEPSEEK_FETCH_ENDPOINT:
+                self.urls.append(json.loads(body)["url"])
+                path = next(fetches, "/status/500")
+            else:
+                path = "/deepseek-chat"
+            port = silent.serverPort() if path == "/silent" else self.server.server_port
+            request.setUrl(QUrl(f"http://127.0.0.1:{port}{path}"))
+            return send(request, body)
+
+        self.enterContext(patch.object(c.network, "post", side_effect=local))
+        self.enterContext(patch("pet.explore.exploration_controller.FETCH_TIMEOUT_MS", 250))
+        c.start_exploring(automatic=automatic)
+
+    def finish_recovery(self):
+        from pet.diagnostics import diagnostics
+
+        self.finish_round()
+        destination = self.path.parent / "recovery.log"
+        diagnostics.export(destination)
+        rows = [json.loads(line) for line in destination.read_text("utf-8").splitlines()]
+        self.assertEqual(self.controller.diary.calls_on(datetime.now().date().isoformat()), 1)
+        self.assertEqual(len({r["outing"] for r in rows if "outing" in r}), 1)
+        self.assertEqual(sum(r["event"] == "exploration.end" for r in rows), 1)
+        for term in ("private-recovery-key", "https://", "BV1TestFish", "水里的海鸟", "qt.network_read_closed"):
+            self.assertNotIn(term, str(rows))
+        return rows
+
+    def test_recovery_404_refresh_preserves_quota_and_only_records_new_video(self):
+        self.start_recovery(["/deepseek-search", "/second-video"], ["/status/404", "/deepseek-bilibili-page"],
+                            automatic=True)
+        rows = self.finish_recovery()
+        other = BILIBILI_URL.replace("TestFish", "OtherFish")
+        self.assertEqual(self.urls, [BILIBILI_URL, other])
+        self.assertEqual(len(set(self.queries)), 2)
+        self.assertTrue(all(q.endswith("site:bilibili.com") for q in self.queries))
+        self.assertEqual([r["url"] for r in self.controller.diary.recent()], [other])
+        self.assertEqual(self.controller.diary.site_delays(time.time()), {})
+        self.assertEqual([r["count"] for r in rows if r["event"] == "exploration.candidates"], [1, 1])
+        retry, = [r for r in rows if r["event"] == "exploration.retry"]
+        self.assertEqual((retry["action"], retry["cause"], retry["domain"]), ("search_again", "http_404", BILIBILI_DOMAIN))
+
+    def test_recovery_same_page_once_then_success(self):
+        self.start_recovery(["/deepseek-search"], ["/silent", "/deepseek-bilibili-page"])
+        rows = self.finish_recovery()
+        self.assertEqual(self.urls, [BILIBILI_URL] * 2)
+        self.assertEqual(len(self.queries), 1)
+        self.assertEqual([r["action"] for r in rows if r["event"] == "exploration.retry"], ["same_page"])
+        self.assertTrue(self.controller.diary.recent())
+        self.assertEqual(self.controller.diary.site_delays(time.time()), {})
+
+    def test_recovery_two_timeouts_then_next_candidate_without_new_search(self):
+        self.start_recovery(["/mixed-results"], ["/silent", "/silent", "/deepseek-bilibili-page"])
+        rows = self.finish_recovery()
+        self.assertEqual(len(self.queries), 1)
+        self.assertEqual(self.urls, [self.urls[0], self.urls[0], BILIBILI_URL])
+        self.assertNotEqual(self.urls[0], BILIBILI_URL)
+        self.assertEqual([r["action"] for r in rows if r["event"] == "exploration.retry"],
+                         ["same_page", "next_candidate"])
+        self.assertEqual(self.controller.diary.recent()[0]["url"], BILIBILI_URL)
+
+    def test_recovery_duplicate_results_switch_to_live_site_only(self):
+        diary = self.controller.diary
+        diary.add_website("removed.org")
+        diary.add_website("blocked.org")
+        diary.record_site_access("blocked.org", False, time.time())
+        diary.add_website("ysjf.com")
+        self.start_recovery(["/deepseek-search", "/deepseek-search", "/deepseek-site-search"],
+                            ["/status/410", "/deepseek-linked-page"])
+        self.controller.remove_website("removed.org")
+        rows = self.finish_recovery()
+        self.assertEqual(self.urls, [BILIBILI_URL, "https://movie.ysjf.com/"])
+        self.assertTrue(self.queries[-1].endswith("site:ysjf.com"))
+        self.assertEqual([r["domain"] for r in rows if r["event"] == "exploration.end"], ["ysjf.com"])
+        self.assertEqual([r["action"] for r in rows if r["event"] == "exploration.retry"],
+                         ["search_again", "switch_site"])
+        self.assertEqual(diary.recent()[0]["url"], self.urls[-1])
+        self.assertEqual(set(diary.site_delays(time.time())), {"blocked.org"})
+        self.assertGreater(next(s.last_visited for s in diary.websites() if s.domain == "ysjf.com"), 0)
+
+    def test_recovery_no_new_results_stops_and_does_not_reopen_deleted_url(self):
+        self.start_recovery(["/deepseek-search", "/deepseek-search"], ["/status/404"])
+        rows = self.finish_recovery()
+        self.assertEqual(self.urls, [BILIBILI_URL])
+        self.assertEqual(len(self.queries), 2)
+        self.assertFalse(self.controller.diary.recent())
+        self.assertEqual(rows[-1]["cause"], "no_alternate_site")
+        self.assertIn("404", self.controller.status)
+
+    def test_recovery_user_stop_while_waiting_does_not_retry(self):
+        self.start_recovery(["/deepseek-search"], ["/silent"])
+        for _ in range(100):
+            if self.urls:
+                break
+            QTest.qWait(10)
+        self.controller.stop_exploring()
+        rows = self.finish_recovery()
+        self.assertEqual(self.urls, [BILIBILI_URL])
+        self.assertFalse(any(r["event"] == "exploration.retry" for r in rows))
+        self.assertEqual(rows[-1]["cause"], "user_stop")
+
+    def test_recovery_rate_limit_does_not_retry_or_change_site(self):
+        self.controller.diary.add_website("ysjf.com")
+        self.start_recovery(["/mixed-results"], ["/status/429"])
+        rows = self.finish_recovery()
+        self.assertEqual((len(self.urls), len(self.queries)), (1, 1))
+        self.assertFalse(any(r["event"] == "exploration.retry" for r in rows))
+        self.assertEqual(rows[-1]["cause"], "http_429")
+        self.assertIn("限流", self.controller.status)
+
+    def test_recovery_switches_only_once_and_cools_down_the_timed_out_site_once(self):
+        diary = self.controller.diary
+        diary.add_website("ysjf.com")
+        diary.add_website("third.org")
+        self.start_recovery(["/deepseek-search"] * 2 + ["/deepseek-site-search"] * 2,
+                            ["/status/504", "/status/408", "/status/404"])
+        rows = self.finish_recovery()
+        self.assertEqual(self.urls, [BILIBILI_URL] * 2 + ["https://movie.ysjf.com/"])
+        self.assertEqual(len(self.queries), 4)
+        self.assertEqual(rows[-1]["cause"], "site_limit")
+        self.assertFalse(diary.recent())
+        self.assertEqual({name: value[0] for name, value in diary.site_delays(time.time()).items()},
+                         {BILIBILI_DOMAIN: 1})
+        self.assertEqual(next(s.last_visited for s in diary.websites() if s.domain == "third.org"), 0)
+
+    def test_recovery_404_prefers_remaining_results_before_a_fresh_search(self):
+        self.start_recovery(["/mixed-results"], ["/status/404", "/deepseek-bilibili-page"])
+        rows = self.finish_recovery()
+        self.assertEqual(len(self.queries), 1)
+        self.assertEqual(len(self.urls), 2)
+        self.assertEqual(self.urls[1], BILIBILI_URL)
+        retry, = [r for r in rows if r["event"] == "exploration.retry"]
+        self.assertEqual(retry["action"], "next_candidate")
+        self.assertEqual(self.controller.diary.recent()[0]["url"], BILIBILI_URL)
+
+    def test_recovery_original_time_budget_covers_retry(self):
+        self.start_recovery(["/mixed-results"], ["/status/404"])
+        self.controller.outing.retry_until = time.monotonic() - 1
+        rows = self.finish_recovery()
+        self.assertEqual((len(self.urls), len(self.queries)), (1, 1))
+        self.assertEqual(rows[-1]["cause"], "retry_deadline")
 
     def test_three_deleted_results_stop_without_reaction_or_site_penalty(self):
         c = self.controller

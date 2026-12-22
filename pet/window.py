@@ -905,7 +905,7 @@ class PetWindow(QWidget):
 
         export = QPushButton("导出诊断日志")
         export.setCursor(Qt.PointingHandCursor)
-        export.setToolTip("保存最近的运行记录，不含聊天正文、网址和密钥。仅保存在本机。")
+        export.setToolTip("仅保存在本机。包含探索网站域名，不含完整网址、聊天正文和密钥。")
         export.clicked.connect(self._export_diagnostics)
         layout.addWidget(export)
 

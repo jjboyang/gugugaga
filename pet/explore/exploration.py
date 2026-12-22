@@ -611,10 +611,8 @@ class ExplorationDiary:
         raise ExplorationQuotaWait(f"我还给下午留了 {held} 次，{hour}:00 后再去逛。", retry_at)
 
     def _insert_outing(self, agent, activity, now, day, website):
-        if website and not self.db.execute("""
-            UPDATE exploration_websites SET last_visited = ? WHERE domain = ? AND kind != 'removed'
-            """, (now, website.domain)).rowcount:
-            raise ValueError("这个网站已移除，选一个别的网站再去逛吧。")
+        if website:
+            self._mark_site_visited(website, now)
         outing_id = self.db.execute("""
             INSERT INTO outings (local_day, started, agent_name, topic, capability, interest, state)
             VALUES (?, ?, ?, ?, ?, ?, 'pending')
@@ -627,6 +625,25 @@ class ExplorationDiary:
         if activity.goal_id is not None:
             self.growth.reserve(activity.goal_id, outing_id)
         return outing_id
+
+    def _mark_site_visited(self, website, now):
+        if not self.db.execute("""
+            UPDATE exploration_websites SET last_visited = ? WHERE domain = ? AND kind != 'removed'
+            """, (now, website.domain)).rowcount:
+            raise ValueError("这个网站已移除，选一个别的网站再去逛吧。")
+
+    def alternate_website(self, current, now):
+        """Use the live site list and cooldowns without reserving another outing."""
+        with self.db:
+            sites = self.websites()
+            delayed = self.site_delays(now)
+            if not any(site.domain == current.domain for site in sites):
+                return None
+            other = choose_website([site for site in sites if site.domain != current.domain
+                                    and site.domain not in delayed], now)
+            if other:
+                self._mark_site_visited(other, now)
+            return other
 
     def pending_question(self):
         return self.db.execute("""
