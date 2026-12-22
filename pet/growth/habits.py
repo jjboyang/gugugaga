@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import time
 
+from pet.growth.aspirations import PLANS, focus
+
 
 @dataclass
 class Habits:
@@ -72,4 +74,31 @@ def habits(wishes, now=None):
         out.quiet += int(60 * n)
         out.add("share", -n, "你几次让我晚点再来，我会多等一会儿。",
                 "对方忙的时候说短一点，先不追问。")
+    # Track a wish independently of skill mastery. One adjustment per activity,
+    # with no raw wish, memory excerpt, title or feedback text in the chat context.
+    latest = {}
+    for row in wishes.db.execute("""SELECT w.id,w.kind,w.name,p.stamp,p.feedback AS response
+            FROM wish_moments p JOIN wishes w ON w.id=p.wish
+            WHERE w.state IN ('growing','adjusted') AND NOT w.paused AND p.stamp>? AND p.stamp<=?
+            ORDER BY p.stamp DESC""", (since, now)):
+        observe(row["id"], row["stamp"])
+        latest.setdefault(row["id"], row)
+    applied = set()
+    for row in latest.values():
+        track = focus(row["kind"], row["name"])
+        _, _, activity, hint = PLANS[track]
+        if activity in applied:
+            continue
+        if row["response"] == "change":
+            if activity == "company":
+                out.quiet += 120
+            out.add(activity, -2, "你想让我换个做法，我先慢一点。", "尊重对方的节奏，不反复追问。")
+        elif n := value(row["id"]):
+            reason = {"music": "我想多挑几首歌，听听自己到底喜欢什么。",
+                      "company": "我想多留一点时间，安静地陪陪你。",
+                      "explore": "这几天有了新线索，我想再多看几个例子。"}[activity]
+            out.add(activity, min(4, n / 2) + (row["response"] == "like"), reason, hint)
+        else:
+            continue
+        applied.add(activity)
     return out

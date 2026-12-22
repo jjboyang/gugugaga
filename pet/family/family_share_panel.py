@@ -1084,6 +1084,8 @@ class FamilyShareController(QObject):
                     if reading.jpeg or reading.evidence:
                         fallback = f"我听了 {start} 到 {end} 这一段。{reading.audio_summary}"
                 if not secret:
+                    if self.wishes and not fallback and not effect and not explicit and row["kind"] == "text":
+                        fallback = self.wishes.personal.comfort(latest)
                     if requested and self.voice.available and not fallback:
                         fallback = "这个问题我还得想想，先在聊天上方连上回复模型吧。"
                     if fallback:

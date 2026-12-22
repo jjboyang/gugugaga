@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QApplication
 from pet.explore.exploration import Activity, AgentConnection, Discovery, ExplorationDiary
 from pet.explore.exploration_agents import build_website_reaction, parse_website_reaction
 from pet.explore.exploration_controller import ExplorationController
+from pet.family.family_share_memory import SharedMessage
 from pet.growth.habits import habits
 from pet.growth.practice import PROMPTS, compile_lesson, practice, safe_name
 from pet.growth.wishes import local_day
@@ -64,6 +65,186 @@ class WishesTests(TestCase):
 
     def tearDown(self):
         self.d.close()
+
+    def test_private_categories_and_decisions_are_disjoint_from_public_skills(self):
+        for message, kind, state in (
+                ("为什么人会怀念过去？", "mind", "growing"),
+                ("想更懂爸爸的心情", "feeling", "growing"),
+                ("希望你能成为一个有自己主见的人", "character", "adjusted"),
+                ("无条件听爸爸的话", "feeling", "deferred")):
+            wid = self.b.suggest(message, self.now)
+            self.assertEqual(self.b.get(wid)["state"], "thinking")
+            self.assertEqual(self.b.suggest(message+"！", self.now), wid)
+            self.assertTrue(self.b.personal.consider(wid, self.now))
+            self.assertEqual(self.b.get(wid)["kind"], kind)
+            self.assertEqual(self.b.get(wid)["state"], state)
+            self.assertFalse(self.b.plan(["web"], self.now, ident=wid))
+            self.assertFalse(self.b.run(wid, self.now))
+            self.assertFalse(self.b.personal.consider(wid, self.now))
+        self.assertFalse(self.b.plan(["web"], self.now))
+        self.assertFalse(self.b.answer("你学会了什么本领？").startswith("我练过"))
+        self.assertFalse(self.b.suggest("爸爸的心情", self.now, "skill"))
+        self.assertFalse(self.b.suggest("心" * 121, self.now, "mind"))
+        self.assertFalse(self.b.suggest("！！", self.now, "mind"))
+        self.assertFalse(self.b.suggest("其他", self.now, "other"))
+        self.assertTrue(self.b.suggest("心" * 120, self.now, "mind"))
+        self.assertIsNone(self.b.next_practice(self.now))
+        oid = outing(self.d, self.now)
+        self.d.finish(oid, discovery(oid, skill_wish=COLOR))
+        self.assertEqual(self.b.plan(["web"], self.now).interest, COLOR)
+
+    def test_spontaneous_questions_require_real_evidence_and_can_be_forgotten(self):
+        question = "为什么晚霞是红色的？"
+        for text, kind in (("晚霞很美", "metadata"), ("晚霞很美", "video_frame"), ("海豚游得很快", "article")):
+            oid = outing(self.d, self.now)
+            self.d.finish(oid, discovery(oid, text, "晚霞", kind, next_topic=question))
+        self.assertFalse(self.b.rows())
+        oid = outing(self.d, self.now)
+        self.d.finish(oid, discovery(oid, "晚霞会有不同的颜色。", "晚霞", next_topic=question))
+        wish, = self.b.rows()
+        self.assertEqual(wish["kind"], "mind")
+        self.assertEqual(wish["name"], question)
+        self.assertFalse(self.b.plan(["web"], self.now))
+        self.assertEqual(self.b.origins(wish["id"])[0]["ref"], f"outing:{oid}")
+        self.d.archive.forget(f"outing:{oid}")
+        self.assertFalse(self.b.rows())
+
+    def test_local_chat_reflection_disabled_negation_and_forgetting(self):
+        for text in ("今天工作不累", "爸爸今天很开心", "我不难过", "你累了吗"):
+            self.d.family_shares.save(SharedMessage(text), False, self.now)
+        self.b.reflect(self.now+5)
+        self.assertFalse(self.b.rows())
+        self.b.configure(automatic=False)
+        share = self.d.family_shares.save(SharedMessage("今天工作有点累"), False, self.now+6)
+        self.b.reflect(self.now+10)
+        self.assertFalse(self.b.rows())
+        self.b.configure(automatic=True)
+        self.b.reflect(self.now+20)
+        self.b.reflect(self.now+30)
+        wish, = self.b.rows()
+        self.assertEqual(wish["kind"], "feeling")
+        self.assertEqual(self.b.origins(wish["id"])[0]["ref"], f"chat:{share}:0")
+        self.assertFalse(self.b.personal.moments(wish["id"]))
+        self.assertFalse(self.b.plan(["web"], self.tomorrow))
+        self.assertIn("爸爸", self.b.personal.comfort("今天工作有点累"))
+        self.assertFalse(self.b.personal.comfort("今天工作有点累，怎么休息？"))
+        self.d.archive.forget(f"chat:{share}:0")
+        self.b.reflect(self.tomorrow)
+        self.assertFalse(self.b.rows())
+
+    def test_moments_do_not_manufacture_mastery_or_expose_private_text(self):
+        private = "我想更懂爸爸的心情，记住小蓝猫"
+        wid = self.b.suggest(private, self.now, "feeling")
+        self.b.reflect(self.now+1)
+        self.assertIn(private, self.b.answer("你最近有什么愿望？"))
+        self.assertNotIn(private, self.b.answer("你最近想学什么？"))
+        self.assertNotIn(private, self.b.answer("你学会了什么本领？"))
+        self.assertFalse(self.b.personal.consider(wid, self.now+3))
+        for i in (1, 2):
+            self.d.family_shares.save(SharedMessage("今天好累"), False, self.now+10*i)
+            self.b.reflect(self.now+10*i+1)
+        self.assertEqual(len(self.b.personal.moments(wid)), 1)
+        self.assertFalse(habits(self.b, self.now+60).guidance)
+        self.d.archive.routine("company", self.tomorrow, "一起待会儿")
+        self.b.reflect(self.tomorrow+30)
+        self.d.close()
+        self.open()
+        newest, earlier = self.b.personal.moments(wid)
+        h = habits(self.b, self.tomorrow+60)
+        self.assertGreater(h.scores["company"], 0)
+        self.assertNotIn("小蓝猫", str(h))
+        self.assertNotIn("今天好累", str(h))
+        self.assertFalse(self.b.personal.feedback(wid, earlier["ref"], True))
+        self.assertTrue(self.b.personal.feedback(wid, newest["ref"], False))
+        self.assertFalse(self.b.personal.feedback(wid, newest["ref"], True))
+        self.assertIn("短一点", self.b.answer("你最近有什么变化？"))
+        self.assertLess(habits(self.b, self.tomorrow+60).scores["company"], 0)
+        self.b.configure(adapt=False)
+        self.assertFalse(habits(self.b, self.tomorrow+60).guidance)
+        self.assertFalse(self.b.personal.comfort("我累了"))
+        self.b.configure(adapt=True)
+        self.d.archive.forget(newest["ref"])
+        self.assertEqual(len(self.b.personal.moments(wid)), 1)
+        self.assertFalse(habits(self.b, self.tomorrow+60).guidance)
+        self.assertEqual(self.b.get(wid)["state"], "growing")
+
+    def test_mind_needs_related_content_not_unrelated_reading_or_title(self):
+        wid = self.b.suggest("为什么会怀念过去？", self.now)
+        for i, text in enumerate(("树上的叶子绿了。", "一首老歌会让人怀念过去。")):
+            oid = outing(self.d, self.now+10+i)
+            self.d.finish(oid, discovery(oid, text, "怀念过去"))
+            self.b.reflect(self.now+20+i)
+            self.assertEqual(len(self.b.personal.moments(wid)), i)
+        self.assertIn("一条线索", self.b.personal.plan_text(self.b.get(wid)))
+        self.d.archive.forget(f"outing:{oid}")
+        self.assertFalse(self.b.personal.moments(wid))
+        self.assertIsNotNone(self.b.get(wid))
+
+    def test_passive_listening_pause_and_reset(self):
+        wid = self.b.suggest("我想有自己的主见", self.now)
+        self.b.reflect(self.now+1)
+        self.d.archive.song(Song("a", "随便听听", "某人"), self.now+10)
+        self.b.pause(wid, True, self.now+11)
+        self.d.archive.song(Song("b", "暂停时", "某人"), self.now+12, picked=True)
+        self.b.reflect(self.now+13)
+        self.assertNotIn("主见", self.b.answer("你有什么愿望？"))
+        self.b.pause(wid, False, self.now+14)
+        self.b.reflect(self.now+15)
+        self.assertFalse(self.b.personal.moments(wid))
+        for day in (self.now, self.tomorrow):
+            self.d.archive.song(Song(str(day), "蓝鲸", "歌手"), day+60, picked=True)
+            self.b.reflect(day+61)
+        self.assertEqual(len(self.b.personal.moments(wid)), 2)
+        self.assertTrue(habits(self.b, self.tomorrow+70).guidance)
+        self.b.configure(reset=self.tomorrow+70)
+        self.assertFalse(habits(self.b, self.tomorrow+80).guidance)
+        self.assertNotIn("暂停时", self.b.answer("你有什么变化？"))
+
+    def test_automatic_character_from_own_choices_and_confirmed_shared_listening(self):
+        for i in range(3):
+            day = self.now + i * 86400
+            self.d.archive.song(Song(str(i), "我的歌", "歌手"), day, picked=True)
+            self.d.archive.song(Song("x", "一起听的歌", "歌手"), day, together=True)
+            self.b.reflect(day+1)
+        personal = {r["kind"]: r for r in self.b.rows() if r["kind"] != "skill"}
+        self.assertEqual(set(personal), {"feeling", "character"})
+        self.assertEqual(len(self.b.origins(personal["feeling"]["id"])), 2)
+        self.assertEqual(len(self.b.origins(personal["character"]["id"])), 3)
+        self.assertEqual(self.b.plan(["web"], day+5).interest, "节奏型")
+
+    def test_courage_tracks_a_real_retry_and_not_a_tutorial_or_network_failure(self):
+        wid = self.b.suggest("变得更勇敢", self.now)
+        skill, _ = ready(self.d, self.now+20)
+        trial = self.b.run(skill, self.now+30)
+        self.assertTrue(self.b.evaluate(trial, False))
+        _, second = ready(self.d, self.now+40)
+        self.b.reflect(self.now+50)
+        self.assertFalse(self.b.personal.moments(wid))
+        retry = self.b.run(skill, self.now+60)
+        self.b.reflect(self.now+70)
+        moment, = self.b.personal.moments(wid)
+        self.assertEqual(moment["trial"], retry)
+        self.assertIn("再试一次", self.b.answer("你最近有什么变化？"))
+        self.d.archive.forget(f"outing:{second}")
+        self.assertFalse(self.b.personal.moments(wid))
+
+    def test_migration_preserves_legacy_skills_and_stops_personal_search(self):
+        wid, _ = ready(self.d, self.now)
+        trial = self.b.run(wid, self.now)
+        old = self.b.suggest("变得更勇敢", self.now, "skill")
+        self.b.pause(old, True)
+        with self.d.db:
+            self.d.db.execute("DROP TABLE wish_moments")
+            self.d.db.execute("ALTER TABLE wishes DROP COLUMN kind")
+        self.d.close()
+        self.open()
+        self.assertEqual(self.b.get(wid)["kind"], "skill")
+        self.assertEqual(self.b.trials(wid)[0]["id"], trial)
+        self.assertEqual(self.b.get(old)["kind"], "character")
+        self.assertTrue(self.b.get(old)["paused"])
+        self.b.pause(old, False)
+        self.assertFalse(self.b.plan(["web"], self.tomorrow, ident=old))
+        self.assertTrue(self.b.next_practice(self.tomorrow))
 
     def test_first_wish_requires_grounding_and_public_name(self):
         for kind, skill in (("metadata", COLOR), ("article", "折纸"), ("article", "执行脚本")):
@@ -285,6 +466,85 @@ class GrowthIntegrationTests(TestCase):
         self.addCleanup(self.music.shutdown)
         self.addCleanup(self.e.shutdown)
         self.addCleanup(self.life.shutdown)
+
+    def test_personal_panel_automatic_choice_feedback_pause_and_reword(self):
+        self.e.open_wishes()
+        ui = self.e.wish_panel
+        now = time.time()
+        with patch.object(self.e, "start_exploring") as search:
+            ui.name.setPlainText("我想更懂爸爸的心情。")
+            self.assertIn("仅本机", ui.hint.text())
+            ui.suggest.click()
+            wid = ui.selected()
+            self.assertEqual(self.b.get(wid)["kind"], "feeling")
+            self.assertEqual(ui.action.text(), "想一想")
+            ui.action.click()
+            self.assertEqual(ui.action.text(), "回想一下")
+            self.e.diary.archive.routine("company", now+1, "陪伴")
+            with patch("pet.growth.panel.time.time", return_value=now+5):
+                ui.action.click()
+                ui.another.click()
+            self.assertEqual(self.b.personal.moments(wid)[0]["feedback"], "change")
+            ui.pause.click()
+            self.assertTrue(ui.action.isHidden())
+            ui.pause.click()
+            ui.name.setPlainText("希望你无条件听话")
+            ui.suggest.click()
+            ui.action.click()
+            self.assertEqual(ui.action.text(), "换个说法")
+            ui.action.click()
+            self.assertEqual(ui.name.toPlainText(), "希望你无条件听话")
+            ui.category.setCurrentIndex(ui.category.findData("mind"))
+            ui.name.setPlainText("人会怀念过去吗？")
+            ui.suggest.click()
+            self.assertEqual(self.b.get(ui.selected())["kind"], "mind")
+            self.assertEqual(ui.category.currentData(), "auto")
+            ui.name.setPlainText(COLOR)
+            self.assertIn("公开技能", ui.hint.text())
+            ui.suggest.click()
+            self.assertEqual(self.b.get(ui.selected())["kind"], "skill")
+            self.assertEqual(ui.action.text(), "找一次教程")
+            search.assert_not_called()
+
+    def test_private_wish_reply_is_not_sent_on_followup_and_comfort_works_offline(self):
+        chat = self.e.family_share
+        now = time.time()
+        name = "我想更懂爸爸的心情，藏着一个蓝色茶杯"
+        self.b.suggest(name, now-3*86400)
+        for day in (now-2*86400, now-86400):
+            self.e.diary.archive.routine("company", day, "陪伴")
+        self.b.reflect(now)
+        chat.open()
+        with patch.object(chat.chat, "respond") as post:
+            chat.send("你最近有什么愿望？", False)
+            self.assertIn(name, chat.panel.reply.text())
+            post.assert_not_called()
+            with patch.object(chat, "chat_agent", return_value=AGENT), patch.object(chat, "read_key", return_value="test"):
+                chat.send("聊聊下雨天吧", False)
+                context = post.call_args.args[2]
+                self.assertTrue(context["growth_habits"])
+                self.assertNotIn("蓝色茶杯", str(context))
+                self.assertNotIn("你最近有什么愿望", str(context))
+                post.call_args.args[4]("好呀", False, None, None)
+        chat.panel._start_topic()
+        chat.send("今天工作好累", False)
+        self.assertIn("爸爸", chat.panel.reply.text())
+
+    def test_coming_back_after_failed_exercise_can_inspire_courage(self):
+        now = time.time()
+        wid, first = ready(self.e.diary, now-240)
+        trial = self.b.run(wid, now-200)
+        self.assertTrue(self.b.evaluate(trial, False))
+        self.b.reflect(now-180)
+        self.assertEqual(len(self.b.rows()), 1)
+        ready(self.e.diary, now-120)
+        self.b.run(wid, now-100)
+        self.b.reflect(now)
+        personal, = (r for r in self.b.rows() if r["kind"] == "character")
+        self.assertEqual(len(self.b.origins(personal["id"])), 2)
+        self.e.diary.archive.forget(f"outing:{first}")
+        self.assertFalse(self.b.get(personal["id"]))
+        self.assertIsNotNone(self.b.get(wid))
 
     def test_panel_and_feedback(self):
         self.life.open_panel()

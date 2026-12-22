@@ -6,10 +6,11 @@ import json
 import re
 import time
 
+from pet.growth import aspirations
 from pet.growth.practice import (CREATIVE, PROMPTS, TEXT_OPS, compile_lesson, method, practice, related,
                                  safe_name, text_work, topic_key)
 
-STATES = {"seeking": "找方法", "ready": "准备练习", "review": "等你点评", "revisit": "换题再练",
+STATES = {**aspirations.STATES, "seeking": "找方法", "ready": "准备练习", "review": "等你点评", "revisit": "换题再练",
           "blocked": "需要帮助", "mastered": "已验证", "paused": "先放下"}
 DAILY_SEARCHES = 2
 DAILY_PRACTICES = 3
@@ -24,7 +25,7 @@ CREATE TABLE IF NOT EXISTS wishes (
     id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
     reason TEXT NOT NULL, created REAL NOT NULL, state TEXT NOT NULL, paused INTEGER DEFAULT 0,
     detail TEXT DEFAULT '', misses INTEGER DEFAULT 0, lesson INTEGER, due REAL DEFAULT 0,
-    revision INTEGER DEFAULT 0, prompted INTEGER DEFAULT 0
+    revision INTEGER DEFAULT 0, prompted INTEGER DEFAULT 0, kind TEXT NOT NULL DEFAULT 'skill'
 );
 CREATE TABLE IF NOT EXISTS wish_origins (
     wish INTEGER, ref TEXT, PRIMARY KEY(wish,ref)
@@ -72,6 +73,24 @@ class Wishes:
     def __init__(self, db, archive):
         self.db, self.archive = db, archive
         db.executescript(SCHEMA)
+        with self.db:
+            if "kind" not in {r["name"] for r in db.execute("PRAGMA table_info(wishes)")}:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("ALTER TABLE wishes ADD COLUMN kind TEXT NOT NULL DEFAULT 'skill'")
+                # Earlier versions treated even personal goals as tutorial searches.
+                # Keep every existing lesson, trial, pause and public skill intact.
+                for row in db.execute("""SELECT * FROM wishes WHERE lesson IS NULL
+                        AND state IN ('seeking','blocked') AND NOT EXISTS
+                        (SELECT 1 FROM wish_lessons l WHERE l.wish=wishes.id)""").fetchall():
+                    kind = aspirations.personal_kind(row["name"])
+                    if not kind:
+                        continue
+                    db.execute("""UPDATE wishes SET kind=?,topic=?,state='thinking',due=created,
+                            detail='让我想一想，我想怎么试呢？',revision=revision+1 WHERE id=?""",
+                               (kind, aspirations.private_topic(kind, row["name"]), row["id"]))
+                    db.execute("""UPDATE wish_searches SET status='cancelled' WHERE wish=?
+                                AND status='pending'""", (row["id"],))
+        self.personal = aspirations.Aspirations(self)
         archive.on_forget = self.forget
 
     def options(self):
@@ -120,7 +139,7 @@ class Wishes:
         if old:
             return None if refs else old[0]
         if refs:
-            active = self.db.execute("""SELECT COUNT(*) FROM wishes WHERE NOT paused
+            active = self.db.execute("""SELECT COUNT(*) FROM wishes WHERE kind='skill' AND NOT paused
                 AND state NOT IN ('blocked','mastered')""").fetchone()[0]
             if active >= MAX_ACTIVE or not self.automatic:
                 return None
@@ -131,18 +150,31 @@ class Wishes:
         self.db.executemany("INSERT INTO wish_origins VALUES(?,?)", ((ident, ref) for ref in refs))
         return ident
 
-    def suggest(self, name, now):
-        """User-entered public skill name. This action alone never starts a network request."""
+    def suggest(self, name, now, kind=None):
+        """The UI passes a resolved category. Preserve the original short skill API for callers."""
+        if not isinstance(name, str):
+            return
+        if kind is None:
+            kind = aspirations.personal_kind(name) or "skill"
         with self.db:
-            return self._add(name, "你给我的新点子，我想动手试试看。", now, ())
+            if kind == "skill":
+                return self._add(name, "你给我的新点子，我想动手试试看。", now, ())
+            return self.personal.add(name, kind, now)
 
     def notice(self, outing, discovery, stamp):
         ref = f"outing:{outing}"
         if not self.automatic or not self.archive.get(ref):
             return
         name = desired_skill(discovery)
+        if name and (kind := aspirations.personal_kind(name)):
+            return self.personal.add(name, kind, stamp, refs=(ref,), reason="我读到了一种也想试试的做法。")
         if name:
             return self._add(name, "逛到这里的时候，我发现自己也想学着做一次。", stamp, (ref,))
+        question = discovery.next_topic.strip()
+        if (discovery.evidence_kind != "video_frame" and aspirations.QUESTION.search(question)
+                and aspirations.relevant(question, discovery.observation)):
+            return self.personal.add(question, "mind", stamp, refs=(ref,),
+                                     reason="读到这里时，我又冒出了一个问题。")
         if not discovery.liked_detail or not discovery.subject:
             return
         return self._repeat_interest(outing, discovery.subject, stamp)
@@ -170,6 +202,7 @@ class Wishes:
         if not self.automatic:
             return
         with self.db:
+            personal_id = self.personal.reflect(now)
             rows = self.db.execute("""SELECT ref,source,stamp FROM memories WHERE kind='music'
                     AND evidence='picked' AND stamp BETWEEN ? AND ? ORDER BY stamp DESC LIMIT 64""",
                                    (now-45*86400, now)).fetchall()
@@ -186,9 +219,13 @@ class Wishes:
                 if ident := self._repeat_interest(item["outing_id"], item["subject"], now):
                     return ident
 
-    def pause(self, ident, paused):
+            return personal_id
+
+    def pause(self, ident, paused, now=None):
         with self.db:
-            self.db.execute("UPDATE wishes SET paused=?, revision=revision+1 WHERE id=?", (paused, ident))
+            self.db.execute("""UPDATE wishes SET paused=?, revision=revision+1,
+                    due=CASE WHEN kind!='skill' AND paused AND NOT ? THEN ? ELSE due END WHERE id=?""",
+                            (paused, paused, time.time() if now is None else now, ident))
             self.db.execute("""UPDATE wish_searches SET status='cancelled', note='愿望已暂停'
                             WHERE wish=? AND status='pending'""", (ident,))
 
@@ -202,7 +239,7 @@ class Wishes:
         return bool(lesson and lesson["steps"] == json.dumps(("written",)))
 
     def can_search(self, row, now=None):
-        if not row or row["paused"]:
+        if not row or row["kind"] != "skill" or row["paused"]:
             return False
         if row["state"] == "revisit":
             return (time.time() if now is None else now) >= row["due"] and self.written(row)
@@ -227,8 +264,8 @@ class Wishes:
             # Leave room for exploration unrelated to the current project.
             if self.db.execute("SELECT 1 FROM wish_searches WHERE outing=(SELECT MAX(id) FROM outings)").fetchone():
                 return None
-            candidates = self.db.execute("""SELECT * FROM wishes WHERE NOT paused AND state IN ('seeking','revisit')
-                        AND due<=? ORDER BY due,id""", (now,))
+            candidates = self.db.execute("""SELECT * FROM wishes WHERE kind='skill' AND NOT paused
+                        AND state IN ('seeking','revisit') AND due<=? ORDER BY due,id""", (now,))
             row = next((item for item in candidates if self.can_search(item, now)), None)
             if not row:
                 return None
@@ -321,7 +358,8 @@ class Wishes:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             wish = self.get(ident)
-            if not wish or wish["paused"] or wish["state"] not in ("ready", "revisit", "mastered"):
+            if (not wish or wish["kind"] != "skill" or wish["paused"]
+                    or wish["state"] not in ("ready", "revisit", "mastered")):
                 return
             if automatic and (not self.automatic or wish["state"] == "mastered" or wish["due"] > now or
                     self.db.execute("SELECT COUNT(*) FROM wish_practice WHERE automatic AND day=?",
@@ -388,6 +426,8 @@ class Wishes:
                 return trial
 
     def _drop_trials(self, condition, ident):
+        self.db.execute(f"""DELETE FROM wish_moments WHERE trial IN (
+                SELECT id FROM wish_practice WHERE {condition}=?)""", (ident,))
         # A withdrawn source must not replenish the daily practice limit.
         self.db.execute(f"""UPDATE wish_practice SET wish=NULL,lesson=NULL,stamp=NULL,exercise='',output='',
                 check_note='',verdict='removed',picture=NULL,feedback='' WHERE {condition}=? AND automatic""", (ident,))
@@ -395,12 +435,13 @@ class Wishes:
 
     def forget(self, ref):
         """Called in the same transaction as memory removal. Do not resurrect a withdrawn source."""
+        self.db.execute("DELETE FROM wish_moments WHERE ref=?", (ref,))
         old = [r[0] for r in self.db.execute("SELECT wish FROM wish_origins WHERE ref=?", (ref,))]
         for ident in old:
             self.db.execute("UPDATE wish_searches SET wish=NULL,prompt='',status='removed',note='' WHERE wish=?",
                             (ident,))
             self._drop_trials("wish", ident)
-            for table in ("wish_origins", "wish_lessons"):
+            for table in ("wish_origins", "wish_lessons", "wish_moments"):
                 self.db.execute(f"DELETE FROM {table} WHERE wish=?", (ident,))
             self.db.execute("DELETE FROM wishes WHERE id=?", (ident,))
         for lesson in self.db.execute("SELECT id,wish FROM wish_lessons WHERE ref=?", (ref,)).fetchall():
@@ -427,6 +468,14 @@ class Wishes:
         return result.check
 
     def answer(self, message):
+        if re.fullmatch(r"(?:鲸鲸[，, ]*)?你?(?:最近|现在|这阵子|今天)?(?:的愿望是什么|有什么新?愿望|"
+                        r"有新愿望|许了什么愿|有什么心愿|有什么变化|愿望有进展|有什么成长)[吗嘛呀呢啦？?！!。 ]*", message):
+            progress = bool(re.search("变化|进展|成长", message))
+            if answer := self.personal.answer(progress):
+                return answer
+            if progress:
+                return "还没攒到能讲给你听的新变化呢。"
+            message = "你有什么愿望"
         use = re.fullmatch(r'(?:鲸鲸[，, ]*)?(?:帮我|请)?用[「“]?([^」”]{2,24}?)[」”]?(?:处理|试试)[「“](.{1,80})[」”][！。! ]*', message)
         if use:
             return self.apply_to_text(use[1], use[2])
@@ -435,7 +484,8 @@ class Wishes:
                             r"(?:新)?(?:本领|技能|东西)?[吗嘛呀呢啦？?！!。 ]*", message):
             return ""
         done = "学会" in message
-        row = next((w for w in self.rows() if not w["paused"] and (w["state"] == "mastered") == done), None)
+        row = next((w for w in self.rows() if w["kind"] == "skill" and not w["paused"]
+                    and (w["state"] == "mastered") == done), None)
         if not row:
             return "还没有通过换题验证的本领呢。" if done else "还没想好，等我再逛逛呀。"
         if done:
