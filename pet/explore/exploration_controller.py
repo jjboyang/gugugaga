@@ -19,6 +19,7 @@ import time
 from PySide6.QtCore import QObject, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QImage
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+from PySide6.QtWidgets import QApplication
 
 from pet.diagnostics import diagnostics
 from pet.explore.browser_visit import BrowserVisit, allowed_page, page_issue
@@ -60,6 +61,7 @@ FETCH_TIMEOUT_MS = 8_000
 ASR_TIMEOUT_MS = 24_000
 MAX_CANDIDATES = 3  # Per site, at most one site change within the original deadline.
 NO_EVIDENCE = "只找到了标题或简介，没读到可核实的内容。"
+RECENT_VIDEO = "这些视频最近看过了，暂时没找到新内容。"
 MISSING = "原内容已删除或页面不存在。"
 RESTRICTED = "网站要求登录或验证，这次没有继续。"
 MAX_RESPONSE_BYTES = 512 * 1024
@@ -80,6 +82,7 @@ class Outing:
     results: list = field(default_factory=list)
     remaining: list = field(default_factory=list)
     attempted: set[str] = field(default_factory=set)
+    recent_videos: frozenset[str] = frozenset()
     site_misses: int = 0
     searched: bool = False
     refreshed: bool = False
@@ -181,6 +184,8 @@ class ExplorationController(QObject):
         self.last_touch = time.monotonic()
         self.next_outing = 0.0
         self._automatic_quota_wait = None
+        self._last_wait = None
+        self._repeat_wait_at = 0.0
         self.invitation = None
         self.invitation_day = None
         self.next_invitation = 0.0
@@ -705,6 +710,34 @@ class ExplorationController(QObject):
         return [agent for agent in self.diary.connections()
                 if agent.enabled and (not automatic or agent.background)]
 
+    def active_panel(self):
+        """A window left open behind another app is not an ongoing interaction."""
+        modal = QApplication.activeModalWidget()
+        if modal and modal.isActiveWindow() and not modal.isMinimized():
+            return "dialog"
+        for name, panel in (("life", self.life.panel if self.life else None),
+                            ("exploration", self.panel), ("settings", self.settings_panel),
+                            ("growth", self.growth_panel), ("capability", self.capability_panel),
+                            ("wishes", self.wish_panel), ("chat", self.family_share.panel)):
+            if panel and panel.isVisible() and not panel.isMinimized() and panel.isActiveWindow():
+                return name
+        return None
+
+    def log_wait(self, cause, *, panel=None, until=None):
+        """The timer runs every second. Log changes and a sparse heartbeat, never UI text."""
+        now = time.monotonic()
+        key = (cause, panel)
+        if key == self._last_wait and now < self._repeat_wait_at:
+            return
+        self._last_wait = key
+        self._repeat_wait_at = now + 15 * 60
+        fields = {}
+        if panel:
+            fields["panel"] = panel
+        if until is not None:
+            fields["until"] = datetime.fromtimestamp(until).astimezone().isoformat(timespec="seconds")
+        diagnostics.record("exploration.wait", cause=cause, **fields)
+
     def _family_chat_agent(self):
         agents = self._available_agents() if self.diary else []
         return next((agent for provider in ("deepseek", "openai") for agent in agents
@@ -738,11 +771,9 @@ class ExplorationController(QObject):
     def _grow(self, local, now):
         if (now < self.next_wish_check or not self.life or not self.life.settings.enabled
                 or self.life.occupied() or self.life.busy or self.outing or self.practice_job
-                or self.invitation or self.chat_trials.active or self.family_share.is_open()
+                or self.invitation or self.chat_trials.active
                 or not 7 <= local.hour < 23 or now - self.last_touch < IDLE_BEFORE_EXPLORING
-                or (self.life.panel and self.life.panel.isVisible())
-                or any(p and p.isVisible() for p in (self.wish_panel, self.panel, self.settings_panel,
-                                                     self.growth_panel, self.capability_panel))):
+                or self.active_panel()):
             return
         self.next_wish_check = now + 120
         book = self.diary.wishes
@@ -766,10 +797,13 @@ class ExplorationController(QObject):
         try:
             settings = self.diary.settings()
             if automatic and not settings.automatic:
+                self.log_wait("automatic_disabled")
                 return
             agents = self._available_agents(automatic)
             if not agents:
-                if not automatic:
+                if automatic:
+                    self.log_wait("no_background_agent")
+                else:
                     self.status = "先在「Agent 连接」里添加一个可用的连接。"
                     self._refresh()
                 return
@@ -820,26 +854,37 @@ class ExplorationController(QObject):
                 activity = replace(activity, familiar_details=tuple(detail for detail, _ in tastes[:6]))
             key = self._read_key(agent)
             if key is None:
+                if automatic:
+                    self.log_wait("credentials_unavailable")
                 self._refresh()
                 return
+            # Explicit replays and questions may need the original work.
+            recent_videos = (self.diary.recent_videos(now.timestamp())
+                             if automatic and not retry_url and activity.question_id is None else frozenset())
             outing_id = self.diary.reserve(agent, activity, now.timestamp(), now.date().isoformat(),
                                           settings.daily_limit, website=website, automatic=automatic)
         except ExplorationQuotaWait as wait:
             self.status = str(wait)
             self._automatic_quota_wait = (wait.retry_at, self.status)
+            self.log_wait(wait.cause, until=wait.retry_at.timestamp())
             self._refresh()
             return
         except ValueError as error:
             self.status = str(error)
+            if automatic:
+                self.log_wait("preparation_failed")
             self._refresh()
             return
         except sqlite3.Error:
             self.status = DIARY_ERROR
+            if automatic:
+                self.log_wait("diary_error")
             self._refresh()
             return
 
+        self._last_wait = None
         self.next_outing = time.monotonic() + OUTING_INTERVAL
-        self.outing = Outing(outing_id, agent, automatic, activity, website)
+        self.outing = Outing(outing_id, agent, automatic, activity, website, recent_videos=recent_videos)
         self.outing.log("start", automatic=automatic)
         self.request_key = key
         if website:
@@ -1019,6 +1064,10 @@ class ExplorationController(QObject):
         except sqlite3.Error:
             problem = DIARY_ERROR
 
+        if discovery and exploration_source(discovery.url) in outing.recent_videos:
+            # An external agent can return a finished result without a candidate list.
+            self._finish_outing(RECENT_VIDEO, cause="recent_video")
+            return
         if discovery and discovery.evidence_kind == "metadata":
             if outing.website:
                 self._next_candidate(NO_EVIDENCE)
@@ -1166,6 +1215,7 @@ class ExplorationController(QObject):
         old.log("retry", action="switch_site", cause=cause, remaining=0, next_domain=website_domain(other.domain))
         # Preserve the outing reservation and question, but never carry media to the new source.
         new = self.outing = Outing(old.id, old.agent, old.automatic, old.activity, other,
+                                   recent_videos=old.recent_videos,
                                    switched=True, attempted=old.attempted, retry_until=old.retry_until,
                                    alternative_tried=old.alternative_tried, blocked_video=old.blocked_video)
         self.status = f"我换到 {other.domain} 继续找。"
@@ -1194,6 +1244,7 @@ class ExplorationController(QObject):
                 return
             old.refreshed = True
         new = self.outing = Outing(old.id, old.agent, old.automatic, old.activity, old.website,
+                                   recent_videos=old.recent_videos,
                                    remaining=old.remaining, attempted=old.attempted, searched=old.searched,
                                    switched=old.switched, site_misses=old.site_misses, refreshed=old.refreshed,
                                    alternative_tried=old.alternative_tried, blocked_video=old.blocked_video,
@@ -1220,16 +1271,28 @@ class ExplorationController(QObject):
             outing.alternative_tried = True
             seen.add(project_source(exploration_source(outing.activity.avoid_url)))
         candidates = []
+        skipped = set()
         for row in rows:
-            key = project_source(exploration_source(row["url"]))
+            source = exploration_source(row["url"])
+            if source in outing.recent_videos:
+                skipped.add(source)
+                continue
+            key = project_source(source)
             if key not in seen:
                 seen.add(key)
                 candidates.append(row)
         outing.results = candidates[:1]
         outing.remaining = candidates[1:MAX_CANDIDATES - outing.site_misses]
+        if not candidates and website.link_url:
+            link = exploration_source(website.link_url)
+            if link in outing.recent_videos:
+                skipped.add(link)
         outing.log("candidates", stage=outing.stage, count=len(candidates), remaining=len(outing.remaining),
-                   refreshed=outing.refreshed)
+                   refreshed=outing.refreshed, skipped_recent=len(skipped))
         if (outing.last_miss or outing.switched) and not self._can_retry(outing.last_miss or "这轮先找到这里。"):
+            return
+        if not candidates and skipped:
+            self._next_candidate(RECENT_VIDEO, cause="recent_video")
             return
         if outing.refreshed and not candidates:
             self._switch_site(outing.last_miss, "no_new_candidates")
@@ -1301,7 +1364,7 @@ class ExplorationController(QObject):
         outing = self.outing
         outing.stage = "browser"
         outing.use_browser = False  # At most one browser process per outing, even on fallback.
-        visit = self.visit = BrowserVisit(self)
+        visit = self.visit = BrowserVisit(self, recent_videos=outing.recent_videos if keywords else ())
         if self.life:
             visit.visible = self.life.browsing(outing.automatic)
         visit.completed.connect(lambda result: self._browser_result(visit, result))
@@ -1342,7 +1405,7 @@ class ExplorationController(QObject):
         title = " ".join(result.get("title", "").split())[:150]
         page = result.get("text", "")[:12000]
         # A redirect must not attach another page's words or playback to this result.
-        valid = (allowed_page(url, domain) and
+        valid = (allowed_page(url, domain) and not (source and source[1] in outing.recent_videos) and
                  (not outing.page_url or exploration_source(url) == exploration_source(outing.page_url)) and
                  ((source and result.get("played") and title) or (not source and page.strip() and outing.page_url)))
         if not valid:
@@ -1789,6 +1852,7 @@ class ExplorationController(QObject):
             except sqlite3.Error:
                 self.growth_status = DIARY_ERROR
         if not self.is_active() or self.diary is None:
+            self.log_wait("inactive_character" if self.diary is not None else "diary_error")
             if self.study and self.study.active:
                 self.study.stop()
             if self.outing and (self.visit is not None or self.outing.use_browser):
@@ -1815,6 +1879,7 @@ class ExplorationController(QObject):
             self.chat_trials.tick()
             self.study.tick(local_time)
             if self.study.active or (self.life and self.life.busy):
+                self.log_wait("studying" if self.study.active else "listening")
                 return
             if self.life and self.life.settings.enabled:
                 self._grow(local_time, now)
@@ -1823,13 +1888,23 @@ class ExplorationController(QObject):
                 self.life.plan(now, local_time)
                 return
             self._maybe_invite(now, day)
-            if (now - self.last_touch >= IDLE_BEFORE_EXPLORING and now >= self.next_outing
-                    and self._automatic_quota_wait is None
-                    and self.outing is None and self.invitation is None
-                    and self.rig.can_show_exploration(browsing=True)):
+            if self.outing or self._automatic_quota_wait is not None:
+                return
+            if now - self.last_touch < IDLE_BEFORE_EXPLORING:
+                self.log_wait("recent_interaction", until=time.time() + self.last_touch + IDLE_BEFORE_EXPLORING - now)
+            elif now < self.next_outing:
+                # Failed preflight checks have a short backoff and already logged their reason.
+                if self._last_wait in (None, ("recent_interaction", None)):
+                    self.log_wait("outing_interval", until=time.time() + self.next_outing - now)
+            elif self.invitation:
+                self.log_wait("invitation")
+            elif not self.rig.can_show_exploration(browsing=True):
+                self.log_wait("pet_busy")
+            else:
                 self.next_outing = now + 60
                 self.start_exploring(automatic=True)
         except sqlite3.Error:
+            self.log_wait("diary_error")
             self.status = DIARY_ERROR
             self._refresh()
 

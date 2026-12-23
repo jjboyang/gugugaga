@@ -1573,6 +1573,14 @@ class ExplorationIntegrationTests(unittest.TestCase):
         self.assertIsNone(c.outing)
         self.assertIn("不扣本轮", c.status)
         self.assertEqual(c.diary.calls_on(datetime.now().date().isoformat()), 1)
+        self.assertIsInstance(c._automatic_quota_wait[0], datetime)
+        with patch("pet.explore.exploration_controller.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromtimestamp(now + 1800)
+            c._tick()
+            self.assertIsNotNone(c._automatic_quota_wait)
+            clock.now.return_value = datetime.fromtimestamp(now + 3700)
+            c._tick()
+            self.assertIsNone(c._automatic_quota_wait)
         self.assertEqual(c.diary.available_websites(now + 3700)[0].domain, BILIBILI_DOMAIN)
         c.diary.record_site_access(BILIBILI_DOMAIN, True, now + 3700)
         self.assertEqual(c.diary.site_delays(now), {})
@@ -1623,7 +1631,8 @@ class ExplorationIntegrationTests(unittest.TestCase):
         self.credentials.get.return_value = "private-recovery-key"
         c = self.controller
         self.assertEqual(c.save_connection(deepseek_connection(), None, "private-recovery-key"), "")
-        self.assertEqual(c.save_settings(ExplorationSettings(automatic, 1, False)), "")
+        self.before = c.diary.calls_on(datetime.now().date().isoformat())
+        self.assertEqual(c.save_settings(ExplorationSettings(automatic, self.before + 1, False)), "")
         self.video_read.return_value = VideoMaterial(captions=[TimedText("subtitle", 0, 2300, "水里的海鸟")])
         self.urls, self.queries = [], []
         send = c.network.post
@@ -1654,12 +1663,74 @@ class ExplorationIntegrationTests(unittest.TestCase):
         destination = self.path.parent / "recovery.log"
         diagnostics.export(destination)
         rows = [json.loads(line) for line in destination.read_text("utf-8").splitlines()]
-        self.assertEqual(self.controller.diary.calls_on(datetime.now().date().isoformat()), 1)
+        self.assertEqual(self.controller.diary.calls_on(datetime.now().date().isoformat()), self.before + 1)
         self.assertEqual(len({r["outing"] for r in rows if "outing" in r}), 1)
         self.assertEqual(sum(r["event"] == "exploration.end" for r in rows), 1)
         for term in ("private-recovery-key", "https://", "BV1TestFish", "水里的海鸟", "qt.network_read_closed"):
             self.assertNotIn(term, str(rows))
         return rows
+
+    def seed_video(self, url, stamp=None):
+        diary = self.controller.diary
+        when = stamp or datetime.now() - timedelta(minutes=30)
+        oid = diary.reserve(deepseek_connection(), Activity("小鸟", "web", "小鸟"),
+                            when.timestamp(), when.date().isoformat(), 30)
+        diary.finish(oid, Discovery("沙洲上的鸟", url, "video_frame", "小鸟站在水边。", "有意思。"))
+
+    def test_automatic_search_skips_video_across_rounds_restart_and_tracking_links(self):
+        self.seed_video("https://bilibili.com/video/BV1AM411i7om?p=1&spm_id_from=old#time")
+        self.close_pet(self.controller, self.window)
+        self.make_pet()
+        self.start_recovery(["/mixed-results"], ["/deepseek-bilibili-page"], automatic=True)
+        rows = self.finish_recovery()
+        self.assertEqual(self.urls, [BILIBILI_URL])
+        self.assertEqual([r["skipped_recent"] for r in rows if r["event"] == "exploration.candidates"], [1])
+        self.assertNotIn("BV1AM411i7om", str(rows))
+        self.assertEqual(len(self.controller.diary.recent()), 2)
+
+    def test_only_recent_videos_refresh_once_without_fetching_or_reinforcing_memory(self):
+        self.seed_video(BILIBILI_URL)
+        self.start_recovery(["/deepseek-search"] * 2, [], automatic=True)
+        rows = self.finish_recovery()
+        self.assertEqual(self.urls, [])
+        self.assertEqual(len(set(self.queries)), 2)
+        self.assertEqual(len(self.controller.diary.recent()), 1)
+        self.assertEqual(len(self.controller.diary.archive.search("", kind="outing")), 1)
+        self.assertEqual(self.controller.diary.site_delays(time.time()), {})
+        self.assertEqual([r["cause"] for r in rows if r["event"] == "exploration.retry"], ["recent_video"])
+
+    def test_seen_video_does_not_block_a_fresh_result_or_use_another_round(self):
+        self.seed_video(BILIBILI_URL)
+        self.start_recovery(["/deepseek-search", "/second-video"], ["/deepseek-bilibili-page"], automatic=True)
+        self.finish_recovery()
+        self.assertEqual(self.urls, [BILIBILI_URL.replace("TestFish", "OtherFish")])
+
+    def test_manual_exploration_can_revisit_an_existing_video(self):
+        self.seed_video(BILIBILI_URL)
+        self.start_recovery(["/deepseek-search"], ["/deepseek-bilibili-page"])
+        self.finish_recovery()
+        self.assertEqual(self.urls, [BILIBILI_URL])
+
+    def test_video_history_crosses_midnight_keeps_parts_distinct_and_expires(self):
+        now = datetime(2026, 12, 23, 9)
+        self.seed_video(BILIBILI_URL + "?p=2&t=12", now - timedelta(hours=23))
+        self.seed_video(BILIBILI_URL, now - timedelta(hours=24))
+        self.seed_video("https://youtu.be/abcdefghijk?t=9", now - timedelta(hours=10))
+        self.assertEqual(self.controller.diary.recent_videos(now.timestamp()),
+                         {BILIBILI_URL + "?p=2", "https://www.youtube.com/watch?v=abcdefghijk"})
+
+    def test_browser_returns_recent_video_falls_back_before_media_analysis(self):
+        self.seed_video(BILIBILI_URL)
+        self.enable_browser()
+        c = self.controller
+        c.save_settings(ExplorationSettings(True, 30, False, browser=True))
+        with patch("pet.explore.browser_visit.BrowserVisit.start"), patch.object(c, "_post") as post:
+            c.start_exploring(automatic=True)
+            self.assertEqual(c.visit.recent_videos, {BILIBILI_URL})
+            c.visit.completed.emit({"url": BILIBILI_URL, "played": True, "title": "海边"})
+            self.assertEqual(post.call_args.kwargs["stage"], "search")
+            self.video_read.assert_not_called()
+            c._finish_outing("test")
 
     def test_recovery_404_refresh_preserves_quota_and_only_records_new_video(self):
         self.start_recovery(["/deepseek-search", "/second-video"], ["/status/404", "/deepseek-bilibili-page"],

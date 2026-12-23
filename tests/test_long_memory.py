@@ -257,6 +257,42 @@ class MemoryIntegrationTests(TestCase):
         self.assertTrue(self.e.diary.reserve_invitation(day, 3))
         self.assertFalse(self.e.diary.reserve_invitation(day, 3))
 
+    def test_same_day_video_notes_share_a_card_but_can_be_read_pinned_and_forgotten_separately(self):
+        diary = self.e.diary
+        agent = AgentConnection("web", "Web", "http", "http://127.0.0.1/test", "model", "web", True, True, False)
+        start = datetime.now().replace(hour=10, minute=0, second=0)
+        url = "https://www.bilibili.com/video/BV1TestFish/"
+        for offset, link, kind in [(-1440, url, "subtitle"), (-2, url + "?p=2", "subtitle"),
+                                   (-1, url.replace("Test", "Other"), "subtitle"),
+                                   (0, url, "audio_transcript"), (1, url + "?t=60", "video_frame"),
+                                   (2, url + "?spm_id_from=test", "audio_transcript")]:
+            when = start + timedelta(minutes=offset)
+            oid = diary.reserve(agent, Activity("看海", "web", "海鸟"), when.timestamp(),
+                                when.date().isoformat(), 30)
+            diary.finish(oid, Discovery("同一个标题", link, kind, f"第 {offset} 次看海。", "有意思。"))
+        self.c.open_panel()
+        self.c.panel.select(3)
+        ui = self.c.panel.memories
+        ui.filter.setCurrentIndex(ui.filter.findData("outing"))
+        self.assertEqual(ui.list.count(), 4)
+        self.assertEqual(len(ui._refs()), 3)
+        self.assertIn("第 2 次", ui.detail.text())
+        self.assertIn("10:02  ·  音频转写", ui.detail.text())
+        ui.next_note.click()
+        self.assertIn("第 1 次", ui.detail.text())
+        self.assertIn("10:01  ·  画面", ui.detail.text())
+        selected = ui.selected()["ref"]
+        ui.pin.click()
+        self.assertEqual(ui.selected()["ref"], selected)
+        self.assertTrue(ui.selected()["pinned"])
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            ui.remove.click()
+        self.assertEqual(len(ui._refs()), 2)
+        self.assertIsNone(diary.archive.get(selected))
+        self.assertEqual(len(diary.recent()), 6)
+        ui.next_note.click()
+        self.assertIn("第 0 次", ui.detail.text())
+
     def test_offline_chat_and_controls(self):
         self.c.archive.song(SONG, time.time(), together=True)
         self.e.family_share.open()

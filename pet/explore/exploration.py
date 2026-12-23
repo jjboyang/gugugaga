@@ -45,9 +45,10 @@ QUESTION_LIMIT = 80
 
 
 class ExplorationQuotaWait(ValueError):
-    def __init__(self, message, retry_at):
+    def __init__(self, message, retry_at: datetime, cause="quota_reserved"):
         super().__init__(message)
         self.retry_at = retry_at
+        self.cause = cause
 
 
 def read_url(value):
@@ -482,9 +483,9 @@ class ExplorationDiary:
             return ready
         retry = [site for site in sites if delays[site.domain][0] == 1]
         if sites and not retry:
-            until = min(delays[site.domain][1] for site in sites)
-            when = datetime.fromtimestamp(until).strftime("%H:%M")
-            raise ExplorationQuotaWait(f"这些网站连续访问失败，{when} 后再试，不扣本轮次数。", until)
+            until = datetime.fromtimestamp(min(delays[site.domain][1] for site in sites))
+            raise ExplorationQuotaWait(f"这些网站连续访问失败，{until:%H:%M} 后再试，不扣本轮次数。",
+                                       until, "site_cooldown")
         return retry
 
     def record_site_access(self, domain, success, now):
@@ -596,7 +597,7 @@ class ExplorationDiary:
                 retry_at = local_time.replace(hour=AFTERNOON_START, minute=0, second=0, microsecond=0)
             else:
                 retry_at = (local_time + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-            raise ExplorationQuotaWait(DAILY_LIMIT_REACHED, retry_at)
+            raise ExplorationQuotaWait(DAILY_LIMIT_REACHED, retry_at, "daily_limit")
         raise ValueError(DAILY_LIMIT_REACHED)
 
     @staticmethod
@@ -700,6 +701,16 @@ class ExplorationDiary:
             goal_id=goal["id"], avoid_url=goal["video_url"] if alternative else "",
             retry_url=retry_url,
         )
+
+    def recent_videos(self, now):
+        """Bound the lookup by local day, then apply a rolling 24 hours across midnight."""
+        since = now - 24 * 3600
+        first_day = datetime.fromtimestamp(since).date().isoformat()
+        rows = self.db.execute("""
+            SELECT url FROM outings WHERE local_day >= ? AND started > ? AND started <= ?
+              AND state = 'done' AND url IS NOT NULL
+        """, (first_day, since, now))
+        return frozenset(video[1] for row in rows if (video := video_page(row["url"])))
 
     def calls_on(self, day):
         return self.db.execute("SELECT count(*) FROM outings WHERE local_day = ?", (day,)).fetchone()[0]

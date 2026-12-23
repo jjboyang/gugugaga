@@ -17,7 +17,7 @@ from PySide6.QtWebEngineCore import (
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QApplication
 
-from pet.explore.browser_visit import allowed_page, page_issue
+from pet.explore.browser_visit import allowed_page, page_issue, video_fingerprint
 from pet.explore.exploration import BILIBILI_DOMAIN, video_page
 from pet.explore.exploration_pictures import _memory_jpeg
 
@@ -94,10 +94,11 @@ class VisitWindow(QWebEngineView):
 
 
 class Reader(QWebEnginePage):
-    def __init__(self, profile, domain, searching, visible=False):
+    def __init__(self, profile, domain, searching, visible=False, recent=()):
         super().__init__(profile)
         self.domain = domain
         self.searching = searching
+        self.recent = frozenset(recent)
         self.attempt = 0
         self.started = None
         self.finished = False
@@ -163,6 +164,10 @@ class Reader(QWebEnginePage):
             self.finish()
             return
         self.page_url = self.url().toString(QUrl.FullyEncoded)
+        video = video_page(self.page_url)
+        if video and video_fingerprint(video[1]) in self.recent:
+            self.finish()
+            return
         self.attempt = 0
         self.started = None
         QTimer.singleShot(550, self.inspect_page)
@@ -182,7 +187,8 @@ class Reader(QWebEnginePage):
             return
         for url, title in json.loads(raw or "[]"):
             source = video_page(url)
-            if title and source and source[0] == "BiliBili":
+            if (title and source and source[0] == "BiliBili"
+                    and video_fingerprint(source[1]) not in self.recent):
                 self.searching = False
                 send(step="reading")
                 self.load(QUrl(source[1]))
@@ -247,7 +253,8 @@ def main():
     guard = PublicRequests(domain, profile)
     profile.setUrlRequestInterceptor(guard)
     profile.downloadRequested.connect(lambda item: item.cancel())
-    reader = Reader(profile, domain, bool(keywords), visible=options == [True])
+    reader = Reader(profile, domain, bool(keywords), visible=bool(options and options[0]),
+                    recent=options[1] if len(options) > 1 else ())
     QTimer.singleShot(20000, reader.finish)
     reader.load(QUrl(url))
     result = app.exec()

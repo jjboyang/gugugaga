@@ -10,6 +10,7 @@ import wave
 
 from PySide6.QtCore import QBuffer, QIODevice, QObject, QTimer
 
+from pet.diagnostics import diagnostics
 from pet.explore.exploration_controller import (DAILY_INVITATION_LIMIT, IDLE_BEFORE_EXPLORING,
                                                 INVITATION_HOLD_MS)
 from pet.explore.exploration_video import DecoderMissing, MusicUnavailable
@@ -115,18 +116,36 @@ class LifeController(QObject):
         """Called by the existing exploration tick. Preserve all diary quotas and cooldowns."""
         e, j = self.explore, self.journal
         stamp, day = local.timestamp(), local.date().isoformat()
-        if (not self.settings.enabled or self.closing or not e.is_active() or not e.diary
-                or stamp < j.due or self.busy or e.outing or e.invitation or e.family_share.is_open()
-                or self.occupied() or (self.panel and self.panel.isVisible())
-                or any(p and p.isVisible() for p in (e.panel, e.settings_panel, e.growth_panel, e.capability_panel, e.wish_panel))
-                or now - e.last_touch < IDLE_BEFORE_EXPLORING or not self.rig.can_show_exploration(browsing=True)):
+        if not self.settings.enabled or self.closing or not e.is_active() or not e.diary or e.outing:
             return
+        if self.busy or e.invitation:
+            return e.log_wait("listening" if self.busy else "invitation")
+        if self.occupied():
+            return e.log_wait("work_or_focus")
+        if panel := e.active_panel():
+            return e.log_wait("active_panel", panel=panel)
+        idle_left = e.last_touch + IDLE_BEFORE_EXPLORING - now
+        if idle_left > 0:
+            return e.log_wait("recent_interaction", until=stamp + idle_left)
+        if stamp < j.due:
+            return e.log_wait("next_decision", until=j.due)
+        if not self.rig.can_show_exploration(browsing=True):
+            return e.log_wait("pet_busy")
         j.advance(stamp)
         quiet = local.hour < 7 or local.hour >= 23
         allowed = []
+        reason = "night"
         if not quiet:
-            if (e.diary.settings().automatic and now >= e.next_outing and e._automatic_quota_wait is None
-                    and e._available_agents(True)):
+            if not e.diary.settings().automatic:
+                reason = "automatic_disabled"
+            elif e._automatic_quota_wait is not None:
+                reason = "quota_wait"
+            elif now < e.next_outing:
+                reason = "outing_interval"
+            elif not e._available_agents(True):
+                reason = "no_background_agent"
+            else:
+                reason = "eligible"
                 allowed.append("explore")
             if j.music_available(day, stamp):
                 allowed.append("music")
@@ -136,6 +155,9 @@ class LifeController(QObject):
                 allowed.append("company")
         action = j.mood.decide(allowed, j.last, self.rng, habits(e.diary.wishes, stamp).scores)
         j.due = stamp + self.rng.randint(480, 840)
+        diagnostics.record("exploration.plan", action=action, eligibility=reason,
+                           energy=round(j.mood.energy), low_energy=j.mood.energy < 25,
+                           next_decision=datetime.fromtimestamp(j.due).astimezone().isoformat(timespec="seconds"))
         j.last = action
         if action == "company":
             self.next_company = now + 3600

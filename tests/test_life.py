@@ -10,9 +10,11 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 from PySide6.QtMultimedia import QAudio
 
+from pet.diagnostics import diagnostics
+from pet.explore.exploration import ExplorationSettings
 from pet.explore.exploration_controller import ExplorationController
 from pet.explore.exploration_video import MusicUnavailable
 from pet.family.qq_music import search_songs
@@ -294,6 +296,68 @@ class LifeTests(unittest.TestCase):
         self.c.inbox.put((token, "client", ""))
         self.c.poll()
         self.assertFalse(self.c.busy)
+
+    def test_foreground_panels_guard_interaction_but_background_and_minimized_allow_planning(self):
+        local = datetime(2026, 12, 23, 10)
+        self.e.last_touch = self.j.due = 0
+        self.e.diary.save_settings(ExplorationSettings(True, 30, False))
+        other = QWidget()
+        self.addCleanup(other.close)
+        other.show()
+        self.e.open_panel()
+        with patch.object(self.e, "_available_agents", return_value=[Mock()]), \
+                patch.object(self.e, "start_exploring") as explore, patch.object(diagnostics, "record") as log:
+            for panel_name, panel in (("exploration", self.e.panel), ("life", None)):
+                if panel is None:
+                    self.c.open_panel()
+                    panel = self.c.panel
+                panel.activateWindow()
+                self.app.processEvents()
+                self.assertEqual(self.e.active_panel(), panel_name)
+                for _ in range(60):
+                    self.c.plan(1000, local)
+                log.assert_called_once_with("exploration.wait", cause="active_panel", panel=panel_name)
+                explore.assert_not_called()
+                if panel_name == "exploration":
+                    other.activateWindow()
+                else:
+                    panel.showMinimized()
+                self.app.processEvents()
+                self.assertTrue(panel.isVisible())
+                self.assertIsNone(self.e.active_panel())
+                self.j.mood = Mood(100, 90, 100, 0, 0, 0)
+                self.c.plan(1001, local)
+                explore.assert_called_once_with(automatic=True)
+                self.assertEqual(log.call_args.kwargs["action"], "explore")
+                self.assertIn("next_decision", log.call_args.kwargs)
+                self.j.due = self.e.next_outing = 0
+                explore.reset_mock()
+                log.reset_mock()
+                panel.close()
+
+    def test_wait_and_decision_reasons_are_bounded_and_distinguish_low_energy_and_night(self):
+        local = datetime(2026, 12, 23, 10)
+        self.e.last_touch, self.j.due = 900, 0
+        self.j.updated = local.timestamp()
+        self.j.mood.energy = 10
+        with patch.object(diagnostics, "record") as log:
+            self.busy = True
+            self.c.plan(900, local)
+            self.assertEqual(log.call_args.kwargs["cause"], "work_or_focus")
+            self.busy = False
+            for now in range(901, 1000):
+                self.c.plan(now, local)
+            self.assertEqual(log.call_count, 2)
+            self.assertEqual(log.call_args.kwargs["cause"], "recent_interaction")
+            self.assertIn("until", log.call_args.kwargs)
+            self.c.plan(1500, local)
+            decision = log.call_args.kwargs
+            self.assertEqual((decision["action"], decision["low_energy"]), ("rest", True))
+            self.assertEqual(decision["eligibility"], "automatic_disabled")
+            self.c.plan(1501, local)
+            self.assertEqual(log.call_args.kwargs["cause"], "next_decision")
+            self.c.plan(50000, local.replace(hour=23))
+            self.assertEqual(log.call_args.kwargs["eligibility"], "night")
 
     def test_planning_honors_work_night_quota_and_opt_in(self):
         self.e.last_touch = 0

@@ -1,6 +1,7 @@
 """A single, cancellable visit. The desktop process never imports Qt WebEngine."""
 from __future__ import annotations
 
+from hashlib import sha256
 import json
 from pathlib import Path
 import sys
@@ -16,6 +17,11 @@ def allowed_page(url, domain):
         return False
     host = website_domain(url)
     return bool(host and within_website(host, domain))
+
+
+def video_fingerprint(source):
+    """Match a canonical video locally without passing past links to Chromium."""
+    return sha256(source.encode("utf-8")).hexdigest()
 
 
 def page_issue(title, text):
@@ -36,8 +42,9 @@ class BrowserVisit(QObject):
     completed = Signal(dict)
     progress = Signal(str)
 
-    def __init__(self, parent):
+    def __init__(self, parent, *, recent_videos=()):
         super().__init__(parent)
+        self.recent_videos = recent_videos
         self.process = QProcess(self)
         self.process.setWorkingDirectory(str(Path(__file__).resolve().parents[2]))
         self.process.readyReadStandardOutput.connect(self._read)
@@ -55,7 +62,8 @@ class BrowserVisit(QObject):
         self.deadline.start(23000)
         self.process.start(sys.executable, ["-m", "pet.explore.browser_worker"])
         # No credentials, previous notes or browser profiles are passed to the child.
-        self.process.write(json.dumps([domain, url, keywords, self.visible]).encode("ascii"))
+        recent = [video_fingerprint(link) for link in self.recent_videos if allowed_page(link, domain)]
+        self.process.write(json.dumps([domain, url, keywords, self.visible, recent]).encode("ascii"))
         self.process.closeWriteChannel()
 
     def _read(self):

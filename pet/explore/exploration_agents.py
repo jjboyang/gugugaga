@@ -240,7 +240,7 @@ def parse_website_search(raw, website, *, allow_articles=False):
         seen.add(url)
         observation = _clean(item.get("snippet"), 350) or _clean(item.get("summary"), 350) or title
         candidates.append({"url": url, "title": title, "observation": observation, "evidence_kind": "metadata"})
-        if len(candidates) == 5:
+        if len(candidates) == 8:  # Filter recent videos across the full requested page.
             break
     return candidates
 

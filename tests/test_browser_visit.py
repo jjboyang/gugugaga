@@ -10,7 +10,7 @@ import sys
 import unittest
 from unittest.mock import Mock, patch
 
-from pet.explore.browser_visit import allowed_page
+from pet.explore.browser_visit import allowed_page, video_fingerprint
 
 
 WEBENGINE = importlib.util.find_spec("PySide6.QtWebEngineCore") is not None
@@ -92,7 +92,8 @@ def render_fixture(mode):
     app = QApplication([])
     profile = QWebEngineProfile(app)
     movie = mode == "movie"
-    page = FixtureReader(profile, "example.org" if mode == "article" else "bilibili.com", movie, visible=mode == "visible")
+    page = FixtureReader(profile, "example.org" if mode == "article" else "bilibili.com", movie,
+                         visible=mode == "visible", recent=[video_fingerprint("https://www.bilibili.com/video/BV1Seen/")])
     assert profile.isOffTheRecord() and page.isAudioMuted()
     if mode == "visible":
         QTimer.singleShot(100, page.viewport.close)
@@ -101,6 +102,7 @@ def render_fixture(mode):
                      QUrl("https://www.bilibili.com/video/BV1AM411i7om/"))
     elif movie:
         page.setHtml('<a href="https://evil.org/video/BV123">skip</a>'
+                     '<a href="https://www.bilibili.com/video/BV1Seen/?spm_id_from=test">seen</a>'
                      '<a href="https://www.bilibili.com/video/BV1Test/">Bird</a>',
                      QUrl("https://search.bilibili.com/video?keyword=bird"))
     else:
