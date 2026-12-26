@@ -13,6 +13,7 @@ from pet.explore.exploration_controller import ExplorationController
 from pet.ipc import PetIPC
 from pet.life.controller import LifeController
 from pet.music.music_history import MusicMemory
+from pet.motion.expressions import scene
 from pet.motion.rig_animator import RigAnimator
 from pet.focus.pomodoro_controller import PomodoroController
 from pet.work.work_mode import WorkMode
@@ -79,6 +80,7 @@ def main():
     app.aboutToQuit.connect(pomodoro.shutdown)
     work = WorkMode(window, rig)
     music = MusicMemory(window)
+    music.listening.connect(lambda: scene(rig, 'listen'))
     exploration = ExplorationController(
         window, rig, is_active=lambda: selected_character[0] == "dafeiyu", music_topics=music.exploration_topics,
     )

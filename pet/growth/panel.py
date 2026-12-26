@@ -12,6 +12,7 @@ from pet.growth.aspirations import ACTIVE, KINDS, MAX_LENGTH, describe, guess_ki
 from pet.growth.habits import habits
 from pet.growth.practice import TEXT_OPS, compile_lesson, method
 from pet.growth.wishes import STATES
+from pet.motion.expressions import practice_result, scene
 
 VERDICTS = {"review": "等你点评", "pass": "通过", "fail": "再试试"}
 
@@ -342,8 +343,11 @@ class WishPanel(QDialog):
             self.action.show()
 
     def respond(self, ref, liked):
-        if self.book.personal.feedback(self.selected(), ref, liked) and liked:
-            self.controller.rig.show_pride()
+        if self.book.personal.feedback(self.selected(), ref, liked):
+            if liked:
+                self.controller.rig.show_pride()
+            else:
+                scene(self.controller.rig, 'puzzled')
         self.refresh()
 
     def input_kind(self):
@@ -414,6 +418,7 @@ class WishPanel(QDialog):
             self.notice.setText(self.controller.status or "正在找方法…")
         else:
             trial = self.book.run(wish["id"], time.time())
+            practice_result(self.controller.rig, self.book, trial)
             self.refresh()
             if not trial:
                 self.notice.setText("这轮没有新题了，先看看以前的作品吧。")
@@ -426,8 +431,11 @@ class WishPanel(QDialog):
         self.refresh()
 
     def rate(self, passed):
-        if self.book.evaluate(self.work[0]["id"], passed) and passed:
-            self.controller.rig.show_pride()
+        if self.book.evaluate(self.work[0]["id"], passed):
+            if passed:
+                self.controller.rig.show_pride()
+            else:
+                scene(self.controller.rig, 'defiant')
         self.refresh()
 
     def change_automatic(self, enabled):

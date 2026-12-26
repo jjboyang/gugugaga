@@ -11,6 +11,7 @@ import wave
 from PySide6.QtCore import QBuffer, QIODevice, QObject, QTimer
 
 from pet.diagnostics import diagnostics
+from pet.motion.expressions import during, scene
 from pet.explore.exploration_controller import (DAILY_INVITATION_LIMIT, IDLE_BEFORE_EXPLORING,
                                                 INVITATION_HOLD_MS)
 from pet.explore.exploration_video import DecoderMissing, MusicUnavailable
@@ -162,7 +163,8 @@ class LifeController(QObject):
         if action == "company":
             self.next_company = now + 3600
             j.mood.feedback("company")
-            self.window.say(REASONS[action], "whale", hold_ms=3800)
+            bubble = self.window.say(REASONS[action], "whale", hold_ms=3800)
+            scene(self.rig, 'hug', bubble)
         j.save(REASONS[action])
         if self.archive:
             self.archive.routine(action, stamp, REASONS[action])
@@ -360,6 +362,7 @@ class LifeController(QObject):
             if self.explore.decoder and self.explore.decoder.decoded():
                 self.explore._refresh_capabilities()
             self.record_song(song, result.note, result.shape)
+            during(self.rig, 'listen')
         free = self.settings.mode == "free" and self.automatic and desktop.away()
         if self.settings.sound and (self.together or free):
             self.foreground = free
@@ -434,6 +437,7 @@ class LifeController(QObject):
             self.finish("试听结束。" if self.audio.processedUSecs() > 0 else "没有确认播放成功。")
 
     def mark_together(self):
+        during(self.rig, 'listen')
         if self.together and not self.shared:
             self.shared = True
             self.journal.shared(self.current.song.mid)

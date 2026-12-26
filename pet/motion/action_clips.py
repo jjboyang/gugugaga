@@ -7,9 +7,11 @@ from PySide6.QtGui import QPixmap, QTransform
 
 from pet.motion.expression_frames import Accents, source
 from pet.motion.expressions import FPS, DURATION
+from pet.motion.repertoire import TAKES
 from pet.motion.rice_motion import DURATION as RICE_DURATION
 
 ROOT = DAFEIYU_DIR / "clips"
+SLEEP_SCENES = ((4, 'plush'), (23, 'dream'), (48, 'turn'), (67, 'dream'), (84, 'turn'))
 
 
 class ActionClips:
@@ -42,8 +44,8 @@ class ActionClips:
             from_age = int(from_age * FPS + 1e-7) / FPS
         clip, index, mirror = source(name, t, left, from_age)
         frame = self._sample(clip, index, mirror)
-        if frame is None:
-            return None
+        if name in TAKES or frame is None:
+            return frame
         key = name, tick, left, from_age, frame.cacheKey()
         if key != self.accent_key:
             self.accent_frame = self.accents.apply(frame, name, t, index, left, from_age)
@@ -75,6 +77,12 @@ class ActionClips:
             self.failed.add(name)
             return None
 
+    def sleep_gesture(self):
+        if self.state != 'sleep' or self.age < 6:
+            return False
+        cycle = (self.age - 6) % 96
+        return any(at <= cycle < at + DURATION[name] for at, name in SLEEP_SCENES)
+
     def play(self, state, dt, cue, social):
         self.remaining = max(0, self.remaining - dt)
         if state in ("dragged", "angry", "walk", "rice", "eat", "typing", "scroll"):
@@ -96,7 +104,15 @@ class ActionClips:
         if state == "sleep":
             if t < 6:
                 return self.sample("start", t * 10 / 6)
-            return self.sample("sleep", (t - 6) % 10)
+            cycle = (t - 6) % 96
+            for at, name in SLEEP_SCENES:
+                if at <= cycle < at + DURATION[name]:
+                    clip, index, mirror = source(name, cycle-at)
+                    flipped = 48+DURATION['turn'] <= cycle < 84+DURATION['turn']
+                    # The turn cels already go left to right. Reflect the entire
+                    # second turn from its first frame, including its end pose.
+                    return self._sample(clip, index, mirror ^ flipped)
+            return self.sample("sleep", (t - 6) % 10, 48 < cycle < 84)
         if state == "wake":
             return self.sample("wake", t * 2)
         if state == "dragged":
@@ -116,7 +132,8 @@ class ActionClips:
             if social.caught_at is not None:
                 since = social.age - social.caught_at
                 return self.expression("guilty", since * DURATION["guilty"] / 2) or self.sample("shy", since * 5)
-            return self.sample("rice", social.age * 10 / RICE_DURATION)
+            index = int(240 * social.age / RICE_DURATION)
+            return self._sample("rice", index, False)
         if state in ("typing", "scroll"):
             # Loop similar poses while input continues. Keep the prop visible.
             first, last = (74, 183) if state == "typing" else (77, 176)
@@ -126,9 +143,13 @@ class ActionClips:
             return self.sample(state, index / 24)
         if state in ("typing_end", "scroll_end"):
             return self.sample(state.split("_")[0], 8.2 + 3.6*t)
-        if state in ("tap", "shy", "angry", "eat", "laugh", "stretch"):
-            duration = {"angry": 3.5, "eat": 3.7, "laugh": 2.1, "stretch": 2.6}.get(state, 2.8)
-            name = {"eat": "snack", "laugh": "tap", "stretch": "hop"}.get(state, state)
+        if state == 'offer_food':
+            return self.expression('eager', social.age % DURATION['eager'])
+        if state == 'laugh':
+            return self.expression('giggle', t * DURATION['giggle'] / 2.1)
+        if state in ("tap", "shy", "angry", "eat", "stretch"):
+            duration = {"angry": 3.5, "eat": 3.7, "stretch": 2.6}.get(state, 2.8)
+            name = {"eat": "snack", "stretch": "hop"}.get(state, state)
             return self.sample(name, 10*t/duration)
         name = {"thinking": "think", "question": "think", "reading": "read",
                 "writing": "typing", "executing": "scroll", "done": "done",

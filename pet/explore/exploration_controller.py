@@ -22,6 +22,7 @@ from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequ
 from PySide6.QtWidgets import QApplication
 
 from pet.diagnostics import diagnostics
+from pet.motion.expressions import discovery_expression, during, practice_result, scene
 from pet.explore.browser_visit import BrowserVisit, allowed_page, page_issue
 from pet.explore.exploration import (
     BILIBILI_DOMAIN, DAILY_LIMIT_REACHED, Activity, AgentConnection, ExplorationDiary,
@@ -779,7 +780,8 @@ class ExplorationController(QObject):
         book = self.diary.wishes
         if book.automatic:
             book.reflect(local.timestamp())
-            if book.next_practice(local.timestamp()):
+            if trial := book.next_practice(local.timestamp()):
+                practice_result(self.rig, book, trial)
                 self.life.report("刚做了一次小练习，收进「愿望与成长」啦。")
 
     def start_exploring(self, *, automatic=False, wish_id=None):
@@ -893,6 +895,10 @@ class ExplorationController(QObject):
         where = f"在 {website.domain} " if website else "在"
         self.status = f"我正{where}找「{activity.topic}」。"
         self.rig.set_exploring(True)
+        if activity.wish_id:
+            during(self.rig, 'study')
+        elif activity.capability == 'video':
+            during(self.rig, 'video')
         self.outing.use_browser = bool(settings.browser and website and website.kind == "preset")
         if retry_url:
             self.outing.page_url = retry_url
@@ -1137,6 +1143,13 @@ class ExplorationController(QObject):
             self._refresh()
             if self.life:
                 self.life.explored(discovery, self.status)
+            if not diary_error and self.is_active():
+                if discovery:
+                    mood = discovery_expression(discovery)
+                    if mood:
+                        scene(self.rig, mood)
+                elif outing.activity.wish_id and result in ('no_discovery', 'access_failed'):
+                    scene(self.rig, 'stuck')
 
     def _check_practice(self, fresh=None):
         if self.practice_job:
@@ -1474,6 +1487,8 @@ class ExplorationController(QObject):
         return True
 
     def _start_media(self, page, url, source):
+        if source and not self.outing.activity.wish_id:
+            during(self.rig, 'video')
         result, cancelled = SimpleQueue(), Event()
         browser_frame = self.outing.browser_frame
         timeout = VIDEO_TIMEOUT + PICTURE_TIMEOUT if source else PICTURE_TIMEOUT
@@ -1834,14 +1849,24 @@ class ExplorationController(QObject):
                     or not self.life.settings.enabled or not self.diary.settings().invite_to_share):
                 return
             if note := archive.accept(ticket):
-                self.window.share_exploration_note(note, QImage())
+                bubble = self.window.share_exploration_note(note, QImage())
+                scene(self.rig, 'recall', bubble)
 
         self._show_invitation(self.window.ask_to_share_exploration(reveal, INVITATION_HOLD_MS))
         return True
 
     def _show_invitation(self, prompt):
         self.invitation = prompt
-        prompt.dismissed.connect(lambda: setattr(self, "invitation", None))
+        def dismissed():
+            if self.invitation is prompt:
+                self.invitation = None
+                # Only the natural timeout animates disappointment. A reply,
+                # explicit defer, replacement or shutdown is not a rejection.
+                if (getattr(prompt, '_closing', False) and not self.closing and self.is_active()
+                        and getattr(self.rig, 'expressions', None)):
+                    self.rig._exploration_gesture = None
+                    scene(self.rig, 'ignored', prompt)
+        prompt.dismissed.connect(dismissed)
         self.rig.start_exploration_gesture(self.rng.choice(("wave", "knock")), prompt)
 
     def _tick(self):

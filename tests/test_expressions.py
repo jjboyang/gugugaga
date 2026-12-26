@@ -1,8 +1,12 @@
 """Validate native frame playback and mouse-driven transitions in real Qt."""
 import os
 import unittest
+from hashlib import sha256
+from itertools import combinations
 from unittest.mock import patch, PropertyMock
 from zipfile import ZipFile
+
+import numpy as np
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QPoint, Qt
@@ -13,6 +17,9 @@ from PySide6.QtWidgets import QApplication, QPushButton
 from pet.animation import AnimationEngine
 from pet.motion.action_clips import ActionClips, ROOT
 from pet.motion.expression_frames import PREVIOUS, source
+from pet.motion.repertoire import TAKES
+from pet.motion.expressions import ASK_AFTER, STEP_SECONDS, scene, during, discovery_expression
+from pet.explore.exploration import Discovery, VideoMoment
 from pet.motion.expressions import DURATION, FPS, DIRECTIONAL, MENU
 from pet.motion.rig_animator import RigAnimator
 from pet.resources import DAFEIYU_DIR
@@ -57,7 +64,7 @@ class TestExpressions(unittest.TestCase):
         with patch("pet.motion.rig_animator.QCursor.pos", return_value=location or self.far):
             self.rig._paint(seconds)
 
-    def test_menu_lists_twelve_and_plays_once(self):
+    def test_menu_lists_all_actions_and_plays_once(self):
         self.window.contextMenuEvent(None)
         self.app.processEvents()
         popup = QApplication.activePopupWidget()
@@ -67,13 +74,14 @@ class TestExpressions(unittest.TestCase):
         names = {label: name for items in MENU.values() for label, name in items.items()}
         self.assertEqual(labels, list(names))
         self.assertEqual(set(names.values()), set(DURATION))
-        group = menu.actions()[-1]
+        self.assertEqual(len(names), 61)
+        group = next(a for a in menu.actions() if a.text() == '小馋猫')
         sub = group.menu()
         menu.setActiveAction(group)
         QTest.keyClick(menu, Qt.Key_Right)
         self.app.processEvents()
         self.assertTrue(sub.isVisible())
-        QTest.mouseClick(sub, Qt.LeftButton, pos=sub.actionGeometry(sub.actions()[-1]).center())
+        QTest.mouseClick(sub, Qt.LeftButton, pos=sub.actionGeometry(sub.actions()[0]).center())
         self.assertIsNone(self.expr.menu)
         self.tick(.4)
         self.assertEqual(self.expr.name, "stash")
@@ -92,7 +100,10 @@ class TestExpressions(unittest.TestCase):
                     for tick in range(round(sec*FPS)):
                         t = tick / FPS
                         clip, index, flip = source(name, t, left)
-                        self.assertIn(clip, {"idle", "shy", "angry", "tap", "wave", "look", "hop", "done"})
+                        if name in TAKES:
+                            self.assertEqual(clip, 'illustrated/' + name)
+                        else:
+                            self.assertIn(clip, {"idle", "shy", "angry", "tap", "wave", "look", "hop", "done"})
                         if clip not in archives:
                             archives[clip] = ZipFile(ROOT / (clip + ".zip"))
                             self.addCleanup(archives[clip].close)
@@ -108,10 +119,60 @@ class TestExpressions(unittest.TestCase):
                         if flip:
                             expected = expected.transformed(QTransform().scale(-1, 1))
                         self.assertEqual(player.frame.toImage(), expected.toImage())
-                        # Compare the delivered face, fringe, outfit and lower hair against
-                        # independently decoded project frames. The cookie sits below the eyes.
-                        for region in [(113, 100, 130, 95), (85, 277, 190, 56)]:
-                            self.assertEqual(frame.copy(*region).toImage(), expected.copy(*region).toImage())
+                        if name in TAKES:
+                            # No character layers, procedural expressions or prop overlays.
+                            self.assertEqual(frame.toImage(), expected.toImage())
+                        else:
+                            for region in [(113, 100, 130, 95), (85, 277, 190, 56)]:
+                                self.assertEqual(frame.copy(*region).toImage(), expected.copy(*region).toImage())
+
+    def test_distinct_native_actions_cannot_repackage_the_same_cels(self):
+        # Ignore speed, mirroring, direction and decorative overlays. The old
+        # "proud/happy", "joy/mastered" and "hurt/ignored" pairs failed this.
+        sources = {name: {source(name, i/FPS)[:2] for i in range(round(sec*FPS))}
+                   for name, sec in DURATION.items()}
+        for a, b in combinations(sources, 2):
+            common = sources[a] & sources[b]
+            self.assertLess(len(common)/len(sources[a] | sources[b]), .55, (a, b))
+
+    def test_new_sequences_play_every_cel_once_in_order(self):
+        self.assertEqual(len(TAKES), 49)
+        self.assertEqual({p.stem for p in (ROOT / 'illustrated').glob('*.zip')}, set(TAKES))
+        for name, take in TAKES.items():
+            with self.subTest(name=name):
+                self.assertEqual(take.count, 24)
+                self.assertEqual(FPS % take.rate, 0)
+                for left in (True, False):
+                    sequence = [source(name, tick / FPS, left)
+                                for tick in range(round(take.duration * FPS))]
+                    expected = [('illustrated/' + name, i, left and take.toward)
+                                for i in range(take.count) for _ in range(FPS // take.rate)]
+                    self.assertEqual(sequence, expected)
+                    self.assertEqual(source(name, take.duration, left), expected[-1])
+
+    def test_illustrated_cels_are_unique_transparent_complete_frames(self):
+        player = ActionClips()
+        self.addCleanup(player.reset)
+        seen = {}
+        with patch.object(player.accents, 'apply', side_effect=AssertionError('painted overlay')):
+            for name, take in TAKES.items():
+                for i in range(take.count):
+                    with self.subTest(name=name, cel=i):
+                        frame = player.expression(name, i / take.rate)
+                        self.assertIs(frame, player.frame)
+                        if not i:
+                            self.assertEqual(player.archive.namelist(), [str(n) for n in range(take.count)])
+                        img = frame.toImage()
+                        digest = sha256(img.constBits()).digest()
+                        self.assertNotIn(digest, seen, (name, i, seen.get(digest)))
+                        seen[digest] = (name, i)
+                        alpha = np.frombuffer(img.constBits(), dtype=np.uint8).reshape(360, 360, 4)[:, :, 3]
+                        self.assertGreater(np.count_nonzero(alpha > 125), 19000)
+                        self.assertLess(np.count_nonzero(alpha > 125), 72000)
+                        self.assertFalse(alpha[[0, -1], :].any() or alpha[:, [0, -1]].any())
+                        expected = QPixmap()
+                        self.assertTrue(expected.loadFromData(player.archive.read(str(i)), 'WEBP'))
+                        self.assertEqual(img, expected.toImage())
 
     def test_request_changes_at_native_cadence_in_both_directions(self):
         player = ActionClips()
@@ -230,6 +291,18 @@ class TestExpressions(unittest.TestCase):
         self.tick(.1)
         self.assertEqual(self.rig.clips.name, "start")
 
+    def test_rice_ball_and_yawn_use_the_illustrated_sequences_automatically(self):
+        self.rig.idle_behavior.force_action("stuffed")
+        self.tick(0)
+        self.assertEqual(self.rig.clips.name, "illustrated/stuffed")
+        self.tick(DURATION["stuffed"])
+        self.expr.before_bed = 2
+        with patch.object(AnimationEngine, "sleep_in_ms", new_callable=PropertyMock, return_value=10000):
+            self.tick(.05)
+            self.assertEqual(self.rig.clips.name, "illustrated/yawn")
+            self.tick(DURATION["yawn"])
+            self.assertFalse(self.expr.name)
+
     def test_new_idle_gesture_does_not_displace_nod(self):
         with patch.object(AnimationEngine, "sleep_in_ms", new_callable=PropertyMock, return_value=6500):
             self.rig.idle_behavior.force_action("stash")
@@ -262,6 +335,169 @@ class TestExpressions(unittest.TestCase):
         self.rig.show_pride()
         self.assertFalse(self.expr.name)
         self.assertIsNone(self.rig.clips.archive)
+
+    def auto_request(self):
+        self.window.move(350, 280)
+        self.far = self.window.mapToGlobal(QPoint(-240, 0))
+        self.expr.absence = ASK_AFTER - .1
+        self.tick(.15)
+        self.assertTrue(self.expr.initiated)
+        self.assertEqual(self.expr.name, 'request')
+        self.assertIsNotNone(self.expr.walk)
+
+    def test_unanswered_request_steps_back_and_does_not_delay_sleep(self):
+        with patch.object(self.engine, 'notify_user_activity') as reset:
+            self.auto_request()
+            origin = self.window.pos()
+            self.tick(STEP_SECONDS)
+            self.assertLess(self.window.x(), origin.x())
+            self.assertLessEqual(origin.x()-self.window.x(), 36)
+            self.tick(DURATION['request'])
+            self.assertEqual(self.expr.name, 'hurt')
+            scene(self.rig, 'listen')
+            self.assertEqual(self.expr.name, 'hurt')
+            self.tick(DURATION['hurt'])
+            self.tick(STEP_SECONDS)
+            self.assertEqual(self.window.pos(), origin)
+            self.assertFalse(self.expr.name)
+            self.expr.absence = 90.
+            self.tick(.04)
+            self.assertFalse(self.expr.name)
+            reset.assert_not_called()
+
+    def test_auto_request_contact_continues_and_can_be_interrupted(self):
+        self.auto_request()
+        self.tick(STEP_SECONDS)
+        self.tick(1.7)
+        pos = self.window.pos()
+        before = self.window._last_original_pixmap.toImage()
+        QTest.mouseClick(self.window, Qt.LeftButton, pos=self.point)
+        self.tick(0, self.window.mapToGlobal(self.point))
+        self.assertEqual(self.expr.name, 'nuzzle')
+        self.assertEqual(self.window._last_original_pixmap.toImage(), before)
+        self.tick(2.55)
+        self.assertEqual(self.expr.name, 'stay')
+        self.rig.set_work_mode(True)
+        self.tick(.2)
+        self.assertFalse(self.expr.name)
+        self.assertEqual(self.window.pos(), pos)
+
+    def test_never_walks_out_of_bounds_or_requests_while_busy(self):
+        self.window.move(self.window.screen().availableGeometry().topLeft())
+        self.far = self.window.mapToGlobal(QPoint(-200, 0))
+        self.expr.absence = ASK_AFTER
+        self.tick(.04)
+        self.assertEqual(self.expr.name, 'request')
+        self.assertIsNone(self.expr.walk)
+        self.expr.reset()
+        with patch.object(AnimationEngine, 'sleep_in_ms', new_callable=PropertyMock, return_value=6800):
+            self.expr.absence = ASK_AFTER
+            self.tick(.04)
+            self.assertFalse(self.expr.name)
+        self.rig.set_pomodoro('focus')
+        self.expr.absence = ASK_AFTER
+        self.tick(.05)
+        self.assertFalse(self.expr.name)
+        self.rig.set_pomodoro('idle')
+        self.expr.absence = ASK_AFTER
+        self.tick(31.)
+        self.assertFalse(self.expr.name)
+        self.tick(.04)
+        self.assertFalse(self.expr.name)
+
+    def test_illustrated_cheek_reactions_face_the_clicked_side(self):
+        for direction in (-1, 1):
+            self.rig.face.clear()
+            for name in ('dodge', 'counter'):
+                self.rig.touch_face('cheek', direction)
+                self.tick(.04)
+                self.assertEqual(self.expr.name, name)
+                self.assertEqual(self.rig.clips.key, ('illustrated/' + name, 0, direction > 0))
+
+    def test_cheeks_chain_and_hug(self):
+        for expected in ('dodge', 'counter', 'pout'):
+            QTest.mouseClick(self.window, Qt.LeftButton, pos=QPoint(75,86))
+            self.tick(.04)
+            self.assertEqual(self.expr.name, expected)
+        self.window._dismiss_speech_bubble()
+        self.expr.play('hug')
+        self.tick(.9)
+        QTest.mouseClick(self.window, Qt.LeftButton, pos=self.point)
+        self.tick(.04)
+        self.assertEqual(self.expr.name, 'blush')
+
+    def test_settles_after_landing_and_real_sleep_transitions(self):
+        self.engine.begin_drag()
+        self.rig.notify_drag_started()
+        self.engine.end_drag()
+        self.rig.notify_drag_ended()
+        self.tick(.25)
+        self.assertEqual(self.rig.clips.state, 'land')
+        self.tick(.4)
+        self.tick(.03)
+        self.assertEqual(self.expr.name, 'after_drop')
+        self.engine.set_state('sleep')
+        self.tick(.01)
+        self.tick(11.)
+        self.assertEqual(self.rig.clips.state, 'sleep')
+        self.assertEqual(self.rig.clips.name, 'illustrated/plush')
+        self.assertEqual(self.rig.clips.key, source('plush', 1.))
+        self.tick(19.)
+        self.assertEqual(self.rig.clips.key, source('dream', 1.))
+        self.assertFalse(self.expr.name)
+        self.tick(25.)
+        self.assertEqual(self.rig.clips.name, 'illustrated/turn')
+        self.assertEqual(self.engine.current_phase, 'sleep')
+        QTest.mouseClick(self.window, Qt.LeftButton, pos=self.point)
+        self.tick(.01)
+        self.assertEqual(self.expr.name, 'grumpy')
+
+    def test_events_dont_leak_out_of_browsing_or_replace_interaction(self):
+        self.rig.set_exploring(True)
+        during(self.rig, 'video')
+        self.tick(.2)
+        self.assertEqual(self.rig.clips.name, 'illustrated/video')
+        self.rig.set_exploring(False)
+        self.assertFalse(self.expr.browsing)
+        scene(self.rig, 'favorite')
+        self.tick(.04)
+        self.assertEqual(self.expr.name, 'favorite')
+        self.expr.play('request')
+        scene(self.rig, 'listen')
+        self.assertEqual(self.expr.name, 'request')
+        self.rig.set_enabled(False)
+        scene(self.rig, 'listen')
+        self.assertFalse(self.expr.name)
+
+    def test_discovery_reacts_to_evidence_without_inventing_a_preference(self):
+        for kind, words, detail, expected in (
+            ('metadata', '太精彩', '', None), ('transcript', '太精彩', '', 'exciting'),
+            ('transcript', '有点无聊', '', 'bored'), ('article', '惊呆了', '', 'shock'),
+            ('article', '不太喜欢', '', 'dislike'), ('article', '无语了', '', 'speechless'),
+            ('article', '好像见过', '', None), ('article', '好像见过', '尾巴', 'favorite')
+        ):
+            with self.subTest(kind=kind, words=words):
+                record = Discovery('鲸鱼', 'https://example.com', kind, '看到了鲸鱼', words,
+                                   video=VideoMoment() if kind == 'transcript' else None,
+                                   liked_detail=detail)
+                self.assertEqual(discovery_expression(record), expected)
+
+    def test_meal_offer_and_snack_reactions(self):
+        self.expr.play('offer')
+        self.tick(1.7)
+        QTest.mouseClick(self.window, Qt.LeftButton, pos=QPoint(70, 93))
+        self.tick(.04)
+        self.assertEqual(self.expr.name, 'joy')
+        for hiccup, expected in ((False, 'lick'), (True, 'full')):
+            self.rig.social.offer_snack()
+            self.tick(.05)
+            self.assertEqual(self.rig.clips.name, 'illustrated/eager')
+            self.rig.social.take_snack(QPoint(70, 88))
+            self.rig.social.hiccup = hiccup
+            self.tick(2.5)
+            self.tick(1.25)
+            self.assertEqual(self.expr.name, expected)
+            self.assertGreater(self.expr.meal_wait, 890)
 
     def test_background_tasks_do_not_awaken_or_interrupt(self):
         self.engine.set_state("sleep")

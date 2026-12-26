@@ -122,6 +122,10 @@ class Wishes:
         return self.db.execute("""SELECT * FROM wish_practice WHERE wish=? ORDER BY id DESC LIMIT 16""",
                                (ident,)).fetchall()
 
+    def practice_outcome(self, trial):
+        return self.db.execute("""SELECT p.verdict, w.state FROM wish_practice p
+                JOIN wishes w ON w.id=p.wish WHERE p.id=?""", (trial,)).fetchone()
+
     def searches(self, ident):
         return self.db.execute("""SELECT s.*,o.title,o.state FROM wish_searches s JOIN outings o ON s.outing=o.id
                                 WHERE s.wish=? ORDER BY s.outing DESC LIMIT 6""", (ident,)).fetchall()

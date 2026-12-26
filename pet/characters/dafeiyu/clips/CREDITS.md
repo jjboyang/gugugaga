@@ -33,9 +33,67 @@
 
 ## 鲸鲸动作
 
-12 个动作沿用本目录原有的 360 × 360 透明整帧和上方署名、许可。动作编排在 `pet/motion/expression_frames.py` 中。角色素材源帧率为 24 fps，播放时按动作节奏选帧，部分动作按方向做整帧镜像。小鱼干复用现有喂食道具。汗滴、爱心、喷嚏线等由播放器叠加到副本上，原素材和帧缓存保持不变。
+上面的 20 个基础包保持原样。下列衍生素材和预览沿用相同署名与 CC BY-NC-SA 4.0 许可。
 
-| 动作 | 使用原片段 |
+### 49 组新绘序列
+
+以项目原有待机、挥手和坐姿睡眠画面为参考，用 AI 绘制完整角色序列。每组原画按 6 列、4 行排列，从左到右逐行读。切分时保留角色与道具的透明边缘，整张等比缩放到 360 × 360 透明画布，并按脚底或坐姿对齐。每个 `illustrated/<名称>.zip` 含 24 张独立 WebP 图，内部编号为 `0` 至 `23`，无扩展名。播放时按时间直接读取整帧，部分互动会根据鼠标方向整体镜像。
+
+| 分组 | 动作 | 素材包 | 点播帧率 |
+| --- | --- | --- | --- |
+| 自己玩 | 揉肚子 | `belly.zip` | 12 fps |
+| 自己玩 | 挠痒痒 | `scratch.zip` | 12 fps |
+| 自己玩 | 吹泡泡 | `bubbles.zip` | 12 fps |
+| 自己玩 | 数手指 | `count.zip` | 12 fps |
+| 自己玩 | 东倒西歪 | `sway.zip` | 12 fps |
+| 自己玩 | 照镜子 | `mirror.zip` | 12 fps |
+| 自己玩 | 整理自己 | `tidy.zip` | 12 fps |
+| 想找你 | 躲手 | `dodge.zip` | 16 fps |
+| 想找你 | 戳回来 | `counter.zip` | 16 fps |
+| 想找你 | 求抱抱 | `hug.zip` | 12 fps |
+| 想找你 | 放下后理裙子 | `after_drop.zip` | 16 fps |
+| 想找你 | 舍不得 | `stay.zip` | 12 fps |
+| 小馋猫 | 嘴里塞满 | `stuffed.zip` | 12 fps |
+| 小馋猫 | 舔嘴 | `lick.zip` | 12 fps |
+| 小馋猫 | 吃撑了 | `full.zip` | 12 fps |
+| 小馋猫 | 等饭 | `meal.zip` | 12 fps |
+| 小馋猫 | 分你一口 | `offer.zip` | 12 fps |
+| 小心思 | 开心 | `happy.zip` | 12 fps |
+| 小心思 | 狂喜 | `joy.zip` | 16 fps |
+| 小心思 | 委屈 | `hurt.zip` | 12 fps |
+| 小心思 | 嫌弃 | `dislike.zip` | 12 fps |
+| 小心思 | 疑惑 | `puzzled.zip` | 12 fps |
+| 小心思 | 恍然大悟 | `aha.zip` | 16 fps |
+| 小心思 | 期待 | `eager.zip` | 12 fps |
+| 小心思 | 害羞 | `blush.zip` | 12 fps |
+| 小心思 | 震惊 | `shock.zip` | 16 fps |
+| 小心思 | 无语 | `speechless.zip` | 12 fps |
+| 小心思 | 憋笑 | `giggle.zip` | 16 fps |
+| 小心思 | 失落 | `lost.zip` | 12 fps |
+| 小心思 | 不服气 | `defiant.zip` | 12 fps |
+| 发现与成长 | 看视频 | `video.zip` | 12 fps |
+| 发现与成长 | 看到精彩处 | `exciting.zip` | 12 fps |
+| 发现与成长 | 看得无聊 | `bored.zip` | 12 fps |
+| 发现与成长 | 发现喜欢的东西 | `favorite.zip` | 12 fps |
+| 发现与成长 | 听音乐 | `listen.zip` | 12 fps |
+| 发现与成长 | 认真学习 | `study.zip` | 12 fps |
+| 发现与成长 | 遇到难题 | `stuck.zip` | 12 fps |
+| 发现与成长 | 学会新本领 | `mastered.zip` | 12 fps |
+| 发现与成长 | 练习失败 | `failed.zip` | 12 fps |
+| 发现与成长 | 回忆 | `recall.zip` | 12 fps |
+| 发现与成长 | 想分享 | `invite.zip` | 12 fps |
+| 发现与成长 | 分享没人回应 | `ignored.zip` | 12 fps |
+| 睡前和醒来 | 打哈欠 | `yawn.zip` | 12 fps |
+| 睡前和醒来 | 揉眼睛 | `rub.zip` | 12 fps |
+| 睡前和醒来 | 强撑不睡 | `resist.zip` | 12 fps |
+| 睡前和醒来 | 抱玩具睡 | `plush.zip` | 12 fps |
+| 睡前和醒来 | 做美梦 | `dream.zip` | 12 fps |
+| 睡前和醒来 | 翻身 | `turn.zip` | 12 fps |
+| 睡前和醒来 | 起床气 | `grumpy.zip` | 12 fps |
+
+### 12 个原有动作
+
+| 动作 | 基础片段 |
 | --- | --- |
 | 偷偷看你、假装没看你 | idle |
 | 求摸摸、开心蹭蹭 | tap |
@@ -46,4 +104,6 @@
 | 发呆回神 | look |
 | 小鸡啄米 | hop |
 
-动作时长和触发条件在 `pet/motion/expressions.py` 中。更新编排后运行 `python -m unittest discover -s tests -p "test_expressions.py"`，检查角色取帧、贴图和鼠标衔接。
+主动靠近和走回原位使用 `walk.zip`。原有互动的零食、爱心等效果仍由 `pet/motion/expression_frames.py` 处理。新增的 49 组直接返回素材帧，跳过这一步。
+
+分组、播放速率和方向见 `pet/motion/repertoire.py`，触发条件见 `pet/motion/expressions.py`。替换画稿后运行 `python -m unittest discover -s tests -p "test_expressions.py"` 检查图像内容、顺序、透明边缘和鼠标衔接。

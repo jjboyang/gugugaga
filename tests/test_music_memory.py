@@ -215,6 +215,16 @@ class MusicMemoryTests(unittest.TestCase):
             self.memory.panel.refresh()
             self.assertFalse(self.memory.panel.qq_music_setup.isVisible())
 
+    def test_listen_gesture_requires_confirmation_and_skips_quick_changes(self):
+        first = PlayingTrack("第一首", "歌手", "player")
+        second = PlayingTrack("第二首", "歌手", "player")
+        start = datetime(2026, 11, 24, 18, 30)
+        gestures = []
+        self.memory.listening.connect(lambda: gestures.append(self.memory.previous.track))
+        for i, song in enumerate([first, second, second, second, None, first, first]):
+            self.memory._record(Observation(song, start + timedelta(seconds=4*i), 4*i))
+        self.assertEqual(gestures, [second, first])
+
     def test_day_rollover_deduplicates_plays_and_filters_a_quick_skip(self):
         track = PlayingTrack("晚上的歌", "歌手", "player")
         skip = PlayingTrack("一划而过", "歌手", "player")

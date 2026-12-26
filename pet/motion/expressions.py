@@ -5,9 +5,12 @@ the phase, sends an invitation, or resets the idle-to-sleep timer on hover.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from datetime import datetime
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import QMenu
+
+from pet.motion.repertoire import MENU, TAKES
 
 FPS = 48
 DURATION = {
@@ -15,13 +18,68 @@ DURATION = {
     "pout": 3.25, "proud": 2.75, "guilty": 2.75, "fidget": 4.0, "nod": 3.75,
     "sneeze": 2.5, "stash": 4.5,
 }
-DIRECTIONAL = {"peek", "aloof", "request", "nuzzle", "pout"}
-IDLE_WEIGHTS = {"daze": 5, "peek": 6, "fidget": 5, "sneeze": 1, "stash": 2}
-MENU = {
-    "自己玩": {"发呆回神": "daze", "玩手指": "fidget", "打喷嚏": "sneeze", "小鸡啄米": "nod"},
-    "想找你": {"偷偷看你": "peek", "假装没看你": "aloof", "求摸摸": "request", "开心蹭蹭": "nuzzle"},
-    "小心思": {"鼓脸生闷气": "pout", "得意": "proud", "心虚": "guilty", "偷藏零食和护食": "stash"},
+DURATION.update({name: take.duration for name, take in TAKES.items()})
+DIRECTIONAL = {"peek", "aloof", "request", "nuzzle", "pout"} | {
+    name for name, take in TAKES.items() if take.toward
 }
+IDLE_WEIGHTS = {
+    "daze": 5, "peek": 6, "fidget": 5, "sneeze": 1, "stash": 2,
+    "belly": 2, "scratch": 2, "bubbles": 2, "count": 2, "sway": 2, "mirror": 1,
+    "tidy": 2, "offer": 1, "stuffed": 1, "giggle": 1, "happy": 2, "puzzled": 1, "recall": 1,
+}
+ASK_AFTER = 50.0
+ASK_COOLDOWN = 180.0
+STEP_SECONDS = 1.35
+
+
+def scene(rig, name, bubble=None):
+    """Deliver a short reaction to the active default player only."""
+    player = getattr(rig, 'expressions', None)
+    if player is not None:
+        player.react(name, bubble)
+
+
+def during(rig, name):
+    player = getattr(rig, 'expressions', None)
+    if player is not None and rig._exploring:
+        player.browsing = name
+
+
+def discovery_expression(discovery):
+    """Illustrate the recorded reaction without writing new judgements to memory."""
+    if discovery.evidence_kind == 'metadata':
+        return None
+    if discovery.liked_detail:
+        return 'favorite'
+    text = discovery.reaction
+    if any(word in text for word in ('有点无聊', '看困了', '看得犯困', '没什么意思')):
+        return 'bored'
+    if any(word in text for word in ('我不喜欢', '不太喜欢', '不合胃口')):
+        return 'dislike'
+    if any(word in text for word in ('无语了', '说不出话', '不知道说什么')):
+        return 'speechless'
+    if any(word in text for word in ('吓了我一跳', '太震惊', '惊呆了')):
+        return 'shock'
+    if discovery.video and (discovery.share_need or '太精彩' in text):
+        return 'exciting'
+    if discovery.followup_answer:
+        return 'aha'
+    return None
+
+
+def practice_result(rig, book, trial):
+    """Use the recorded verdict, distinguishing a passing trial from mastery."""
+    if not trial or not getattr(rig, 'expressions', None):
+        return
+    outcome = book.practice_outcome(trial)
+    if outcome:
+        verdict, state = outcome
+        if verdict == 'pass':
+            scene(rig, 'mastered' if state == 'mastered' else 'aha')
+        elif verdict == 'fail':
+            scene(rig, 'failed')
+        elif verdict == 'review':
+            scene(rig, 'eager')
 
 
 class Expressions:
@@ -37,7 +95,12 @@ class Expressions:
         self.stop()
         self.pressed = None
         self.hover = self.cooldown = 0.0
-        self.nodded = self.head_latched = False
+        self.nodded = self.head_latched = self.sleepy = False
+        self.absence = self.ask_wait = self.meal_wait = 0.0
+        self.after_drop = self.just_woke = False
+        self.before_bed = 0
+        self.browsing = ''
+        self.last_food = ''
         if self.menu:
             self.menu.close()
 
@@ -50,6 +113,8 @@ class Expressions:
         self.hover = 0.0
         self.was_far = self.approached = False
         self.bubble = None
+        self.initiated = False
+        self.origin = self.walk = None
 
     def start(self, name, side=1, *, from_age=None, bubble=None):
         self.stop()
@@ -61,6 +126,45 @@ class Expressions:
         self.rig.idle_behavior.finish_action()
         if name in ("request", "nuzzle"):
             self.cooldown = 22.0
+
+    def react(self, name, bubble=None):
+        rig = self.rig
+        if (rig.enabled and rig.engine.current_phase == 'idle' and not rig._exploring
+                and not (self.window._dragging or self.window._left_down or rig.call or rig.face.kind
+                         or rig.social.kind or rig._exploration_gesture or rig.idle_behavior.active)
+                and not rig._idle_blocked(allowed_speech=bubble)
+                and self.name not in ('request', 'nuzzle', 'hug', 'stash') and not self.reactive
+                and self.origin is None and not self.walk):
+            rig._exploration_elapsed = None
+            self.start(name, bubble=bubble)
+
+    def _seek(self, cursor, side):
+        self.start('request', side)
+        self.initiated = True
+        self.absence, self.ask_wait = 0., ASK_COOLDOWN
+        # Stay on the current screen and leave room between the pointer and
+        # the pet. A press or drag cancels the return trip at the visible spot.
+        w = self.window
+        gap = abs(cursor.x()-w.frameGeometry().center().x()) - .65*w.width()
+        room = self.rig._walk_room()[int(side > 0)]
+        distance = round(min(36, .23*w.width(), gap, room))
+        if distance >= 8:
+            self.origin = w.pos()
+            self.walk = (self.origin, side*distance, 0., False)
+
+    def _step(self, dt):
+        start, distance, elapsed, returning = self.walk
+        elapsed += dt
+        u = min(1., elapsed/STEP_SECONDS)
+        progress = u*u*(3-2*u)
+        target = start + QPoint(round(distance*progress), 0)
+        screen = self.window.screen()
+        if screen is not None and screen.availableGeometry().contains(
+                self.window.frameGeometry().translated(target-self.window.pos())):
+            self.window.move(target)
+        self.walk = (start, distance, elapsed, returning) if u < 1 else None
+        if not self.walk and returning:
+            self.stop()
 
     def show_menu(self):
         if not self.rig.enabled:
@@ -108,15 +212,32 @@ class Expressions:
 
     def press(self):
         # Record before PetWindow resets the idle scheduler on mouse-down.
-        self.pressed = (self.name, self.side, self.age) if self.name else None
+        self.pressed = (self.name, self.side, self.age) if self.name and not self.walk else None
+        self.just_woke = (self.rig.engine.current_phase == "sleep"
+                          and self.rig.clips.state == "sleep" and self.rig.clips.age >= 4)
+        self.absence = 0.
 
     def touch(self, region, side, covered=False):
         previous, direction, age = self.pressed or ("", 1, 0)
         self.pressed = None
+        # PetWindow emits the body notification before the head notification.
+        # A body reaction already selected on this release takes priority.
+        if self.reactive and self.name in ('blush', 'joy', 'guilty') and region == 'head':
+            return True
         if previous == "stash" and 1.05 <= age <= 3.62 and region != "head":
             self.start("guilty", from_age=age)
         elif covered:
             self.start("pout", side, bubble=self.window._speech_popup)
+        elif self.just_woke:
+            self.just_woke = False
+            self.start("grumpy")
+        elif previous == 'offer' and region != 'head':
+            self.start('joy')
+        elif previous == 'hug':
+            self.start('blush')
+        elif region == 'cheek':
+            # The new cels shield and poke on the viewer's left by default.
+            self.start('counter' if len(self.rig.face.cheek_times) == 2 else 'dodge', -side)
         elif region == "head":
             self.start("nuzzle", direction if previous == "request" else side,
                        from_age=age if previous == "request" else None)
@@ -129,9 +250,16 @@ class Expressions:
         rig = self.rig
         self.cooldown = max(0, self.cooldown - dt)
         remaining = rig.engine.sleep_in_ms
+        self.ask_wait = max(0., self.ask_wait-dt)
+        self.meal_wait = max(0., self.meal_wait-dt)
         if remaining < 0 or remaining > 4000:
             self.nodded = False
+        if remaining < 0 or remaining > 11500:
+            self.sleepy = False
         if busy or rig._idle_blocked(allowed_speech=self.bubble, allow_mouse_hold=True):
+            self.absence = 0.
+            self.after_drop = False
+            self.last_food = ''
             self.stop()
             return
         if self.window._left_down:
@@ -141,6 +269,10 @@ class Expressions:
         x, y = point.x() / self.window.width(), point.y() / self.window.height()
         near = (x-.5)**2 + (y-.48)**2 < .48**2
         side = -1 if x < .5 else 1
+        self.absence += dt
+        if self.walk:
+            self._step(dt)
+            return
         if self.name:
             previous_age = self.age
             self.age += dt
@@ -154,7 +286,26 @@ class Expressions:
                 if self.approached and self.age < 2.22:
                     self.age = min(2.22, self.age + 1.5*dt)
             if self.age >= DURATION[self.name]:
-                self.stop()
+                origin = self.origin
+                if self.name == 'request' and self.initiated:
+                    self.start('hurt')
+                    self.origin = origin
+                elif self.name == 'hurt' and origin is not None:
+                    self.walk = (self.window.pos(), origin.x()-self.window.x(), 0., True)
+                elif self.name == 'hug':
+                    self.start('lost')
+                elif self.name == 'nuzzle' and self.reactive and not near:
+                    self.start('stay', side)
+                else:
+                    self.stop()
+            return
+        if self.after_drop and self.rig.clips.state == 'idle':
+            self.after_drop = False
+            self.start('after_drop')
+            return
+        if self.last_food:
+            name, self.last_food = self.last_food, ''
+            self.start(name)
             return
         if not quiet or dt > .5:
             self.hover = 0
@@ -163,6 +314,12 @@ class Expressions:
             self.nodded = True
             self.start("nod")
             return
+        if 9600 <= remaining <= 11000 and rig.engine.idle_sleep_ms >= 15000 and not self.sleepy:
+            self.sleepy = True
+            sleepy_actions = ('rub', 'resist', 'yawn')
+            self.start(sleepy_actions[self.before_bed % len(sleepy_actions)])
+            self.before_bed += 1
+            return
         on_head = .27 <= x <= .73 and .18 <= y < .48
         if not on_head:
             self.head_latched = False
@@ -170,7 +327,21 @@ class Expressions:
         if self.hover >= .85:
             self.head_latched = True
             self.start("request", side)
+        elif (not near and self.absence >= ASK_AFTER and not self.ask_wait and not self.cooldown
+              and (remaining < 0 or remaining > 20000)):
+            self._seek(cursor, side)
+
+    def idle_choice(self, name):
+        # Keep meal anticipation out of the general idle lottery at night.
+        if name == 'belly' and not self.meal_wait and datetime.now().hour in (7, 8, 11, 12, 17, 18):
+            self.meal_wait = 900.
+            return 'meal'
+        return name
 
     def frame(self):
+        if self.walk:
+            _, distance, elapsed, _ = self.walk
+            step = int(64*elapsed/STEP_SECONDS)
+            return self.rig.clips._sample('walk', 8+step if step < 34 else 141+step, distance > 0)
         left = self.side < 0 and self.name in DIRECTIONAL
         return self.rig.clips.expression(self.name, self.age, left, self.from_age)

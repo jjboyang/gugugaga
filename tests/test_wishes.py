@@ -21,6 +21,7 @@ from pet.growth.wishes import local_day
 from pet.life.controller import LifeController
 from pet.life.listening import Song
 from pet.life.planner import Mood
+from pet.motion.expressions import practice_result
 from pet.music.music_history import MusicMemory
 from pet.window import PetWindow
 
@@ -354,6 +355,15 @@ class WishesTests(TestCase):
         self.assertIsNone(self.b.plan(["web"], self.tomorrow, ident=wid))
         self.b.retry(wid)
         self.assertTrue(self.b.plan(["web"], self.tomorrow, ident=wid))
+
+    def test_practice_reaction_distinguishes_first_pass_and_mastery(self):
+        rig = MagicMock()
+        ready(self.d, self.now)
+        trial = self.b.next_practice(self.now)
+        practice_result(rig, self.b, trial)
+        rig.expressions.react.assert_called_once_with('aha', None)
+        practice_result(rig, self.b, self.b.next_practice(self.tomorrow))
+        rig.expressions.react.assert_called_with('mastered', None)
 
     def test_cross_day_png_persists_and_forgetting_invalidates(self):
         wid, oid = ready(self.d, self.now)

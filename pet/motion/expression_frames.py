@@ -1,4 +1,4 @@
-"""Timeline for the default player's 360 px clips. Each pose is a single native cel."""
+"""Indexed playback and continuity between the original linked clips."""
 from __future__ import annotations
 
 from math import sin, pi
@@ -7,6 +7,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 
 from pet.motion.social_gestures import fish_snack
+from pet.motion.repertoire import TAKES as SCENES
 
 # In tap.zip, 55 and 61 are exact duplicates of their predecessors. Play
 # the lift at native cadence, rock once with both hands up, then settle.
@@ -50,6 +51,8 @@ def _position(t, points):
 
 def source(name, t, left=False, from_age=None):
     """Return archive, frame, reflection. An interruption resumes at the visible pose."""
+    if name in SCENES:
+        return SCENES[name].sample(t, left)
     before = None
     if from_age is not None:
         before = source(PREVIOUS[name], from_age, left)[1]
@@ -121,7 +124,7 @@ def _snack(p, index, amount, snack):
 
 
 class Accents:
-    """Small independent marks and the existing snack. Never repaint the character."""
+    """Small effects for legacy clips only. Illustrated sequences bypass this class."""
     def __init__(self):
         self.snack = None
 

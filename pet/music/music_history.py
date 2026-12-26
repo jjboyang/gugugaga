@@ -12,7 +12,7 @@ import sys
 from threading import Thread
 import time
 
-from PySide6.QtCore import QObject, QTimer, Qt
+from PySide6.QtCore import QObject, QTimer, Qt, Signal
 from PySide6.QtWidgets import QComboBox, QDialog, QHBoxLayout
 
 from pet.diagnostics import diagnostics
@@ -148,12 +148,15 @@ class Observation:
 
 
 class MusicMemory(QObject):
+    listening = Signal()
+
     def __init__(self, window, *, path=None):
         super().__init__(window)
         self.window = window
         self.panel = None
         self.error = ""
         self.is_pet_playback = None
+        self._announced = None
         self.previous = None
         self.next_poll = 0.0
         self.poll_in_progress = False
@@ -211,10 +214,14 @@ class MusicMemory(QObject):
         previous, self.previous = self.previous, observation
         track = observation.track
         if previous is None or track is None or previous.track is None or previous.track.playback_id != track.playback_id:
+            self._announced = None
             return
         elapsed = observation.monotonic - previous.monotonic
         if not 0 < elapsed <= 16:
             return
+        if self._announced != track.playback_id:
+            self._announced = track.playback_id
+            self.listening.emit()
         day = observation.wall.date().isoformat()
         previous_day = previous.wall.date().isoformat()
         if day != previous_day:

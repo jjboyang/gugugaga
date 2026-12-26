@@ -548,6 +548,8 @@ class RigAnimator(QObject):
         if active == self._exploring:
             return
         self._exploring = active
+        if self.expressions:
+            self.expressions.browsing = ''
         if active:
             self._exploration_elapsed = 0.0
         elif not self.can_show_exploration(browsing=True):
@@ -631,7 +633,8 @@ class RigAnimator(QObject):
             self.face.clear()
             self.social.clear()
             if not (self.expressions and self.expressions.pressed
-                    and self.expressions.pressed[0] == "stash" and self.expressions.touch("body", 1)):
+                    and self.expressions.pressed[0] in ("stash", "offer", "hug")
+                    and self.expressions.touch("body", 1)):
                 self.clips.react("tap")
             self.motion.tap()
 
@@ -641,6 +644,9 @@ class RigAnimator(QObject):
         self.call = None
         if self.expressions:
             self.expressions.stop()
+            self.expressions.absence = 0.
+            self.expressions.after_drop = False
+            self.expressions.last_food = ''
         self.idle_behavior.notify_activity()
         self.motion.cancel_idle_actions()
         self._walk_origin = None
@@ -659,6 +665,8 @@ class RigAnimator(QObject):
     def notify_drag_ended(self):
         if self.enabled:
             self.motion.end_drag()
+            if self.expressions:
+                self.expressions.after_drop = True
             self._last_tick = time.monotonic()
             self._paint(0.0)
 
@@ -706,7 +714,11 @@ class RigAnimator(QObject):
                                           or self._idle_blocked(allow_mouse_hold=self.window.rice_visible)):
             self.social.clear()
         if self.social.kind:
+            feeding = self.social.kind == 'eat'
             self.social.advance(elapsed, cursor)
+            if feeding and not self.social.kind and self.expressions:
+                self.expressions.last_food = 'full' if self.social.hiccup else 'lick'
+                self.expressions.meal_wait = 900.
         interacting = bool(self.call or self.face.kind or self.social.kind)
         browsing_time = self._advance_browsing(elapsed)
         exploring = browsing_time is not None
@@ -754,7 +766,7 @@ class RigAnimator(QObject):
                 if 0 < self.engine.sleep_in_ms < 1000 * (duration + DURATION["nod"] + .15):
                     cue = self.idle_behavior.cancel()
             if expressions and cue.action in IDLE_WEIGHTS:
-                expressions.start(cue.action, -1 if pointer[0] < 0 else 1)
+                expressions.start(expressions.idle_choice(cue.action), -1 if pointer[0] < 0 else 1)
                 expressions.was_far = not self.window.frameGeometry().contains(cursor)
                 cue = IdleCue()
             if cue.action == "rice" and not cue.finished:
@@ -774,6 +786,8 @@ class RigAnimator(QObject):
                 or phase not in {"idle", "sleep"}
                 or (pomodoro and self.pomodoro_mode == "focus_done")):
             interval = self.ACTIVE_FRAME_MS
+        elif phase == "sleep" and self.use_clips and not paused and self.clips.sleep_gesture():
+            interval = self.MODE_FRAME_MS
         elif phase == "sleep" or paused:
             interval = self.QUIET_FRAME_MS
         elif exploring or pomodoro or (work and self.work_action):
@@ -811,6 +825,11 @@ class RigAnimator(QObject):
             elif exploring:
                 state = "browsing"
             clip = expressions.frame() if expressions and expressions.name else None
+            if clip is None and gesture and gesture.action == 'wave':
+                clip = self.clips.expression('invite', gesture.elapsed * DURATION['invite']/gesture.duration)
+            if clip is None and exploring and expressions.browsing and not (self.work_mode or self.pomodoro_mode != 'idle'):
+                name = expressions.browsing
+                clip = self.clips.expression(name, browsing_time % DURATION[name])
             if clip is None:
                 clip = self.clips.play(state, elapsed, cue, self.social)
             if clip is not None:
