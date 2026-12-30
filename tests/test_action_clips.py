@@ -2,11 +2,15 @@ import os
 import unittest
 from types import SimpleNamespace
 
+import numpy as np
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 
 from pet.motion.action_clips import ActionClips, ROOT
 from pet.motion.idle_behavior import IdleCue
+from pet.motion.repertoire import FPS, TAKES
+from pet.motion.sleep_timeline import INTRO, PERIOD, SCENES, sleep_source
 
 
 class ClipTests(unittest.TestCase):
@@ -48,6 +52,45 @@ class ClipTests(unittest.TestCase):
         self.assertEqual(self.clips.state, "land")
         self.step("idle", 1)
         self.assertEqual(self.clips.name, "idle")
+
+    def test_every_sleep_gesture_joins_quiet_breaths_on_the_correct_side(self):
+        for period in range(2):
+            flipped = False
+            for at, name in SCENES:
+                age = INTRO + period * PERIOD + at
+                end = age + TAKES[name].duration
+                with self.subTest(age=age, name=name):
+                    clip, index, side = sleep_source(age - 1/FPS)
+                    self.assertEqual((clip, side), ('sleep', flipped))
+                    self.assertTrue(index <= 10 or index >= 230)
+                    self.assertEqual(sleep_source(age), ('illustrated/' + name, 0, flipped))
+                    self.assertEqual(sleep_source(end - 1/FPS), ('illustrated/' + name, 23, flipped))
+                    if name == 'turn':
+                        flipped = not flipped
+                    self.assertEqual(sleep_source(end), ('sleep', 4, flipped))
+                    self.assertEqual(sleep_source(end + 1)[2], flipped)
+                    self.assertLess(sleep_source(end + 1)[1], 40)
+            self.assertFalse(flipped)
+
+    def test_sleep_silhouettes_match_on_both_sides_of_each_cut(self):
+        def silhouette(age):
+            img = self.clips._sample(*sleep_source(age)).toImage()
+            return np.frombuffer(img.constBits(), dtype=np.uint8).reshape(-1, 4)[:, 3] > 127
+
+        for at, name in SCENES:
+            for cut in (INTRO + at, INTRO + at + TAKES[name].duration):
+                before, after = silhouette(cut - 1/FPS), silhouette(cut)
+                overlap = np.count_nonzero(before & after) / np.count_nonzero(before | after)
+                self.assertGreater(overlap, .90, (name, cut))
+
+    def test_wake_starts_on_the_side_of_the_last_turn(self):
+        self.step('sleep')
+        self.step('sleep', INTRO + 53)
+        self.assertTrue(self.clips.key[2])
+        self.step('idle')
+        self.assertEqual(self.clips.key, ('wake', 0, True))
+        self.step('idle', 4)
+        self.assertFalse(self.clips.key[2])
 
     def test_work_loop_and_release(self):
         for mode in ("typing", "scroll"):

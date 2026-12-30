@@ -108,6 +108,9 @@ class FourTapAngerTests(unittest.TestCase):
             timer.stop()
         self.window.close()
         self.window.deleteLater()
+        # The mocked event loop never flushes deferred deletes. Dispose of the
+        # window and its child timers before the next test processes events.
+        QApplication.sendPostedEvents(self.window, QEvent.DeferredDelete)
 
     def tap_head(self):
         # Above the belly region, so rapid clicks test anger rather than the

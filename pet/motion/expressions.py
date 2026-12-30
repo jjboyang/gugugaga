@@ -10,9 +10,9 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import QMenu
 
-from pet.motion.repertoire import MENU, TAKES
+from pet.motion.repertoire import FPS, MENU, TAKES
+from pet.motion.sleep_timeline import GESTURES, PREVIEW_EXTRA, preview_source
 
-FPS = 48
 DURATION = {
     "daze": 3.75, "peek": 3.25, "aloof": 2.5, "request": 3.5, "nuzzle": 2.5,
     "pout": 3.25, "proud": 2.75, "guilty": 2.75, "fidget": 4.0, "nod": 3.75,
@@ -41,8 +41,9 @@ def scene(rig, name, bubble=None):
 
 def during(rig, name):
     player = getattr(rig, 'expressions', None)
-    if player is not None and rig._exploring:
+    if player is not None and rig._exploring and player.browsing != name:
         player.browsing = name
+        player.browsing_age = 0.
 
 
 def discovery_expression(discovery):
@@ -100,6 +101,7 @@ class Expressions:
         self.after_drop = self.just_woke = False
         self.before_bed = 0
         self.browsing = ''
+        self.browsing_age = 0.
         self.last_food = ''
         if self.menu:
             self.menu.close()
@@ -114,6 +116,8 @@ class Expressions:
         self.was_far = self.approached = False
         self.bubble = None
         self.initiated = False
+        self.sleep_preview = False
+        self.finishing_browse = False
         self.origin = self.walk = None
 
     def start(self, name, side=1, *, from_age=None, bubble=None):
@@ -133,10 +137,31 @@ class Expressions:
                 and not (self.window._dragging or self.window._left_down or rig.call or rig.face.kind
                          or rig.social.kind or rig._exploration_gesture or rig.idle_behavior.active)
                 and not rig._idle_blocked(allowed_speech=bubble)
-                and self.name not in ('request', 'nuzzle', 'hug', 'stash') and not self.reactive
-                and self.origin is None and not self.walk):
+                and (not self.name or self.finishing_browse)):
             rig._exploration_elapsed = None
             self.start(name, bubble=bubble)
+
+    def browsing_frame(self, dt):
+        # Begin at pickup even when the task changes late in an outing. Keep
+        # the book, headset or screen in hand until the task actually ends.
+        take = TAKES[self.browsing]
+        start, end = take.ends[6] / FPS, take.ends[17] / FPS
+        self.browsing_age += min(dt, .10)
+        if self.browsing_age >= end:
+            self.browsing_age = start + (self.browsing_age - end) % (end - start)
+        return self.rig.clips.expression(self.browsing, self.browsing_age)
+
+    def finish_browsing(self):
+        name, self.browsing = self.browsing, ''
+        rig = self.rig
+        if (name and self.browsing_age and not self.name and not rig._exploring
+                and rig.engine.current_phase == 'idle' and not rig.work_mode
+                and rig.pomodoro_mode == 'idle' and rig.can_show_exploration()):
+            rig._exploration_elapsed = None
+            self.start(name)
+            self.age = self.browsing_age
+            self.finishing_browse = True
+        self.browsing_age = 0.
 
     def _seek(self, cursor, side):
         self.start('request', side)
@@ -201,6 +226,7 @@ class Expressions:
         # In menu previews start with the hair bow on the same side as idle.
         side = -1 if name in ("request", "nuzzle", "pout") else 1
         self.start(name, side, bubble=self.window._speech_popup)
+        self.sleep_preview = name in GESTURES
 
     def proud(self, bubble=None):
         rig = self.rig
@@ -285,7 +311,7 @@ class Expressions:
                     self.approached = True
                 if self.approached and self.age < 2.22:
                     self.age = min(2.22, self.age + 1.5*dt)
-            if self.age >= DURATION[self.name]:
+            if self.age >= DURATION[self.name] + (PREVIEW_EXTRA if self.sleep_preview else 0):
                 origin = self.origin
                 if self.name == 'request' and self.initiated:
                     self.start('hurt')
@@ -339,6 +365,8 @@ class Expressions:
         return name
 
     def frame(self):
+        if self.sleep_preview:
+            return self.rig.clips._sample(*preview_source(self.name, self.age))
         if self.walk:
             _, distance, elapsed, _ = self.walk
             step = int(64*elapsed/STEP_SECONDS)

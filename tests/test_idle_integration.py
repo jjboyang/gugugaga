@@ -79,6 +79,9 @@ class IdleIntegrationTests(unittest.TestCase):
             timer.stop()
         window.close()
         window.deleteLater()
+        # The mocked event loop never flushes deferred deletes. Dispose of the
+        # window and its child timers before the next test processes events.
+        QApplication.sendPostedEvents(window, QEvent.DeferredDelete)
         QApplication.processEvents()
 
     def paint(self, seconds=0.1):

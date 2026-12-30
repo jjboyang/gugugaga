@@ -39,57 +39,59 @@
 
 以项目原有待机、挥手和坐姿睡眠画面为参考，用 AI 绘制完整角色序列。每组原画按 6 列、4 行排列，从左到右逐行读。切分时保留角色与道具的透明边缘，整张等比缩放到 360 × 360 透明画布，并按脚底或坐姿对齐。每个 `illustrated/<名称>.zip` 含 24 张独立 WebP 图，内部编号为 `0` 至 `23`，无扩展名。播放时按时间直接读取整帧，部分互动会根据鼠标方向整体镜像。
 
-| 分组 | 动作 | 素材包 | 点播帧率 |
+本次重新绘制了翻身、抱玩具睡、做美梦、起床气、东倒西歪和听音乐。以原版待机和睡眠为基准，在打包时统一 49 组蓝发中间色和透明边缘。角色与道具仍是完整的透明画稿。运行时只按 `pet/motion/repertoire.py` 中每张画稿的停留时间取帧。下表为单次动作本身的时长，点播睡姿的入睡、安顿和起身另计。
+
+| 分组 | 动作 | 素材包 | 动作时长 |
 | --- | --- | --- | --- |
-| 自己玩 | 揉肚子 | `belly.zip` | 12 fps |
-| 自己玩 | 挠痒痒 | `scratch.zip` | 12 fps |
-| 自己玩 | 吹泡泡 | `bubbles.zip` | 12 fps |
-| 自己玩 | 数手指 | `count.zip` | 12 fps |
-| 自己玩 | 东倒西歪 | `sway.zip` | 12 fps |
-| 自己玩 | 照镜子 | `mirror.zip` | 12 fps |
-| 自己玩 | 整理自己 | `tidy.zip` | 12 fps |
-| 想找你 | 躲手 | `dodge.zip` | 16 fps |
-| 想找你 | 戳回来 | `counter.zip` | 16 fps |
-| 想找你 | 求抱抱 | `hug.zip` | 12 fps |
-| 想找你 | 放下后理裙子 | `after_drop.zip` | 16 fps |
-| 想找你 | 舍不得 | `stay.zip` | 12 fps |
-| 小馋猫 | 嘴里塞满 | `stuffed.zip` | 12 fps |
-| 小馋猫 | 舔嘴 | `lick.zip` | 12 fps |
-| 小馋猫 | 吃撑了 | `full.zip` | 12 fps |
-| 小馋猫 | 等饭 | `meal.zip` | 12 fps |
-| 小馋猫 | 分你一口 | `offer.zip` | 12 fps |
-| 小心思 | 开心 | `happy.zip` | 12 fps |
-| 小心思 | 狂喜 | `joy.zip` | 16 fps |
-| 小心思 | 委屈 | `hurt.zip` | 12 fps |
-| 小心思 | 嫌弃 | `dislike.zip` | 12 fps |
-| 小心思 | 疑惑 | `puzzled.zip` | 12 fps |
-| 小心思 | 恍然大悟 | `aha.zip` | 16 fps |
-| 小心思 | 期待 | `eager.zip` | 12 fps |
-| 小心思 | 害羞 | `blush.zip` | 12 fps |
-| 小心思 | 震惊 | `shock.zip` | 16 fps |
-| 小心思 | 无语 | `speechless.zip` | 12 fps |
-| 小心思 | 憋笑 | `giggle.zip` | 16 fps |
-| 小心思 | 失落 | `lost.zip` | 12 fps |
-| 小心思 | 不服气 | `defiant.zip` | 12 fps |
-| 发现与成长 | 看视频 | `video.zip` | 12 fps |
-| 发现与成长 | 看到精彩处 | `exciting.zip` | 12 fps |
-| 发现与成长 | 看得无聊 | `bored.zip` | 12 fps |
-| 发现与成长 | 发现喜欢的东西 | `favorite.zip` | 12 fps |
-| 发现与成长 | 听音乐 | `listen.zip` | 12 fps |
-| 发现与成长 | 认真学习 | `study.zip` | 12 fps |
-| 发现与成长 | 遇到难题 | `stuck.zip` | 12 fps |
-| 发现与成长 | 学会新本领 | `mastered.zip` | 12 fps |
-| 发现与成长 | 练习失败 | `failed.zip` | 12 fps |
-| 发现与成长 | 回忆 | `recall.zip` | 12 fps |
-| 发现与成长 | 想分享 | `invite.zip` | 12 fps |
-| 发现与成长 | 分享没人回应 | `ignored.zip` | 12 fps |
-| 睡前和醒来 | 打哈欠 | `yawn.zip` | 12 fps |
-| 睡前和醒来 | 揉眼睛 | `rub.zip` | 12 fps |
-| 睡前和醒来 | 强撑不睡 | `resist.zip` | 12 fps |
-| 睡前和醒来 | 抱玩具睡 | `plush.zip` | 12 fps |
-| 睡前和醒来 | 做美梦 | `dream.zip` | 12 fps |
-| 睡前和醒来 | 翻身 | `turn.zip` | 12 fps |
-| 睡前和醒来 | 起床气 | `grumpy.zip` | 12 fps |
+| 自己玩 | 揉肚子 | `belly.zip` | 3.00 秒 |
+| 自己玩 | 挠痒痒 | `scratch.zip` | 2.67 秒 |
+| 自己玩 | 吹泡泡 | `bubbles.zip` | 3.25 秒 |
+| 自己玩 | 数手指 | `count.zip` | 3.25 秒 |
+| 自己玩 | 东倒西歪 | `sway.zip` | 2.65 秒 |
+| 自己玩 | 照镜子 | `mirror.zip` | 3.19 秒 |
+| 自己玩 | 整理自己 | `tidy.zip` | 3.08 秒 |
+| 想找你 | 躲手 | `dodge.zip` | 2.40 秒 |
+| 想找你 | 戳回来 | `counter.zip` | 2.44 秒 |
+| 想找你 | 求抱抱 | `hug.zip` | 3.65 秒 |
+| 想找你 | 放下后理裙子 | `after_drop.zip` | 2.60 秒 |
+| 想找你 | 舍不得 | `stay.zip` | 3.19 秒 |
+| 小馋猫 | 嘴里塞满 | `stuffed.zip` | 2.79 秒 |
+| 小馋猫 | 舔嘴 | `lick.zip` | 2.69 秒 |
+| 小馋猫 | 吃撑了 | `full.zip` | 3.12 秒 |
+| 小馋猫 | 等饭 | `meal.zip` | 2.79 秒 |
+| 小馋猫 | 分你一口 | `offer.zip` | 3.69 秒 |
+| 小心思 | 开心 | `happy.zip` | 2.71 秒 |
+| 小心思 | 狂喜 | `joy.zip` | 2.54 秒 |
+| 小心思 | 委屈 | `hurt.zip` | 3.19 秒 |
+| 小心思 | 嫌弃 | `dislike.zip` | 2.67 秒 |
+| 小心思 | 疑惑 | `puzzled.zip` | 3.19 秒 |
+| 小心思 | 恍然大悟 | `aha.zip` | 2.58 秒 |
+| 小心思 | 期待 | `eager.zip` | 3.17 秒 |
+| 小心思 | 害羞 | `blush.zip` | 3.17 秒 |
+| 小心思 | 震惊 | `shock.zip` | 2.60 秒 |
+| 小心思 | 无语 | `speechless.zip` | 3.27 秒 |
+| 小心思 | 憋笑 | `giggle.zip` | 2.65 秒 |
+| 小心思 | 失落 | `lost.zip` | 3.33 秒 |
+| 小心思 | 不服气 | `defiant.zip` | 2.77 秒 |
+| 发现与成长 | 看视频 | `video.zip` | 3.48 秒 |
+| 发现与成长 | 看到精彩处 | `exciting.zip` | 2.69 秒 |
+| 发现与成长 | 看得无聊 | `bored.zip` | 3.15 秒 |
+| 发现与成长 | 发现喜欢的东西 | `favorite.zip` | 3.15 秒 |
+| 发现与成长 | 听音乐 | `listen.zip` | 3.27 秒 |
+| 发现与成长 | 认真学习 | `study.zip` | 3.50 秒 |
+| 发现与成长 | 遇到难题 | `stuck.zip` | 2.83 秒 |
+| 发现与成长 | 学会新本领 | `mastered.zip` | 2.83 秒 |
+| 发现与成长 | 练习失败 | `failed.zip` | 3.19 秒 |
+| 发现与成长 | 回忆 | `recall.zip` | 3.31 秒 |
+| 发现与成长 | 想分享 | `invite.zip` | 2.83 秒 |
+| 发现与成长 | 分享没人回应 | `ignored.zip` | 3.40 秒 |
+| 睡前和醒来 | 打哈欠 | `yawn.zip` | 3.21 秒 |
+| 睡前和醒来 | 揉眼睛 | `rub.zip` | 3.08 秒 |
+| 睡前和醒来 | 强撑不睡 | `resist.zip` | 2.85 秒 |
+| 睡前和醒来 | 抱玩具睡 | `plush.zip` | 3.77 秒 |
+| 睡前和醒来 | 做美梦 | `dream.zip` | 3.73 秒 |
+| 睡前和醒来 | 翻身 | `turn.zip` | 3.65 秒 |
+| 睡前和醒来 | 起床气 | `grumpy.zip` | 2.73 秒 |
 
 ### 12 个原有动作
 

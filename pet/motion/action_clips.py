@@ -6,12 +6,12 @@ from pet.resources import DAFEIYU_DIR
 from PySide6.QtGui import QPixmap, QTransform
 
 from pet.motion.expression_frames import Accents, source
-from pet.motion.expressions import FPS, DURATION
-from pet.motion.repertoire import TAKES
+from pet.motion.expressions import DURATION
+from pet.motion.repertoire import FPS, TAKES
+from pet.motion.sleep_timeline import sleep_source, wake_source
 from pet.motion.rice_motion import DURATION as RICE_DURATION
 
 ROOT = DAFEIYU_DIR / "clips"
-SLEEP_SCENES = ((4, 'plush'), (23, 'dream'), (48, 'turn'), (67, 'dream'), (84, 'turn'))
 
 
 class ActionClips:
@@ -28,6 +28,7 @@ class ActionClips:
         self.accent_key = self.accent_frame = None
         self.state = self.name = self.reaction = ""
         self.age = self.remaining = 0.0
+        self.sleep_flipped = False
 
     def react(self, name):
         if self.state in ("sleep", "wake"):
@@ -78,10 +79,7 @@ class ActionClips:
             return None
 
     def sleep_gesture(self):
-        if self.state != 'sleep' or self.age < 6:
-            return False
-        cycle = (self.age - 6) % 96
-        return any(at <= cycle < at + DURATION[name] for at, name in SLEEP_SCENES)
+        return self.state == 'sleep' and self.name.startswith('illustrated/')
 
     def play(self, state, dt, cue, social):
         self.remaining = max(0, self.remaining - dt)
@@ -102,19 +100,13 @@ class ActionClips:
         self.state = state
         t = self.age
         if state == "sleep":
-            if t < 6:
-                return self.sample("start", t * 10 / 6)
-            cycle = (t - 6) % 96
-            for at, name in SLEEP_SCENES:
-                if at <= cycle < at + DURATION[name]:
-                    clip, index, mirror = source(name, cycle-at)
-                    flipped = 48+DURATION['turn'] <= cycle < 84+DURATION['turn']
-                    # The turn cels already go left to right. Reflect the entire
-                    # second turn from its first frame, including its end pose.
-                    return self._sample(clip, index, mirror ^ flipped)
-            return self.sample("sleep", (t - 6) % 10, 48 < cycle < 84)
+            clip, index, flipped = sleep_source(t)
+            # When woken partway through a roll, use the nearer resting side.
+            past_middle = clip == 'illustrated/turn' and index >= TAKES['turn'].count // 2
+            self.sleep_flipped = flipped ^ past_middle
+            return self._sample(clip, index, flipped)
         if state == "wake":
-            return self.sample("wake", t * 2)
+            return self._sample(*wake_source(t, 5, self.sleep_flipped))
         if state == "dragged":
             # Keep the release frames out of the suspended loop.
             return self.sample("drag", (10 + 48*t if t < 53/48 else 63 + (48*t - 53)/2 % 80) / 24)
@@ -154,4 +146,7 @@ class ActionClips:
         name = {"thinking": "think", "question": "think", "reading": "read",
                 "writing": "typing", "executing": "scroll", "done": "done",
                 "bell": "wave", "browsing": "read", "break": "look", "focus_done": "done"}.get(state, "idle")
+        if name == 'idle':
+            # Skip the dark lead-in frames each time a gesture returns to idle.
+            return self._sample('idle', max(3, int((t % 10) * 24)), False)
         return self.sample(name, t % 10)

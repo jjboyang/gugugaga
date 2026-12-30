@@ -549,7 +549,7 @@ class RigAnimator(QObject):
             return
         self._exploring = active
         if self.expressions:
-            self.expressions.browsing = ''
+            self.expressions.finish_browsing()
         if active:
             self._exploration_elapsed = 0.0
         elif not self.can_show_exploration(browsing=True):
@@ -828,8 +828,7 @@ class RigAnimator(QObject):
             if clip is None and gesture and gesture.action == 'wave':
                 clip = self.clips.expression('invite', gesture.elapsed * DURATION['invite']/gesture.duration)
             if clip is None and exploring and expressions.browsing and not (self.work_mode or self.pomodoro_mode != 'idle'):
-                name = expressions.browsing
-                clip = self.clips.expression(name, browsing_time % DURATION[name])
+                clip = expressions.browsing_frame(elapsed)
             if clip is None:
                 clip = self.clips.play(state, elapsed, cue, self.social)
             if clip is not None:

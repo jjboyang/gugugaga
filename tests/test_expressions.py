@@ -2,7 +2,7 @@
 import os
 import unittest
 from hashlib import sha256
-from itertools import combinations
+from itertools import combinations, groupby
 from unittest.mock import patch, PropertyMock
 from zipfile import ZipFile
 
@@ -10,7 +10,7 @@ import numpy as np
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QPixmap, QTransform
+from PySide6.QtGui import QImage, QPixmap, QTransform
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
@@ -18,6 +18,7 @@ from pet.animation import AnimationEngine
 from pet.motion.action_clips import ActionClips, ROOT
 from pet.motion.expression_frames import PREVIOUS, source
 from pet.motion.repertoire import TAKES
+from pet.motion.sleep_timeline import GET_UP, SETTLE, SIT_DOWN
 from pet.motion.expressions import ASK_AFTER, STEP_SECONDS, scene, during, discovery_expression
 from pet.explore.exploration import Discovery, VideoMoment
 from pet.motion.expressions import DURATION, FPS, DIRECTIONAL, MENU
@@ -141,13 +142,17 @@ class TestExpressions(unittest.TestCase):
         for name, take in TAKES.items():
             with self.subTest(name=name):
                 self.assertEqual(take.count, 24)
-                self.assertEqual(FPS % take.rate, 0)
+                self.assertEqual(DURATION[name], take.duration)
+                self.assertGreater(take.duration, 2)
+                self.assertLess(take.duration, 4)
+                self.assertGreaterEqual(take.ends[-1] - take.ends[-2], 7)
+                self.assertGreaterEqual(min(np.diff((0, *take.ends))), 3)
                 for left in (True, False):
                     sequence = [source(name, tick / FPS, left)
                                 for tick in range(round(take.duration * FPS))]
                     expected = [('illustrated/' + name, i, left and take.toward)
-                                for i in range(take.count) for _ in range(FPS // take.rate)]
-                    self.assertEqual(sequence, expected)
+                                for i in range(take.count)]
+                    self.assertEqual([key for key, _ in groupby(sequence)], expected)
                     self.assertEqual(source(name, take.duration, left), expected[-1])
 
     def test_illustrated_cels_are_unique_transparent_complete_frames(self):
@@ -158,7 +163,7 @@ class TestExpressions(unittest.TestCase):
             for name, take in TAKES.items():
                 for i in range(take.count):
                     with self.subTest(name=name, cel=i):
-                        frame = player.expression(name, i / take.rate)
+                        frame = player.expression(name, take.ends[i-1] / FPS if i else 0)
                         self.assertIs(frame, player.frame)
                         if not i:
                             self.assertEqual(player.archive.namelist(), [str(n) for n in range(take.count)])
@@ -173,6 +178,67 @@ class TestExpressions(unittest.TestCase):
                         expected = QPixmap()
                         self.assertTrue(expected.loadFromData(player.archive.read(str(i)), 'WEBP'))
                         self.assertEqual(img, expected.toImage())
+
+    def test_hair_colour_and_opacity_across_illustrated_sequences(self):
+        # Measure the blue midtones only. Exclude dark outlines, bright glints,
+        # skin and lace. A dim or translucent cel flashes on a light desktop.
+        def hair(pixmap):
+            img = pixmap.toImage().convertToFormat(QImage.Format_RGBA8888)
+            rgba = np.frombuffer(img.constBits(), dtype=np.uint8).reshape(-1, 4).astype(np.int16)
+            r, g, b, a = rgba.T
+            return rgba[(a > 206) & (b > g + 19) & (b > r + 28) & (r < 155) & (b < 212)]
+
+        clips = self.rig.clips
+        reference = np.median(hair(clips._sample('idle', 5, False))[:, :3], axis=0)
+        for name, take in TAKES.items():
+            last = None
+            for i in range(take.count):
+                with self.subTest(name=name, cel=i):
+                    pixels = hair(clips._sample('illustrated/' + name, i, False))
+                    self.assertGreater(pixels[:, 3].mean(), 253)
+                    if i in (0, take.count - 1):
+                        colour = np.median(pixels[:, :3], axis=0)
+                        self.assertLessEqual(np.max(np.abs(colour - reference)), 6)
+                    light = pixels[:, :3].mean(axis=0) @ [.2126, .7152, .0722]
+                    if last is not None:
+                        self.assertLess(abs(light - last), 2.5)
+                    last = light
+
+    def test_browsing_loops_with_prop_and_finishes_after_work(self):
+        self.rig.set_exploring(True)
+        for name in ('video', 'study', 'listen'):
+            during(self.rig, name)
+            self.tick(.04)
+            self.assertEqual(self.rig.clips.key, source(name, 0))
+            for i in range(100):
+                self.tick(.08)
+                if i > 20:
+                    self.assertIn(self.rig.clips.key[1], range(7, 18))
+        age = self.expr.browsing_age
+        self.rig.set_exploring(False)
+        self.tick(.04)
+        self.assertEqual(self.rig.clips.key, source('listen', age + .04))
+        self.tick(DURATION['listen'] - age - .10)
+        self.assertEqual(self.rig.clips.key, ('illustrated/listen', 23, False))
+        self.tick(.08)
+        self.assertEqual(self.rig.clips.name, 'idle')
+
+    def test_menu_sleep_includes_sitting_down_and_waking_up(self):
+        for name in ('turn', 'dream', 'plush'):
+            self.expr.play(name)
+            self.tick(.1)
+            self.assertEqual(self.rig.clips.name, 'start')
+            self.tick(SIT_DOWN)
+            self.assertEqual(self.rig.clips.key, source(name, .1))
+            self.tick(DURATION[name])
+            self.assertEqual(self.rig.clips.name, 'sleep')
+            self.assertEqual(self.rig.clips.key[2], name == 'turn')
+            self.tick(SETTLE)
+            self.assertEqual(self.rig.clips.name, 'wake')
+            self.assertEqual(self.rig.clips.key[2], name == 'turn')
+            self.tick(GET_UP)
+            self.assertEqual(self.rig.clips.name, 'idle')
+            self.assertEqual(self.engine.current_phase, 'idle')
 
     def test_request_changes_at_native_cadence_in_both_directions(self):
         player = ActionClips()
