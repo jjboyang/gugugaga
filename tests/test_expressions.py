@@ -141,12 +141,17 @@ class TestExpressions(unittest.TestCase):
         self.assertEqual({p.stem for p in (ROOT / 'illustrated').glob('*.zip')}, set(TAKES))
         for name, take in TAKES.items():
             with self.subTest(name=name):
-                self.assertEqual(take.count, 24)
+                self.assertEqual(take.count, 48)
                 self.assertEqual(DURATION[name], take.duration)
-                self.assertGreater(take.duration, 2)
+                self.assertGreaterEqual(take.duration, 3)
                 self.assertLess(take.duration, 4)
-                self.assertGreaterEqual(take.ends[-1] - take.ends[-2], 7)
-                self.assertGreaterEqual(min(np.diff((0, *take.ends))), 3)
+                brisk = {'dodge', 'counter', 'joy', 'shock', 'aha', 'giggle', 'after_drop'}
+                exposures = np.diff((0, *take.ends))
+                self.assertGreaterEqual(min(exposures), 3)
+                self.assertLessEqual(max(exposures), FPS // (16 if name in brisk else 12))
+                for hz in (30, 60):
+                    sampled = (source(name, t / hz)[1] for t in range(round(take.duration * hz)))
+                    self.assertEqual([i for i, _ in groupby(sampled)], list(range(take.count)))
                 for left in (True, False):
                     sequence = [source(name, tick / FPS, left)
                                 for tick in range(round(take.duration * FPS))]
@@ -206,22 +211,73 @@ class TestExpressions(unittest.TestCase):
 
     def test_browsing_loops_with_prop_and_finishes_after_work(self):
         self.rig.set_exploring(True)
-        for name in ('video', 'study', 'listen'):
+        loops = {'video': (9, 35), 'study': (9, 40), 'listen': (7, 42)}
+        for name, (first, stop) in loops.items():
             during(self.rig, name)
             self.tick(.04)
             self.assertEqual(self.rig.clips.key, source(name, 0))
-            for i in range(100):
-                self.tick(.08)
-                if i > 20:
-                    self.assertIn(self.rig.clips.key[1], range(7, 18))
+            seen = []
+            for i in range(250):
+                self.tick(.032)
+                if i > 100:
+                    seen.append(self.rig.clips.key[1])
+            self.assertEqual(set(seen), set(range(first, stop)))
+            order = [i for i, _ in groupby(seen)]
+            for a, b in zip(order, order[1:]):
+                self.assertEqual(b, first if a == stop - 1 else a + 1)
         age = self.expr.browsing_age
         self.rig.set_exploring(False)
         self.tick(.04)
         self.assertEqual(self.rig.clips.key, source('listen', age + .04))
-        self.tick(DURATION['listen'] - age - .10)
-        self.assertEqual(self.rig.clips.key, ('illustrated/listen', 23, False))
+        self.tick(DURATION['listen'] - age - .08)
+        self.assertEqual(self.rig.clips.key, ('illustrated/listen', TAKES['listen'].count - 1, False))
         self.tick(.08)
         self.assertEqual(self.rig.clips.name, 'idle')
+
+    def test_late_timer_callbacks_keep_drawings_in_order(self):
+        self.rig.idle_behavior.enabled = False
+        for name in ('offer', 'dodge', 'request', 'turn'):
+            with self.subTest(name=name), patch('pet.motion.rig_animator.QCursor.pos', return_value=self.far):
+                if name == 'turn':
+                    self.engine.set_state('sleep')
+                    self.tick(0)
+                    self.tick(53.9)
+                else:
+                    self.expr.play(name)
+                # The menu mirrors the original head-tap clip to keep the
+                # bow on the same side as the idle drawing.
+                frames = (source(name, i / FPS, left=name == 'request')
+                          for i in range(round(DURATION[name] * FPS)))
+                expected = [k for k, _ in groupby(frames)]
+                shown = []
+                now = self.rig._last_tick
+                for i in range(320):
+                    now += .19 if i % 23 == 0 else .016
+                    with patch('pet.motion.rig_animator.time.monotonic', return_value=now):
+                        self.rig._tick()
+                    key = self.rig.clips.key
+                    if key[0] == expected[0][0]:
+                        shown.append(key)
+                    elif shown:
+                        break
+                self.assertEqual([k for k, _ in groupby(shown)], expected)
+
+    def test_automatic_sleep_reaches_every_drawing_at_runtime_timer_intervals(self):
+        self.engine.set_state("sleep")
+        self.tick(0)
+        self.tick(9.64)
+        self.assertEqual(self.rig.timer.interval(), self.rig.QUIET_FRAME_MS)
+        shown = []
+        for _ in range(300):
+            if self.rig.clips.age >= 14:
+                break
+            self.tick(self.rig.timer.interval() / 1000)
+            name, index, _ = self.rig.clips.key
+            if name == 'illustrated/plush':
+                self.assertEqual(self.rig.timer.interval(), self.rig.ACTIVE_FRAME_MS)
+                shown.append(index)
+        self.assertEqual([i for i, _ in groupby(shown)], list(range(TAKES['plush'].count)))
+        self.assertEqual(self.rig.timer.interval(), self.rig.QUIET_FRAME_MS)
 
     def test_menu_sleep_includes_sitting_down_and_waking_up(self):
         for name in ('turn', 'dream', 'plush'):

@@ -22,6 +22,11 @@ DURATION.update({name: take.duration for name, take in TAKES.items()})
 DIRECTIONAL = {"peek", "aloof", "request", "nuzzle", "pout"} | {
     name for name, take in TAKES.items() if take.toward
 }
+# Boundaries between drawings, with the book, tablet or headphones in
+# matching positions on both sides of the loop. End is exclusive. Once
+# the task finishes the remaining drawings play through to the release.
+_BROWSING_LOOPS = {'video': (9, 35), 'study': (9, 40), 'listen': (7, 42)}
+
 IDLE_WEIGHTS = {
     "daze": 5, "peek": 6, "fidget": 5, "sneeze": 1, "stash": 2,
     "belly": 2, "scratch": 2, "bubbles": 2, "count": 2, "sway": 2, "mirror": 1,
@@ -145,7 +150,8 @@ class Expressions:
         # Begin at pickup even when the task changes late in an outing. Keep
         # the book, headset or screen in hand until the task actually ends.
         take = TAKES[self.browsing]
-        start, end = take.ends[6] / FPS, take.ends[17] / FPS
+        first, stop = _BROWSING_LOOPS[self.browsing]
+        start, end = take.ends[first - 1] / FPS, take.ends[stop - 1] / FPS
         self.browsing_age += min(dt, .10)
         if self.browsing_age >= end:
             self.browsing_age = start + (self.browsing_age - end) % (end - start)
@@ -272,7 +278,7 @@ class Expressions:
         self.reactive = True
         return True
 
-    def advance(self, dt, cursor, *, busy, quiet):
+    def advance(self, dt, cursor, *, busy, quiet, drawing_step):
         rig = self.rig
         self.cooldown = max(0, self.cooldown - dt)
         remaining = rig.engine.sleep_in_ms
@@ -301,7 +307,7 @@ class Expressions:
             return
         if self.name:
             previous_age = self.age
-            self.age += dt
+            self.age += drawing_step
             if self.name == "peek":
                 self.was_far |= not near
                 if self.was_far and near and .7 <= self.age < 2.64:

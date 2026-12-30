@@ -8,7 +8,7 @@ from PySide6.QtGui import QPixmap, QTransform
 from pet.motion.expression_frames import Accents, source
 from pet.motion.expressions import DURATION
 from pet.motion.repertoire import FPS, TAKES
-from pet.motion.sleep_timeline import sleep_source, wake_source
+from pet.motion.sleep_timeline import TURN_SIDE_CHANGE, sleep_source, wake_source
 from pet.motion.rice_motion import DURATION as RICE_DURATION
 
 ROOT = DAFEIYU_DIR / "clips"
@@ -78,8 +78,14 @@ class ActionClips:
             self.failed.add(name)
             return None
 
-    def sleep_gesture(self):
-        return self.state == 'sleep' and self.name.startswith('illustrated/')
+    def sleep_gesture(self, elapsed, lookahead):
+        # The timer interval is chosen before play() advances age. Switch
+        # out of the low-power breathing cadence before the first new cel.
+        if self.state != 'sleep':
+            return False
+        now = self.age + elapsed
+        return any(sleep_source(t)[0].startswith('illustrated/')
+                   for t in (now, now + lookahead))
 
     def play(self, state, dt, cue, social):
         self.remaining = max(0, self.remaining - dt)
@@ -102,7 +108,8 @@ class ActionClips:
         if state == "sleep":
             clip, index, flipped = sleep_source(t)
             # When woken partway through a roll, use the nearer resting side.
-            past_middle = clip == 'illustrated/turn' and index >= TAKES['turn'].count // 2
+            # The extra nuzzle is after she has landed on the other side.
+            past_middle = clip == 'illustrated/turn' and index >= TURN_SIDE_CHANGE
             self.sleep_flipped = flipped ^ past_middle
             return self._sample(clip, index, flipped)
         if state == "wake":

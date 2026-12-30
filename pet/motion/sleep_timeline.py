@@ -1,6 +1,7 @@
 """Select complete sleep cels for both autonomous sleep and menu playback."""
 from pet.motion.repertoire import FPS, TAKES
 
+TURN_SIDE_CHANGE = 12  # First drawing on the new side, before the settling motion.
 INTRO = 6
 PERIOD = 96
 SCENES = ((4, 'plush'), (23, 'dream'), (48, 'turn'), (67, 'dream'), (84, 'turn'))

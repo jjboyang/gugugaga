@@ -64,7 +64,7 @@ class ClipTests(unittest.TestCase):
                     self.assertEqual((clip, side), ('sleep', flipped))
                     self.assertTrue(index <= 10 or index >= 230)
                     self.assertEqual(sleep_source(age), ('illustrated/' + name, 0, flipped))
-                    self.assertEqual(sleep_source(end - 1/FPS), ('illustrated/' + name, 23, flipped))
+                    self.assertEqual(sleep_source(end - 1/FPS), ('illustrated/' + name, TAKES[name].count - 1, flipped))
                     if name == 'turn':
                         flipped = not flipped
                     self.assertEqual(sleep_source(end), ('sleep', 4, flipped))
@@ -91,6 +91,18 @@ class ClipTests(unittest.TestCase):
         self.assertEqual(self.clips.key, ('wake', 0, True))
         self.step('idle', 4)
         self.assertFalse(self.clips.key[2])
+
+    def test_interrupt_turn_during_the_drawn_settling_motion(self):
+        take = TAKES['turn']
+        for at, mirrored in ((48, False), (84, True)):
+            for cel, new_side in ((11, False), (12, True), (21, True), (45, True)):
+                with self.subTest(at=at, cel=cel):
+                    self.clips.reset()
+                    self.step('sleep')
+                    self.step('sleep', INTRO + at + take.ends[cel - 1] / FPS)
+                    self.assertEqual(self.clips.key, ('illustrated/turn', cel, mirrored))
+                    self.step('idle')
+                    self.assertEqual(self.clips.key, ('wake', 0, mirrored ^ new_side))
 
     def test_work_loop_and_release(self):
         for mode in ("typing", "scroll"):

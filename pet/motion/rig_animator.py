@@ -26,6 +26,7 @@ from pet.focus.pomodoro_renderer import PomodoroRenderer
 from pet.motion.social_gestures import SocialGestures
 from pet.motion.action_clips import ActionClips
 from pet.motion.expressions import DURATION, IDLE_WEIGHTS, Expressions
+from pet.motion.repertoire import TAKES
 
 
 class RigRenderer(OriginalMeshRenderer):
@@ -684,7 +685,20 @@ class RigAnimator(QObject):
         now = time.monotonic()
         elapsed = now - self._last_tick if self._last_tick is not None else 0.0
         self._last_tick = now
-        self._paint(max(0.0, elapsed))
+        elapsed = max(0.0, elapsed)
+        # A late Qt callback must not jump over drawings to catch up. Keep
+        # the wall clock for activity timers, interruptions and resume gaps.
+        step = elapsed
+        player = self.expressions
+        if player and elapsed < IdleBehavior.RESUME_GAP_S:
+            if player.name in TAKES or player.name == 'request':
+                cadence = 24 if player.name == 'request' else 16
+                step = min(step, 1 / cadence if player.age else self.ACTIVE_FRAME_MS / 1000)
+            elif player.browsing:
+                step = min(step, 1 / 16 if player.browsing_age else self.ACTIVE_FRAME_MS / 1000)
+            elif elapsed > 1 / 16 and self.clips.sleep_gesture(0, elapsed):
+                step = min(step, 1 / 16)
+        self._paint(elapsed, drawing_step=step)
 
     def _set_frame_interval(self, interval):
         if self.timer.interval() != interval:
@@ -696,7 +710,9 @@ class RigAnimator(QObject):
             self._last_presented_frame = key
             self.frame_changed.emit(pixmap)
 
-    def _paint(self, elapsed):
+    def _paint(self, elapsed, *, drawing_step=None):
+        if drawing_step is None:
+            drawing_step = elapsed
         center = self.window.frameGeometry().center()
         cursor = QCursor.pos()
         # Distant cursors still produce only a small, smoothly damped glance.
@@ -738,7 +754,7 @@ class RigAnimator(QObject):
                     or (self.face.kind and not expressions.reactive) or elapsed > IdleBehavior.RESUME_GAP_S)
             quiet = not (self.idle_behavior.active or self.clips.remaining or self.clips.state in
                          ("sleep", "wake", "dragged", "land", "typing_end", "scroll_end"))
-            expressions.advance(elapsed, cursor, busy=busy, quiet=quiet)
+            expressions.advance(elapsed, cursor, busy=busy, quiet=quiet, drawing_step=drawing_step)
         if self.call:
             cue = self.call.advance(elapsed, self.window, cursor)
             if self.call.finished:
@@ -786,8 +802,9 @@ class RigAnimator(QObject):
                 or phase not in {"idle", "sleep"}
                 or (pomodoro and self.pomodoro_mode == "focus_done")):
             interval = self.ACTIVE_FRAME_MS
-        elif phase == "sleep" and self.use_clips and not paused and self.clips.sleep_gesture():
-            interval = self.MODE_FRAME_MS
+        elif (phase == "sleep" and self.use_clips and not paused
+              and self.clips.sleep_gesture(drawing_step, self.QUIET_FRAME_MS / 1000)):
+            interval = self.ACTIVE_FRAME_MS
         elif phase == "sleep" or paused:
             interval = self.QUIET_FRAME_MS
         elif exploring or pomodoro or (work and self.work_action):
@@ -828,9 +845,9 @@ class RigAnimator(QObject):
             if clip is None and gesture and gesture.action == 'wave':
                 clip = self.clips.expression('invite', gesture.elapsed * DURATION['invite']/gesture.duration)
             if clip is None and exploring and expressions.browsing and not (self.work_mode or self.pomodoro_mode != 'idle'):
-                clip = expressions.browsing_frame(elapsed)
+                clip = expressions.browsing_frame(drawing_step)
             if clip is None:
-                clip = self.clips.play(state, elapsed, cue, self.social)
+                clip = self.clips.play(state, drawing_step if state == "sleep" else elapsed, cue, self.social)
             if clip is not None:
                 self.window.face_rise_ratio = 0.04
                 self.window.mouth_y_ratio = 0.625
