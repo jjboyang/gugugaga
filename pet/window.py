@@ -282,15 +282,19 @@ class PetWindow(QWidget):
         self._disable_mac_shadow()
 
     def paintEvent(self, event):
-        # Normal mode: draw nothing so only the sprite shows. Debug mode keeps
-        # a high-contrast outline so the window is visible without a sprite.
+        # WA_NoSystemBackground leaves clearing to us. Clear the damaged region
+        # in the same backing-store pass as the child label, including the
+        # pixels that were opaque in the previous cel but are transparent now.
+        painter = QPainter(self)
+        painter.setCompositionMode(QPainter.CompositionMode_Source)
+        painter.fillRect(event.rect(), Qt.transparent)
         if self._debug:
-            painter = QPainter(self)
+            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
             painter.setRenderHint(QPainter.Antialiasing)
             painter.setBrush(QColor(255, 0, 0, 80))
             painter.setPen(QColor(255, 0, 0, 255))
             painter.drawRect(self.rect().adjusted(1, 1, -2, -2))
-            painter.end()
+        painter.end()
         super().paintEvent(event)
 
     def set_pixmap(self, pixmap: QPixmap):

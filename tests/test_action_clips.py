@@ -1,5 +1,6 @@
 import os
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 
 import numpy as np
@@ -24,6 +25,22 @@ class ClipTests(unittest.TestCase):
 
     def step(self, state, dt=0.04):
         return self.clips.play(state, dt, IdleCue(), SimpleNamespace(age=1, caught_at=None))
+
+    def test_cheek_lookahead_never_changes_the_visible_pose_or_crosses_sides(self):
+        clips = self.clips
+        with patch.object(clips, '_decode', wraps=clips._decode) as decode:
+            first = clips.expression('dodge', 0)
+            self.assertIs(first, clips.expression('dodge', .016))
+            self.assertEqual(clips.key, ('illustrated/dodge', 0, False))
+            self.assertEqual(decode.call_count, 2)
+            right = clips.expression('dodge', 1 / 30)
+            self.assertEqual(decode.call_count, 2)
+            self.assertIs(right, clips.expression('dodge', .05))
+            left = clips.expression('dodge', 2 / 30, True)
+            self.assertEqual(decode.call_count, 4)
+            self.assertEqual(clips.key, ('illustrated/left/dodge', 2, False))
+            clips.reset()
+            self.assertEqual(left.toImage(), clips.expression('dodge', 2 / 30, True).toImage())
 
     def test_pack(self):
         packs = list(ROOT.glob("*.zip"))

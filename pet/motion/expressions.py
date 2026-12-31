@@ -10,7 +10,7 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import QMenu
 
-from pet.motion.repertoire import FPS, MENU, TAKES
+from pet.motion.repertoire import CHEEK_ACTIONS, CHEEK_FPS, FPS, MENU, TAKES, cheek_route
 from pet.motion.sleep_timeline import GESTURES, PREVIEW_EXTRA, preview_source
 
 DURATION = {
@@ -114,6 +114,7 @@ class Expressions:
     def stop(self):
         self.name = ""
         self.age = 0.0
+        self.cheek_frames = ()
         self.from_age = None
         self.reactive = False
         self.side = 1
@@ -128,6 +129,9 @@ class Expressions:
     def start(self, name, side=1, *, from_age=None, bubble=None):
         self.stop()
         self.name, self.side = name, side
+        if name in CHEEK_ACTIONS:
+            take = TAKES[name]
+            self.cheek_frames = tuple(take.sample(i / CHEEK_FPS, side < 0) for i in range(take.count))
         self.from_age, self.bubble = from_age, bubble
         # Exit on the front-facing idle cel, not a mid-turn left over from before the gesture.
         self.rig.clips.state = "expression"
@@ -268,8 +272,18 @@ class Expressions:
         elif previous == 'hug':
             self.start('blush')
         elif region == 'cheek':
-            # The new cels shield and poke on the viewer's left by default.
-            self.start('counter' if len(self.rig.face.cheek_times) == 2 else 'dodge', -side)
+            name = 'counter' if len(self.rig.face.cheek_times) == 2 else 'dodge'
+            visible = self.rig.clips.key
+            self.start(name, side)
+            if name == 'counter' and previous == 'dodge' and visible and visible[0] == 'idle':
+                # A quick second tap can land during the turn towards the
+                # pointer. Finish that turn and keep the first tap's hand.
+                approach = cheek_route('dodge', direction < 0, visible)
+                first = TAKES['dodge'].sample(0, direction < 0)
+                turn = tuple(key for key in approach if key[0] == 'idle')
+                self.cheek_frames = turn + (first,) + cheek_route(name, side < 0, first)
+            else:
+                self.cheek_frames = cheek_route(name, side < 0, visible) or self.cheek_frames
         elif region == "head":
             self.start("nuzzle", direction if previous == "request" else side,
                        from_age=age if previous == "request" else None)
@@ -317,7 +331,9 @@ class Expressions:
                     self.approached = True
                 if self.approached and self.age < 2.22:
                     self.age = min(2.22, self.age + 1.5*dt)
-            if self.age >= DURATION[self.name] + (PREVIEW_EXTRA if self.sleep_preview else 0):
+            duration = len(self.cheek_frames) / CHEEK_FPS if self.cheek_frames else DURATION[self.name]
+            # A sum of ninety 1/30 steps can end a few ulps below three.
+            if self.age + 1e-9 >= duration + (PREVIEW_EXTRA if self.sleep_preview else 0):
                 origin = self.origin
                 if self.name == 'request' and self.initiated:
                     self.start('hurt')
@@ -371,6 +387,9 @@ class Expressions:
         return name
 
     def frame(self):
+        if self.cheek_frames:
+            index = min(int(self.age * CHEEK_FPS + 1e-7), len(self.cheek_frames) - 1)
+            return self.rig.clips.cheek_frame(self.cheek_frames, index)
         if self.sleep_preview:
             return self.rig.clips._sample(*preview_source(self.name, self.age))
         if self.walk:

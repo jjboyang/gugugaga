@@ -8,6 +8,8 @@ from itertools import accumulate
 # The rig samples this clock. An exposure is the number of ticks for which
 # one drawing stays visible, independent of the platform's repaint interval.
 FPS = 48
+CHEEK_FPS = 30
+CHEEK_ACTIONS = frozenset(('dodge', 'counter'))
 
 
 @dataclass(frozen=True)
@@ -15,18 +17,23 @@ class Sequence:
     name: str
     ends: tuple[int, ...]
     toward: bool = False
+    clock: int = FPS
 
     @property
     def duration(self):
-        return self.ends[-1] / FPS
+        return self.ends[-1] / self.clock
 
     @property
     def count(self):
         return len(self.ends)
 
     def sample(self, t, left):
-        tick = max(0, int(t * FPS + 1e-7))
+        tick = max(0, int(t * self.clock + 1e-7))
         index = min(bisect_right(self.ends, tick), self.count - 1)
+        if self.name in CHEEK_ACTIONS:
+            # The hand facing the pointer changes. Her bow stays on screen right.
+            folder = 'illustrated/left/' if left else 'illustrated/'
+            return folder + self.name, index, False
         return 'illustrated/' + self.name, index, self.toward and left
 
 
@@ -101,14 +108,14 @@ GROUPS = {
 }
 MENU = {group: {label: key for key, label in items.items()} for group, items in GROUPS.items()}
 
-# Each sequence has 48 individual drawings. On a 48 Hz clock a drawing
-# gets three ticks (16 fps) or four (12 fps). The slower passage, if
-# present, is continuous so there is no isolated pause on an accent.
-# Keep the seven originally brisk gestures on threes throughout.
+# The two cheek actions have their own exact 30 Hz exposure sheets. The
+# remaining sequences use three or four ticks per drawing on a 48 Hz clock.
 def _sequence(name, settle=0):
+    if name in CHEEK_ACTIONS:
+        return Sequence(name, tuple(range(1, 3 * CHEEK_FPS + 1)), True, CHEEK_FPS)
     exposures = (3,) * (48 - settle) + (4,) * settle
     ends = tuple(accumulate(exposures))
-    return Sequence(name, ends, name in {'dodge', 'counter', 'stay'})
+    return Sequence(name, ends, name == 'stay')
 
 
 TAKES = {seq.name: seq for seq in (
@@ -162,3 +169,68 @@ TAKES = {seq.name: seq for seq in (
     _sequence('turn', 31),
     _sequence('grumpy'),
 )}
+
+
+# (first click on left, second click on left) -> (last dodge, first poke).
+# Match the reopened eyes and hands at chest level after the peek.
+# The two hands settle at different times on each side. Zero-based.
+_CHEEK_CUTS = {
+    (True, True): (65, 18),
+    (True, False): (67, 26),
+    (False, True): (68, 17),
+    (False, False): (66, 25),
+}
+
+
+def cheek_route(name, left, visible):
+    """Return a contact-specific exposure sheet, or () for a standalone take.
+
+    The cheek recognizer accepts the second tap during the first 1.5 s.
+    Continue from the actual pose on screen, even if a timer ran late.
+    """
+    if not visible:
+        return ()
+    clip, index, _ = visible
+    target = TAKES[name].sample(0, left)[0]
+    lead = []
+    start = 0
+    if name == 'counter' and clip in ('illustrated/dodge', 'illustrated/left/dodge'):
+        was_left = clip == 'illustrated/left/dodge'
+        exit_at, start = _CHEEK_CUTS[was_left, left]
+        if index > exit_at:
+            # A delayed release must not send her back to an earlier pose.
+            exit_at = TAKES['dodge'].count - 1
+            start = 0
+        lead.extend((clip, i, False) for i in range(index + 1, exit_at + 1))
+    elif clip == 'idle':
+        # Use the existing turn-back drawings for an off-centre idle gaze.
+        # Don't snap from a profile to the first front-facing action pose.
+        # 36–58 is the original blink. Finish reopening the eyes if the tap
+        # lands there. The second blink (120) also faces the viewer.
+        blink = (36, 42, 49, 53, 56, 58, 60, 63)
+        if 8 <= index < 33:
+            poses = [i for i in (29, 26, 23, 19, 15, 10, 6) if i < index]
+        elif 33 <= index < 62:
+            poses = [i for i in blink if i > index]
+        elif 67 <= index < 110:
+            poses = [i for i in (103, 99, 95, 90, 86, 82, 78, 75, 72, 69, 66, 64) if i < index]
+        elif 110 <= index < 158:
+            turn = (151, 146, 142, 138, 135, 132, 130, 128, 126, 124, 123, 122, 120)
+            poses = ([i for i in turn if i < index] if index > 120
+                     else [i for i in (112, 114, 116, 118, 119, 120) if i > index])
+            poses.extend(blink[1:])
+        elif 158 <= index < 231:
+            turn = (165, 173, 177, 180, 183, 186, 189, 192, 195, 198, 201,
+                    204, 207, 210, 213, 216, 219, 222, 224)
+            poses = [i for i in turn if i > index] + [61, 63]
+        elif index >= 231:
+            poses = [52, 55, 57, 59, 61, 63]
+        else:
+            return ()
+        lead.extend(('idle', i, False) for i in poses)
+        if not lead:
+            return ()
+    else:
+        return ()
+    lead.extend((target, i, False) for i in range(start, TAKES[name].count))
+    return tuple(lead)

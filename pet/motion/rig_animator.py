@@ -26,7 +26,7 @@ from pet.focus.pomodoro_renderer import PomodoroRenderer
 from pet.motion.social_gestures import SocialGestures
 from pet.motion.action_clips import ActionClips
 from pet.motion.expressions import DURATION, IDLE_WEIGHTS, Expressions
-from pet.motion.repertoire import TAKES
+from pet.motion.repertoire import CHEEK_ACTIONS, CHEEK_FPS, TAKES
 
 
 class RigRenderer(OriginalMeshRenderer):
@@ -691,14 +691,37 @@ class RigAnimator(QObject):
         step = elapsed
         player = self.expressions
         if player and elapsed < IdleBehavior.RESUME_GAP_S:
-            if player.name in TAKES or player.name == 'request':
+            if player.name in CHEEK_ACTIONS:
+                # Carry sub-millisecond timer rounding across frames. After a
+                # stall, show the very next drawing and give it a full turn
+                # instead of flashing it briefly to catch up.
+                boundary = (int(player.age * CHEEK_FPS + 1e-7) + 1) / CHEEK_FPS
+                remaining = boundary - player.age
+                if not player.age:
+                    step = min(step, self.ACTIVE_FRAME_MS / 1000)
+                elif step > remaining + .006:
+                    step = remaining
+            elif player.name in TAKES or player.name == 'request':
                 cadence = 24 if player.name == 'request' else 16
                 step = min(step, 1 / cadence if player.age else self.ACTIVE_FRAME_MS / 1000)
             elif player.browsing:
                 step = min(step, 1 / 16 if player.browsing_age else self.ACTIVE_FRAME_MS / 1000)
             elif elapsed > 1 / 16 and self.clips.sleep_gesture(0, elapsed):
                 step = min(step, 1 / 16)
+        previous_key = self.clips.key if player and player.name in CHEEK_ACTIONS else None
         self._paint(elapsed, drawing_step=step)
+        if player and player.name in CHEEK_ACTIONS and not player.pressed:
+            # Decoding runs ahead of playback. Wake once per drawing, allowing
+            # for time already spent on this tick. Qt handles clicks in between.
+            next_index = int(player.age * CHEEK_FPS + 1e-7) + 1
+            remaining = next_index / CHEEK_FPS - player.age
+            work = time.monotonic() - now
+            # A slow paint can consume the deadline too. Do not immediately
+            # replace a newly displayed cel after a cache miss or UI stall.
+            if previous_key != self.clips.key and work >= remaining / 2:
+                work = 0
+            delay = math.ceil(1000 * (remaining - work))
+            self._set_frame_interval(max(1, delay))
 
     def _set_frame_interval(self, interval):
         if self.timer.interval() != interval:

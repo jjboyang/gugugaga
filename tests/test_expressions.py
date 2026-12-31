@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QApplication, QPushButton
 from pet.animation import AnimationEngine
 from pet.motion.action_clips import ActionClips, ROOT
 from pet.motion.expression_frames import PREVIOUS, source
-from pet.motion.repertoire import TAKES
+from pet.motion.repertoire import CHEEK_ACTIONS, TAKES, cheek_route
 from pet.motion.sleep_timeline import GET_UP, SETTLE, SIT_DOWN
 from pet.motion.expressions import ASK_AFTER, STEP_SECONDS, scene, during, discovery_expression
 from pet.explore.exploration import Discovery, VideoMoment
@@ -102,7 +102,8 @@ class TestExpressions(unittest.TestCase):
                         t = tick / FPS
                         clip, index, flip = source(name, t, left)
                         if name in TAKES:
-                            self.assertEqual(clip, 'illustrated/' + name)
+                            folder = 'illustrated/left/' if left and name in CHEEK_ACTIONS else 'illustrated/'
+                            self.assertEqual(clip, folder + name)
                         else:
                             self.assertIn(clip, {"idle", "shy", "angry", "tap", "wave", "look", "hop", "done"})
                         if clip not in archives:
@@ -139,23 +140,30 @@ class TestExpressions(unittest.TestCase):
     def test_new_sequences_play_every_cel_once_in_order(self):
         self.assertEqual(len(TAKES), 49)
         self.assertEqual({p.stem for p in (ROOT / 'illustrated').glob('*.zip')}, set(TAKES))
+        self.assertEqual({p.stem for p in (ROOT / 'illustrated/left').glob('*.zip')}, {'dodge', 'counter'})
         for name, take in TAKES.items():
             with self.subTest(name=name):
-                self.assertEqual(take.count, 48)
+                cheek = name in ('dodge', 'counter')
+                self.assertEqual(take.count, 90 if cheek else 48)
                 self.assertEqual(DURATION[name], take.duration)
                 self.assertGreaterEqual(take.duration, 3)
                 self.assertLess(take.duration, 4)
-                brisk = {'dodge', 'counter', 'joy', 'shock', 'aha', 'giggle', 'after_drop'}
+                brisk = {'joy', 'shock', 'aha', 'giggle', 'after_drop'}
                 exposures = np.diff((0, *take.ends))
-                self.assertGreaterEqual(min(exposures), 3)
-                self.assertLessEqual(max(exposures), FPS // (16 if name in brisk else 12))
+                if cheek:
+                    self.assertEqual(take.clock, 30)
+                    self.assertEqual(list(exposures), [1] * 90)
+                else:
+                    self.assertGreaterEqual(min(exposures), 3)
+                    self.assertLessEqual(max(exposures), FPS // (16 if name in brisk else 12))
                 for hz in (30, 60):
                     sampled = (source(name, t / hz)[1] for t in range(round(take.duration * hz)))
                     self.assertEqual([i for i, _ in groupby(sampled)], list(range(take.count)))
                 for left in (True, False):
                     sequence = [source(name, tick / FPS, left)
                                 for tick in range(round(take.duration * FPS))]
-                    expected = [('illustrated/' + name, i, left and take.toward)
+                    folder = 'illustrated/left/' if left and cheek else 'illustrated/'
+                    expected = [(folder + name, i, left and take.toward and not cheek)
                                 for i in range(take.count)]
                     self.assertEqual([key for key, _ in groupby(sequence)], expected)
                     self.assertEqual(source(name, take.duration, left), expected[-1])
@@ -168,7 +176,7 @@ class TestExpressions(unittest.TestCase):
             for name, take in TAKES.items():
                 for i in range(take.count):
                     with self.subTest(name=name, cel=i):
-                        frame = player.expression(name, take.ends[i-1] / FPS if i else 0)
+                        frame = player.expression(name, take.ends[i-1] / take.clock if i else 0)
                         self.assertIs(frame, player.frame)
                         if not i:
                             self.assertEqual(player.archive.namelist(), [str(n) for n in range(take.count)])
@@ -236,7 +244,7 @@ class TestExpressions(unittest.TestCase):
 
     def test_late_timer_callbacks_keep_drawings_in_order(self):
         self.rig.idle_behavior.enabled = False
-        for name in ('offer', 'dodge', 'request', 'turn'):
+        for name in ('offer', 'dodge', 'counter', 'request', 'turn'):
             with self.subTest(name=name), patch('pet.motion.rig_animator.QCursor.pos', return_value=self.far):
                 if name == 'turn':
                     self.engine.set_state('sleep')
@@ -530,11 +538,246 @@ class TestExpressions(unittest.TestCase):
     def test_illustrated_cheek_reactions_face_the_clicked_side(self):
         for direction in (-1, 1):
             self.rig.face.clear()
+            folder = 'illustrated/left/' if direction < 0 else 'illustrated/'
+            self.rig.touch_face('cheek', direction)
+            self.tick(.15)
+            self.assertEqual(self.rig.clips.key, (folder + 'dodge', 4, False))
+            self.rig.touch_face('cheek', direction)
+            self.tick(0)
+            self.assertEqual(self.expr.name, 'counter')
+            self.assertEqual(self.rig.clips.key, (folder + 'dodge', 5, False))
+            seen = [self.rig.clips.key]
+            for _ in range(len(self.expr.cheek_frames) - 1):
+                self.tick(1 / 30)
+                seen.append(self.rig.clips.key)
+            self.assertEqual(tuple(seen), self.expr.cheek_frames)
+            self.assertEqual(seen[-1], (folder + 'counter', 89, False))
+            self.assertEqual(len(set(seen)), len(seen))
+            self.assertEqual([k for k, _ in groupby(clip for clip, _, _ in seen)],
+                             [folder + 'dodge', folder + 'counter'])
+            self.assertFalse(any(mirror for _, _, mirror in seen))
+            self.tick(.04)
+            self.assertEqual(self.rig.clips.key, ('idle', 3, False))
+            self.tick(.04)
+            self.assertEqual(self.rig.clips.key, ('idle', 4, False))
+
+    def test_cheek_timer_targets_next_drawing_without_accumulating_roundoff(self):
+        self.rig.idle_behavior.enabled = False
+        for name in CHEEK_ACTIONS:
+            self.expr.start(name)
+            self.rig._paint(0)
+            start = self.rig._last_tick
+            now = start
+            with patch('pet.motion.rig_animator.QCursor.pos', return_value=self.far):
+                seen = [0]
+                for _ in range(200):
+                    now += self.rig.timer.interval() / 1000
+                    with patch('pet.motion.rig_animator.time.monotonic', return_value=now):
+                        self.rig._tick()
+                    if self.expr.name != name:
+                        break
+                    i = self.rig.clips.key[1]
+                    if i != seen[-1]:
+                        self.assertAlmostEqual(now - start, i / 30, delta=.0011)
+                        seen.append(i)
+                self.assertEqual(seen, list(range(90)))
+                self.assertAlmostEqual(now - start, 3, delta=.0011)
+
+    def test_cheek_late_callback_does_not_flash_the_next_cel(self):
+        self.rig.idle_behavior.enabled = False
+        self.expr.start('dodge')
+        self.rig._paint(0)
+        now = self.rig._last_tick
+        # Stall halfway through a drawing, then resume at the normal cadence.
+        with patch("pet.motion.rig_animator.QCursor.pos", return_value=self.far):
+            for dt, expected in ((.016, 0), (.095, 1), (.016, 1), (.018, 2)):
+                now += dt
+                with patch("pet.motion.rig_animator.time.monotonic", return_value=now):
+                    self.rig._tick()
+                self.assertEqual(self.rig.clips.key[1], expected)
+                if dt == .095:
+                    self.assertGreaterEqual(self.rig.timer.interval(), 33)
+
+    def test_cheek_slow_paint_leaves_the_new_cel_visible(self):
+        self.rig.idle_behavior.enabled = False
+        self.expr.start('dodge')
+        self.rig._paint(0)
+        now = self.rig._last_tick
+        with patch("pet.motion.rig_animator.QCursor.pos", return_value=self.far), \
+                patch("pet.motion.rig_animator.time") as clock:
+            clock.monotonic.return_value = now + .016
+            self.rig._tick()
+            clock.monotonic.side_effect = (now + .034, now + .121)
+            self.rig._tick()
+            self.assertEqual(self.rig.clips.key[1], 1)
+            self.assertGreaterEqual(self.rig.timer.interval(), 32)
+
+    def test_cheek_prefetch_switches_sides_without_showing_the_old_target(self):
+        player = self.rig.clips
+        start = source('dodge', 1., True)
+        left = tuple(source('counter', i / 30, True) for i in range(10, 19))
+        right = tuple(source('counter', i / 30, False) for i in range(10, 19))
+        player.cheek_frame((start,) + left, 0)
+        self.assertEqual(tuple(player._ahead), left[:4])
+        player.cheek_frame((start,) + right, 0)
+        self.assertEqual(player.key, start)
+        self.assertEqual(tuple(player._ahead), right[:4])
+        player._ahead[right[0]].result(timeout=5)
+        with patch.object(player, '_decode', side_effect=AssertionError("unexpected synchronous decode")):
+            ready = player.cheek_frame(right, 0)
+        self.assertEqual(player.key, right[0])
+        self.assertEqual(ready.toImage(), player._decode(right[0][1]).toImage())
+        player.reset()
+        self.assertFalse(player._ahead)
+        self.assertIsNone(player._reader)
+
+    def test_cheek_drawings_are_independent_at_30_fps(self):
+        player = self.rig.clips
+        seen = set()
+        for name in ('counter', 'dodge'):
+            for left in (True, False):
+                for i in range(90):
+                    frame = player.expression(name, i / 30, left)
+                    self.assertEqual(player.key, source(name, i / 30, left))
+                    self.assertEqual(player.key[1:], (i, False))
+                    img = frame.toImage().convertToFormat(QImage.Format_RGBA8888)
+                    digest = sha256(img.constBits()).digest()
+                    self.assertNotIn(digest, seen)
+                    seen.add(digest)
+                    rgba = np.frombuffer(img.constBits(), dtype=np.uint8).reshape(360, 360, 4)
+                    alpha = rgba[:, :, 3]
+                    self.assertGreater((alpha > 125).sum(), 19000)
+                    self.assertFalse(alpha[[0, -1], :].any() or alpha[:, [0, -1]].any())
+                    player.expression(name, (i + .99) / 30, left)
+                    self.assertEqual(player.key[1], i)
+
+    def test_late_cheek_contact_and_switching_sides(self):
+        for left in (True, False):
+            approach = cheek_route('dodge', left, ('idle', 167, False))
+            self.assertEqual(approach[0], ('idle', 173, False))
+            for other in (left, not left):
+                for i in range(45):
+                    current = source('dodge', i / 30, left)
+                    path = cheek_route('counter', other, current)
+                    self.assertEqual(path[-1], source('counter', 3, other))
+                    self.assertNotIn(current, path)
+                    self.assertFalse(any(c == 'idle' or flip for c, _, flip in path))
+                    self.assertEqual(len(path), len(set(path)))
+
+    def test_cheek_contact_during_turn_keeps_both_hands_in_order(self):
+        self.rig.clips._sample('idle', 167, False)
+        self.rig.touch_face('cheek', -1)
+        self.tick(0)
+        self.assertEqual(self.rig.clips.key, ('idle', 173, False))
+        self.expr.press()
+        self.rig.touch_face('cheek', 1)
+        route = self.expr.cheek_frames
+        self.assertEqual([name for name, _ in groupby(key[0] for key in route)],
+                         ['idle', 'illustrated/left/dodge', 'illustrated/counter'])
+        self.assertNotIn(('idle', 173, False), route)
+
+    def test_cheek_cels_keep_head_shadows_and_feet_steady(self):
+        # At source resolution a local change in the bangs can disappear
+        # in a whole-character colour average. Include both side locks.
+        poses = {}
+        for left in (True, False):
+            for name in CHEEK_ACTIONS:
+                centres = []
+                for i in range(90):
+                    key = source(name, i / 30, left)
+                    img = self.rig.clips._sample(*key).toImage().convertToFormat(QImage.Format_RGBA8888)
+                    rgba = np.frombuffer(img.constBits(), np.uint8).reshape(360, 360, 4)
+                    opaque = rgba[:, :, 3] > 125
+                    head = np.where(opaque[72:151])[1].mean()
+                    centres.append(head)
+                    self.assertLess(abs(head - 176), 3, key)
+                    r, g, b, a = rgba[320:].transpose(2, 0, 1)
+                    shoes = np.where((a > 135) & (r < 65) & (g < 80) & (b < 115))[1]
+                    self.assertGreater(len(shoes), 0, key)
+                    self.assertLessEqual(abs(int(shoes.min()) - 148), 2, key)
+                    self.assertLessEqual(abs(int(shoes.max()) - 200), 2, key)
+                    self.assertLessEqual(abs(int(np.where(opaque)[0].max()) - 329), 1, key)
+                    rgb = rgba[:, :, :3]
+                    brightness = np.array([region.mean((0, 1)) @ [.2126, .7152, .0722]
+                                           for region in (rgb[116:153, 145:194], rgb[155:196, 107:122],
+                                                          rgb[141:182, 220:230])])
+                    # Copy the samples before Qt releases the image buffer.
+                    poses[key] = (head, opaque[:152].copy(), brightness, rgb[101:154, 123:215].astype(np.int16))
+                self.assertLess(np.ptp(centres), 3, (name, left))
+
+        def check(keys):
+            for a, b in zip(keys, keys[1:]):
+                head, silhouette, light, fringe = poses[a]
+                next_head, next_silhouette, next_light, next_fringe = poses[b]
+                self.assertLess(abs(next_head - head), 1.5, (a, b))
+                self.assertLess(np.count_nonzero(next_silhouette != silhouette), 220, (a, b))
+                self.assertLess(np.abs(next_light - light).max(), 3, (a, b))
+                self.assertLess(np.abs(next_fringe - fringe).mean(), 5, (a, b))
+
+        for left in (True, False):
+            for name in CHEEK_ACTIONS:
+                check([source(name, i / 30, left) for i in range(90)])
+            first = source('dodge', 0, left)
+            for target in (True, False):
+                check((first,) + cheek_route('counter', target, first))
+                late = source('dodge', 80 / 30, left)
+                route = cheek_route('counter', target, late)
+                self.assertEqual(route[:9], tuple(source('dodge', i / 30, left) for i in range(81, 90)))
+                self.assertEqual(route[9], source('counter', 0, target))
+                check((late,) + route)
+
+    def test_cheek_hands_guard_then_poke_towards_the_click(self):
+        def skin(name, i, left, rows, columns):
+            frame = self.rig.clips.expression(name, i / 30, left)
+            img = frame.toImage().convertToFormat(QImage.Format_RGBA8888)
+            rgba = np.frombuffer(img.constBits(), np.uint8).reshape(360, 360, 4)
+            r, g, b, a = rgba[rows, columns].astype(np.int16).transpose(2, 0, 1)
+            return np.where((a > 190) & (r > 189) & (g > 130) & (r > b + 15))
+
+        for left, columns in [(True, slice(80, 136)), (False, slice(206, 262))]:
+            # A stationary body alone must not pass. Both fists rise and
+            # settle, and the fingertip moves beyond the cheek, then back.
+            for half in (slice(105, 170), slice(174, 240)):
+                heights = []
+                for i in (4, 42, 80):
+                    y, _ = skin('dodge', i, left, slice(213, 277), half)
+                    self.assertGreater(len(y), 75, (left, i, half))
+                    heights.append(np.median(y))
+                self.assertGreater(min(heights[0], heights[2]) - heights[1], 33)
+            areas, widths = [], []
+            for i in range(31, 36):
+                y, x = skin('counter', i, left, slice(220, 262), columns)
+                self.assertGreater(len(x), 110, (left, i))
+                self.assertLessEqual(np.ptp(y), 18, (left, i))
+                self.assertLessEqual(np.ptp(x), 24, (left, i))
+                if left:
+                    self.assertLessEqual(x.min() + columns.start, 104, i)
+                else:
+                    self.assertGreaterEqual(x.max() + columns.start, 230, i)
+                areas.append(len(x))
+                widths.append(np.ptp(x))
+            self.assertLess(max(areas) / min(areas), 1.4)
+            self.assertGreaterEqual(max(widths), 16)
+            tip = slice(80, 110) if left else slice(229, 262)
+            for i in (0, 75, 89):
+                self.assertLess(len(skin('counter', i, left, slice(220, 255), tip)[0]), 10)
+
+    def test_cheek_repaints_clear_previous_opaque_pixels(self):
+        # Render successive window frames into the *same* nonempty surface.
+        dpr = self.window.devicePixelRatioF()
+        canvas = QImage(self.window.size() * dpr, QImage.Format_ARGB32_Premultiplied)
+        canvas.setDevicePixelRatio(dpr)
+        canvas.fill(Qt.red)
+        for left in (False, True):
             for name in ('dodge', 'counter'):
-                self.rig.touch_face('cheek', direction)
-                self.tick(.04)
-                self.assertEqual(self.expr.name, name)
-                self.assertEqual(self.rig.clips.key, ('illustrated/' + name, 0, direction > 0))
+                take = TAKES[name]
+                for i in range(take.count):
+                    self.window.set_pixmap(self.rig.clips.expression(name, i / take.clock, left))
+                    self.window.render(canvas)
+                    rendered = canvas.convertToFormat(QImage.Format_RGBA8888)
+                    expected = self.window.label.pixmap().toImage().convertToFormat(QImage.Format_RGBA8888)
+                    self.assertEqual(rendered.size(), expected.size())
+                    self.assertTrue(rendered.constBits() == expected.constBits(), (name, left, i))
 
     def test_cheeks_chain_and_hug(self):
         for expected in ('dodge', 'counter', 'pout'):
